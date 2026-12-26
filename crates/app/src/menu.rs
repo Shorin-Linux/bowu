@@ -257,7 +257,8 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
 }
 
 fn window(s: &mut App, dir: Option<PathBuf>) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "bowu".into());
+    // After an update the file this runs from is gone, and the installed one is newer.
+    let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| "bowu".into());
     let dir = dir.unwrap_or_else(|| "trash:///".into());
     s.program(&exe.to_string_lossy(), &[dir.as_os_str()]);
 }
