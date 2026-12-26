@@ -22,7 +22,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         return true;
     }
     if s.menu.is_some() {
-        if *key == Key::Escape { s.close_menu(); return true; }
+        if *key == Key::Escape { s.menu = None; return true; }
         return false;
     }
     let (m, cols) = (tx.mods(), if s.prefs.list { 1 } else { s.cols.get().max(1) as isize });

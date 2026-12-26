@@ -1,5 +1,6 @@
 mod bus;
 mod choose;
+mod fade;
 mod input;
 mod keys;
 mod menu;

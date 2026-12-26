@@ -18,6 +18,7 @@ use bowu_ui::keys::Key;
 use bowu_ui::paint::Painter;
 use bowu_ui::window::{Button, Cursor, Event, Program, Window};
 
+use crate::fade::Fade;
 use crate::keys;
 use crate::menu::{self, Item};
 use crate::state::{App, Dialog, Loc};
@@ -38,7 +39,12 @@ pub enum Field { Path, Search, /** What a file is saved as. */ Name, /** In the 
 #[derive(Default)]
 enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** A file, which may be dragged off. Bool: select it when let go. */ File(usize, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(f32), Text(Field) }
 
+/// Everything that opens over the window. The veil darkens it behind dialogs.
+#[derive(Default)]
+pub struct Fades { pub menu: Fade<Act>, pub sub: Fade<Act>, pub dialog: Fade<Act>, pub veil: Fade<Act>, pub jobs: Fade<Act> }
+
 pub struct Ui {
+    pub fades: Fades,
     pub tree: El<Act>, pub hot: String, held: Held, at: Option<(f32, f32)>,
     /// How far the files are scrolled, in points, and where the wheel wants them.
     pub scroll: f32, target: Option<f32>, speed: f32, moved: Option<Instant>, tick: Option<Instant>,
@@ -51,7 +57,7 @@ pub struct Ui {
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
 }
-impl Default for Ui { fn default() -> Self { Ui { tree: el(), hot: String::new(), held: Held::None, at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), area: [0.0; 4], status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), area: [0.0; 4], status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -147,7 +153,7 @@ impl App {
             Act::Jobs => self.jobs_open = !self.jobs_open,
             Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
             Act::Sort(b) => self.sort_by(b),
-            Act::CloseMenu => self.close_menu(),
+            Act::CloseMenu => self.menu = None,
             Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => self.set_prefs(|p| p.list = !p.list),
             Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_over("filters", v); },
             Act::Options(i) => if let Some(q) = self.choose.as_ref().and_then(|c| c.request.choices.get(i)) { let v = q.options.iter().enumerate().map(|(n, o)| menu::tick(&o.1, o.0 == q.value, menu::Cmd::Option(i, n))).collect(); self.menu_over(&format!("choice-{i}"), v); },
@@ -232,7 +238,7 @@ impl App {
             (Button::Right, Act::Area) => { self.focus(None); self.background_menu(x, y, w); }
             (Button::Right, Act::Side) => { let v = menu::sidebar(self); self.open_menu(x, y, v); }
             (Button::Right, Act::Place(p)) => { let v = menu::place(p); self.open_menu(x, y, v); }
-            (Button::Right, Act::CloseMenu) => self.close_menu(),
+            (Button::Right, Act::CloseMenu) => self.menu = None,
             _ => {}
         }
     }
@@ -326,6 +332,19 @@ impl App {
         w.redraw();
     }
 
+    /// Follows what opened and closed over the window. True while some of it is still appearing or going.
+    fn fade(&mut self) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let menu = self.menu.as_ref().map(|m| m.id);
+        let sub = self.menu.as_ref().and_then(|m| Some(view::sub_id(m.id, m.sub?)));
+        // One kind of dialog turning into another counts as a new one. Typing in it doesn't.
+        let dialog = self.dialog.as_ref().map(|d| { let mut h = DefaultHasher::new(); std::mem::discriminant(d).hash(&mut h); h.finish() });
+        let (veil, jobs) = (dialog.map(|_| 0), (self.jobs_open && !self.jobs.is_empty()).then_some(0));
+        let (f, t, hot) = (&mut self.ui.fades, &self.ui.tree, &self.ui.hot[..]);
+        [f.menu.update(menu, |i| format!("menu-{i}"), t, hot), f.sub.update(sub, |i| format!("sub-{i}"), t, hot), f.dialog.update(dialog, |_| "dialog".into(), t, hot),
+            f.veil.update(veil, |_| "veil".into(), t, hot), f.jobs.update(jobs, |_| "job-list".into(), t, hot)].contains(&true)
+    }
+
     /// Moves the files along. True while there's more to do.
     fn glide(&mut self) -> bool {
         let (Some(t), most) = (self.ui.tick, self.ui.most()) else { return false };
@@ -404,8 +423,7 @@ impl Program for App {
         self.frame += 1;
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
         if self.glide() { w.redraw(); }
-        if self.menu.as_mut().is_some_and(|m| m.appear()) { w.redraw_briefly(); }
-        if let Some(g) = &self.gone { if g.shown().is_some() { w.redraw_briefly(); } else { self.gone = None; } }
+        if self.fade() { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);
         if std::mem::take(&mut self.new_icons) {

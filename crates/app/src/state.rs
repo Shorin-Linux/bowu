@@ -20,7 +20,7 @@ use bowu_ui::{edit::TextEdit, paint::Pixels, window::{Waker, Window as Tx}};
 use crate::pictures::{Got, Pictures, Want};
 
 use crate::choose::Choose;
-use crate::menu::{Gone, Menu};
+use crate::menu::Menu;
 use crate::prefs::{Prefs, ZOOM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -189,8 +189,6 @@ pub struct App {
     sum: RefCell<Sum>,
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
-    /// The menu that was just closed, until it has faded.
-    pub gone: Option<Gone>,
     /// Set when the window is there to choose files for another program.
     pub choose: Option<Choose>,
     pub dialog: Option<Dialog>,
@@ -257,7 +255,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, gone: None, choose, dialog: None, jobs: vec![], jobs_open: false,
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), quick: RefCell::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
@@ -372,10 +370,8 @@ impl App {
         self.path = TextEdit::new(&self.tab().loc.text());
         self.path_focus = false;
         self.band = None;
-        self.close_menu();
+        self.menu = None;
     }
-
-    pub fn close_menu(&mut self) { if let Some(m) = self.menu.take() { self.gone = Some(Gone::new(m, self.ui.hot.clone())); } }
 
     /// Two tabs on the same folder share one watch.
     fn unwatch(&self, wd: Option<i32>) {

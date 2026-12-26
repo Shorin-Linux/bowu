@@ -70,10 +70,16 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let s = &*s;
     let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(files(s, &l)).child(match &s.choose { Some(c) => footer(s, &l, c), None => status(s, &l) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l)).child(main);
-    if s.jobs_open { root = root.child(jobs(s, &l)); }
-    if let Some(g) = &s.gone && let Some(k) = g.shown() { root = root.child(menu_layer(s, &l, &g.menu, w, h, k).still(&g.hot)); }
-    if let Some(m) = &s.menu { root = root.child(menu_layer(s, &l, m, w, h, m.shown())); }
-    if let Some(d) = &s.dialog { root = root.child(dialog(s, &l, d)); }
+    let f = &s.ui.fades;
+    root = root.children(f.jobs.old());
+    if s.jobs_open && !s.jobs.is_empty() { root = root.child(jobs(s, &l).shown(f.jobs.shown())); }
+    root = root.children(f.menu.old()).children(f.sub.old());
+    if let Some(m) = &s.menu { root = root.child(menu_layer(s, &l, m, w, h, (f.menu.shown(), f.sub.shown()))); }
+    let whole = || col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    let veil = if s.dialog.is_some() { f.veil.shown().max(f.veil.left()) } else { f.veil.left() };
+    if veil > 0.0 { root = root.child(whole().key("veil").fill([0, 0, 0, (89.0 * veil) as u8])); }
+    if let Some(e) = f.dialog.old() { root = root.child(whole().center().child(e)); }
+    if let Some(d) = &s.dialog { root = root.child(whole().key("scrim").center().on_press(Act::Cancel).child(dialog(s, &l, d).shown(f.dialog.shown()))); }
     root
 }
 
@@ -429,6 +435,7 @@ fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
 
 const ITEM: f32 = 32.0;
 const LINE: f32 = 9.0;
+pub fn sub_id(menu: u64, i: usize) -> u64 { menu << 8 | i as u64 }
 pub fn height(v: &[Item]) -> f32 { v.iter().map(|i| if matches!(i, Item::Line) { LINE } else { ITEM }).sum::<f32>() + 12.0 }
 
 fn menu_layer(s: &App, l: &Look, m: &Menu, w: f32, h: f32, shown: (f32, f32)) -> El {
@@ -438,7 +445,7 @@ fn menu_layer(s: &App, l: &Look, m: &Menu, w: f32, h: f32, shown: (f32, f32)) ->
     if let Some(i) = m.sub && let Some(Item::Sub { items, .. }) = m.items.get(i) {
         let top = y + height(&m.items[..i]) - 12.0;
         let sx = if x + W * 2.0 - 4.0 < w { x + W - 4.0 } else { (x - W + 4.0).max(4.0) };
-        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false, format!("sub-{}-{i}", m.id)).shown(shown.1));
+        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false, format!("sub-{}", sub_id(m.id, i))).shown(shown.1));
     }
     e
 }
@@ -586,9 +593,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             ("属性".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
         }
     };
-    let card = col().key("dialog").label(title.clone()).w(460.0).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
-        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).center_y().child(left).children(buttons));
-    col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill([0, 0, 0, 89]).on_press(Act::Cancel).child(card)
+    col().key("dialog").label(title.clone()).w(460.0).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
+        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).center_y().child(left).children(buttons))
 }
 
 fn mode(m: u32) -> String {

@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::bus::{Bus, Msg, Took};
+use crate::bus::{Bus, Msg, Took, Watch};
 use crate::request::{Answer, Choice, Filter, Kind, Request, Rule, path};
 
 const NAME: &std::ffi::CStr = c"org.freedesktop.impl.portal.desktop.bowu";
@@ -16,7 +16,7 @@ const PATH: &std::ffi::CStr = c"/org/freedesktop/portal/desktop";
 const CHOOSER: &str = "org.freedesktop.impl.portal.FileChooser";
 const IDLE: Duration = Duration::from_secs(30);
 
-struct Open { call: Msg, handle: String, request: Request, child: Child, out: Vec<u8> }
+struct Open { call: Msg, handle: String, request: Request, child: Child, out: Vec<u8>, /** On whoever asked. */ caller: Option<Watch> }
 struct Service { open: Vec<Open>, last: Instant }
 
 pub fn serve() {
@@ -29,6 +29,7 @@ fn run() -> Result<(), String> {
     let mut leaving = false;
     loop {
         bus.process()?;
+        for i in 0..bus.state().open.len() { if bus.state().open[i].caller.is_none() { let from = bus.state().open[i].call.sender(); let w = bus.watch(&from); bus.state().open[i].caller = w; } }
         let s = bus.state();
         if s.open.is_empty() {
             if leaving { bus.flush(); return Ok(()); }
@@ -57,7 +58,7 @@ impl Service {
                 let kind = match member { "OpenFile" => Kind::Open, "SaveFile" => Kind::Save, "SaveFiles" => Kind::SaveFiles, _ => return Took::No };
                 let Some((handle, request)) = parse(&m, kind) else { return Took::Bad };
                 match start(&request) {
-                    Ok(child) => self.open.push(Open { call: m, handle, request, child, out: vec![] }),
+                    Ok(child) => self.open.push(Open { call: m, handle, request, child, out: vec![], caller: None }),
                     Err(e) => { eprintln!("bowu: 打不开选择器：{e}"); respond(&m, &request, None); }
                 }
                 Took::Yes
@@ -70,6 +71,12 @@ impl Service {
                 o.child.wait().ok();
                 m.reply(|_| {});
                 respond(&o.call, &o.request, None);
+                Took::Yes
+            }
+            // Nobody is left to get the answer.
+            ("org.freedesktop.DBus", "NameOwnerChanged") => {
+                let Some(name) = m.text() else { return Took::Bad };
+                for mut o in self.open.extract_if(.., |o| o.call.sender() == name) { o.child.kill().ok(); o.child.wait().ok(); }
                 Took::Yes
             }
             // Whoever connects asks for these first. There are none.
