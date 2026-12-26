@@ -1091,7 +1091,7 @@ impl App {
     pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> {
         let px = (size * self.scale.get()).round() as u32;
         // Drawn here, since themes don't have them.
-        if ["format-text-code-symbolic", "winc-symbolic", "copy-path-symbolic"].contains(&names[0]) { return self.pic(format!("own:{}", names[0]).into(), px, true, true); }
+        if ["format-text-code-symbolic", "winc-symbolic", "copy-path-symbolic", "github-symbolic"].contains(&names[0]) { return self.pic(format!("own:{}", names[0]).into(), px, true, true); }
         let f = self.icons.find(names, size, px)?;
         let mask = f.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-symbolic"));
         self.pic(f, px, mask, true)

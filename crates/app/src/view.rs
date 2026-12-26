@@ -51,9 +51,6 @@ fn glyph(s: &App, name: &str, size: f32, tint: Color) -> El {
     if name.is_empty() { return el().size(size, size); }
     picture(s.icon(&[name, name.strip_suffix("-symbolic").unwrap_or(name)], size), size, tint)
 }
-fn glyph_any(s: &App, names: &[&str], size: f32, tint: Color) -> El {
-    picture(s.icon(names, size), size, tint)
-}
 
 /// An app's icon, or the one for programs when the theme hasn't got it.
 fn app_icon(s: &App, l: &Look, name: &str) -> El {
@@ -670,7 +667,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             ];
             left = row().grow(1.0).child(
                 row().key("about-github").label("GitHub").h(36.0).px(14.0).gap(6.0).center().radius(10.0).fill(l.field).hover(l.hover).on_press(Act::OpenUrl(REPO))
-                    .child(glyph_any(s, &["web-browser-symbolic", "globe-symbolic", "external-link-symbolic", "go-jump-symbolic"], 15.0, l.text))
+                    .child(glyph(s, "github-symbolic", 15.0, l.text))
                     .child(text("GitHub", l.size, l.text))
             );
             ("关于博物".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
