@@ -41,6 +41,7 @@ name = "bowu-ui"
 version = "0.1.0"
 dependencies = [
  "ash",
+ "bowu-core",
  "libc",
  "wayland-backend",
  "wayland-client",
