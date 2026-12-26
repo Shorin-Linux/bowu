@@ -45,9 +45,9 @@ fn on_disk(top: &Path) -> Vec<PathBuf> {
 }
 
 /// Moves a file to the trash. A disk's own is used where there can be one, otherwise the user's.
-pub fn delete(p: &Path) -> io::Result<()> { delete_with(p, &home(), &mounts()) }
+pub fn delete(p: &Path) -> io::Result<TrashItem> { delete_with(p, &home(), &mounts()) }
 
-fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf]) -> io::Result<()> {
+fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf]) -> io::Result<TrashItem> {
     let name = p.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
     // Only the folder: a link itself goes to the trash, not what it points to.
     let p = p.parent().unwrap_or(Path::new("/")).canonicalize()?.join(name);
@@ -73,11 +73,12 @@ fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf]) -> io::Result<()> {
     put(&p, &home, &p)
 }
 
-fn put(p: &Path, trash: &Path, original: &Path) -> io::Result<()> {
+fn put(p: &Path, trash: &Path, original: &Path) -> io::Result<TrashItem> {
     let (files, infos) = (trash.join("files"), trash.join("info"));
     for d in [&files, &infos] { fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?; }
     let name = p.file_name().unwrap_or_default().as_bytes();
-    let note = format!("[Trash Info]\nPath={}\nDeletionDate={}\n", crate::escape(original.as_os_str().as_bytes()), crate::local(std::time::SystemTime::now(), "T", true));
+    let deleted = crate::local(std::time::SystemTime::now(), "T", true);
+    let note = format!("[Trash Info]\nPath={}\nDeletionDate={deleted}\n", crate::escape(original.as_os_str().as_bytes()));
     // The note's name is longer than the file's, which may already be as long as it gets.
     let short = &name[..name.len().min(230)];
     let short = std::str::from_utf8(name).map_or(short, |s| { let mut n = short.len(); while !s.is_char_boundary(n) { n -= 1; } &name[..n] });
@@ -89,7 +90,7 @@ fn put(p: &Path, trash: &Path, original: &Path) -> io::Result<()> {
         let info = infos.join(OsString::from_vec(as_));
         let mut f = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info) { Ok(f) => f, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(e) };
         match f.write_all(note.as_bytes()).and_then(|()| ops::move_new(p, &to)) {
-            Ok(()) => return Ok(()),
+            Ok(()) => return Ok(TrashItem { info, name: p.file_name().unwrap_or_default().into(), original: p.to_owned(), deleted }),
             Err(e) => {
                 // If it did get there, only the original couldn't be removed: keep the note.
                 if to.symlink_metadata().is_err() || e.kind() == io::ErrorKind::AlreadyExists { fs::remove_file(&info).ok(); }

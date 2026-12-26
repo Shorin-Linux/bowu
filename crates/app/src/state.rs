@@ -78,7 +78,39 @@ pub struct Tab {
 
 pub struct Job { pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress> }
 
-pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<PathBuf>) }
+pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<ops::TrashItem>), /** Steps that belong together, in the order they were done. */ All(Vec<Undo>) }
+impl Undo {
+    fn is_empty(&self) -> bool { match self { Undo::Move(v) => v.is_empty(), Undo::Made(v) => v.is_empty(), Undo::Trash(v) => v.is_empty(), Undo::All(v) => v.iter().all(Undo::is_empty) } }
+    /// Where the things of this step are now.
+    fn places(&self) -> Vec<PathBuf> { match self { Undo::Move(v) => v.iter().map(|m| m.1.clone()).collect(), Undo::Made(v) => v.clone(), Undo::Trash(_) => vec![], Undo::All(v) => v.iter().flat_map(Undo::places).collect() } }
+
+    /// Takes it back. Each step's opposite is a step too.
+    fn back(self, p: &Progress, errors: &mut Vec<String>) -> Undo {
+        match self {
+            Undo::Move(v) => {
+                let mut done = vec![];
+                for (from, to) in v.into_iter().rev() {
+                    let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
+                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已经存在，没有移回去", from.display())); continue; }
+                    if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
+                    else {
+                        let r = ops::transfer(Kind::Move, std::slice::from_ref(&to), dir, Conflict::KeepBoth, p);
+                        errors.extend(r.errors);
+                        for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
+                    }
+                    if from.symlink_metadata().is_ok() { done.push((to, from)); }
+                }
+                Undo::Move(done)
+            }
+            Undo::Made(v) => { let (gone, e) = ops::to_trash(&v); errors.extend(e); Undo::Trash(gone) }
+            Undo::Trash(v) => {
+                errors.extend(ops::restore(v.clone()).err());
+                Undo::Made(v.iter().map(|i| i.original_path()).filter(|p| p.symlink_metadata().is_ok()).collect())
+            }
+            Undo::All(v) => Undo::All(v.into_iter().rev().map(|u| u.back(p, errors)).collect()),
+        }
+    }
+}
 
 pub enum Dialog {
     Message(String, String),
@@ -120,7 +152,7 @@ enum Msg {
     Go(PathBuf),
     Error(String, String),
     Done(u64, Kind, Report),
-    Trashed(u64, Vec<PathBuf>, Vec<String>),
+    Trashed(u64, Vec<ops::TrashItem>, Vec<String>),
     Refresh(u64, Vec<String>),
     Size((u64, u64), Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
@@ -676,7 +708,7 @@ impl App {
         if v.is_empty() || matches!(self.tab().loc, Loc::Net(_)) { return; }
         if self.tab().loc == Loc::Trash { self.dialog = Some(Dialog::Delete(v)); return; }
         let (id, _) = self.job_for("正在移到回收站", &v);
-        self.spawn(move || { let e = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
+        self.spawn(move || { let (v, e) = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
     }
 
     pub fn delete(&mut self, v: Vec<PathBuf>) {
@@ -710,33 +742,7 @@ impl App {
         let (id, p) = self.job(if back { "正在撤销" } else { "正在重做" });
         self.spawn(move || {
             let mut errors = vec![];
-            // Each step's opposite is a step too.
-            let other = match u {
-                Undo::Move(v) => {
-                    let mut done = vec![];
-                    for (from, to) in v.into_iter().rev() {
-                        let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
-                        if from.symlink_metadata().is_ok() { errors.push(format!("{} 已经存在，没有移回去", from.display())); continue; }
-                        if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
-                        else {
-                            let r = ops::transfer(Kind::Move, std::slice::from_ref(&to), dir, Conflict::KeepBoth, &p);
-                            errors.extend(r.errors);
-                            for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
-                        }
-                        if from.symlink_metadata().is_ok() { done.push((to, from)); }
-                    }
-                    Undo::Move(done)
-                }
-                Undo::Made(v) => { errors = ops::to_trash(&v); Undo::Trash(v.into_iter().filter(|p| p.symlink_metadata().is_err()).collect()) }
-                Undo::Trash(v) => {
-                    match ops::trash_list() {
-                        // Newest first, so this finds what was trashed last.
-                        Ok(all) => { let items = v.iter().filter_map(|p| all.iter().find(|i| i.original_path() == *p).cloned()).collect(); errors.extend(ops::restore(items).err()); }
-                        Err(e) => errors.push(e),
-                    }
-                    Undo::Made(v.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect())
-                }
-            };
+            let other = u.back(&p, &mut errors);
             Some(Msg::Undone(id, errors, other, back))
         });
     }
@@ -1133,8 +1139,8 @@ impl App {
             Msg::Devices(d) => self.devices = d,
             Msg::Mounts(p, s) => (self.phones, self.shares) = (p, s),
             Msg::Undone(id, errors, other, back) => {
-                let some = match &other { Undo::Move(v) => !v.is_empty(), Undo::Made(v) | Undo::Trash(v) => !v.is_empty() };
-                if some { (if back { &mut self.redo } else { &mut self.undo }).push(other); }
+                self.tab_mut().reveal = other.places();
+                if !other.is_empty() { (if back { &mut self.redo } else { &mut self.undo }).push(other); }
                 self.end_job(id, errors);
                 self.reload_all();
             }
@@ -1173,14 +1179,15 @@ impl App {
             Msg::Error(t, b) => self.fail(&t, b),
             Msg::Done(id, kind, r) => {
                 let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
-                if !r.made.is_empty() { self.did(if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) }); }
+                let new = if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) };
+                let step = if r.replaced.is_empty() { new } else { Undo::All(vec![Undo::Trash(r.replaced), new]) };
+                if !step.is_empty() { self.did(step); }
                 self.end_job(id, r.errors);
                 if to.first().and_then(|p| p.parent()) == self.dir().as_deref() { self.tab_mut().reveal = to; }
                 self.reload_all();
             }
             Msg::Trashed(id, v, errors) => {
-                let gone: Vec<PathBuf> = v.into_iter().filter(|p| p.symlink_metadata().is_err()).collect();
-                if !gone.is_empty() { self.did(Undo::Trash(gone)); }
+                if !v.is_empty() { self.did(Undo::Trash(v)); }
                 self.end_job(id, errors);
                 self.reload_all();
             }

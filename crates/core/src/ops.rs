@@ -33,6 +33,8 @@ pub enum Kind { Copy, Move, Link }
 pub struct Report {
     /// What was made: source and result.
     pub made: Vec<(PathBuf, PathBuf)>,
+    /// What went to the trash to make room.
+    pub replaced: Vec<TrashItem>,
     pub errors: Vec<String>,
     pub cancelled: bool,
 }
@@ -202,7 +204,7 @@ fn with_path(e: io::Error, p: &Path) -> io::Error {
     if s.contains('/') { e } else { io::Error::new(e.kind(), format!("{}：{s}", p.display())) }
 }
 
-fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress) -> io::Result<Option<PathBuf>> {
+fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, replaced: &mut Vec<TrashItem>) -> io::Result<Option<PathBuf>> {
     let name = from.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
     let name = name.to_str().ok_or_else(|| io::Error::other("文件名不是有效的 UTF-8"))?;
     let m = from.symlink_metadata()?;
@@ -224,7 +226,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress) -> io::
                 if from.canonicalize()?.starts_with(target.canonicalize().unwrap_or_else(|_| target.clone())) {
                     return Err(io::Error::other("要替换的文件夹里包含正在操作的文件"));
                 }
-                crate::trash::delete(&target).map_err(|e| io::Error::other(format!("旧文件移不进回收站，没有替换：{e}")))?;
+                replaced.push(crate::trash::delete(&target).map_err(|e| io::Error::other(format!("旧文件移不进回收站，没有替换：{e}")))?);
             }
         }
     }
@@ -271,7 +273,11 @@ pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &
     }
     for s in sources {
         if p.cancel.load(Relaxed) { r.cancelled = true; break; }
-        match one(kind, s, dir, how, p) {
+        let before = r.replaced.len();
+        let done = one(kind, s, dir, how, p, &mut r.replaced);
+        // Nothing came to take its place, so the old one goes back.
+        if done.is_err() && r.replaced.len() > before && r.replaced.last().is_some_and(|i| crate::trash::restore(i).is_ok()) { r.replaced.pop(); }
+        match done {
             Ok(Some(to)) => r.made.push((s.clone(), to)),
             Ok(None) => {}
             Err(_) if p.cancel.load(Relaxed) => { r.cancelled = true; break; }
@@ -281,8 +287,10 @@ pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &
     r
 }
 
-pub fn to_trash(paths: &[PathBuf]) -> Vec<String> {
-    paths.iter().filter_map(|p| crate::trash::delete(p).err().map(|e| format!("{}：{e}", p.display()))).collect()
+pub fn to_trash(paths: &[PathBuf]) -> (Vec<TrashItem>, Vec<String>) {
+    let (mut gone, mut errors) = (vec![], vec![]);
+    for p in paths { match crate::trash::delete(p) { Ok(i) => gone.push(i), Err(e) => errors.push(format!("{}：{e}", p.display())) } }
+    (gone, errors)
 }
 
 /// Deletes for good. The caller asks first.
@@ -403,7 +411,7 @@ mod tests {
         let f = w(&a.path().join("f"), "data");
         let p = Progress::default();
         p.cancel.store(true, Relaxed);
-        assert!(one(Kind::Move, &f, b.path(), Conflict::KeepBoth, &p).is_err());
+        assert!(one(Kind::Move, &f, b.path(), Conflict::KeepBoth, &p, &mut vec![]).is_err());
         assert_eq!(r(f), "data");
         assert_eq!(fs::read_dir(b.path()).unwrap().count(), 0);
     }
