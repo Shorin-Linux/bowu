@@ -1,129 +1,275 @@
-//! Context menu actions from thunar-smart-actions, under the same conditions, run by its own scripts.
+//! What the context menu can do with files besides moving them around.
 
-use std::collections::HashSet;
-use std::os::unix::fs::MetadataExt;
+use std::fs::{self, File};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
+use crate::find_program;
 use crate::list::Entry;
+use crate::ops::{self, Progress, Report};
+use crate::process::{self, TempDir};
 
-const HELPER: &str = "/usr/lib/thunar-smart-actions/action";
-const PASTE: &str = "/usr/lib/thunar-smart-actions/paste.py";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool { Terminal, CopyPath, Code, Png, Gif, Compress, Info, Own }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Action {
-    pub label: String,
-    pub icon: &'static str,
-    pub argv: Vec<PathBuf>,
-    pub cwd: PathBuf,
-}
-
-impl Action {
-    pub fn run(&self) -> Result<(), String> { crate::apps::spawn(Command::new(&self.argv[0]).args(&self.argv[1..]).current_dir(&self.cwd)) }
-}
-
-fn has(name: &str) -> bool { crate::find_program(name).is_some() || crate::is_executable(&Path::new("/usr/lib/shorin-contrib").join(name)) }
 fn writable(d: &Path) -> bool { rustix::fs::access(d, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK).is_ok() }
 
-fn builtin(label: &str, icon: &'static str, mode: &str, cwd: &Path, paths: &[PathBuf]) -> Action {
-    let argv = [PathBuf::from(HELPER), mode.into()].into_iter().chain(paths.iter().cloned()).collect();
-    Action { label: label.into(), icon, argv, cwd: cwd.into() }
-}
-
-/// Whether the clipboard can be pasted as links and as images. Runs up to 0.65 s, so not on the UI thread.
-pub fn probe_paste(dir: &Path) -> (bool, bool) {
-    if !Path::new(PASTE).exists() || !writable(dir) { return (false, false); }
-    let o = Command::new("timeout").args(["-k", "0.1", "0.65", "/usr/bin/python3", PASTE, "probe"]).arg(dir).stdin(Stdio::null()).output();
-    let s = o.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
-    (s.contains("link"), s.contains("image"))
-}
-
-pub fn paste_actions(dir: &Path, link: bool, image: bool) -> Vec<Action> {
-    let d = [dir.to_owned()];
-    let mut v = Vec::new();
-    if link { v.push(builtin("粘贴为链接", "insert-link-symbolic", "link", dir, &d)); }
-    if image { v.push(builtin("粘贴为图片", "insert-image-symbolic", "image", dir, &d)); }
+/// What applies to the selected `files`, or to the open folder when there are none.
+pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
+    let is = |t: &str| !files.is_empty() && files.iter().all(|f| f.mime.starts_with(t));
+    let folders = files.iter().all(|f| f.is_dir);
+    let place = files.iter().all(|f| f.path.parent().is_some_and(writable));
+    let png = is("image/") && files.iter().all(|f| f.mime != "image/png" && f.mime != "image/apng");
+    let has = |p: &str| find_program(p).is_some();
+    let mut v = vec![];
+    let mut add = |on: bool, t, label, icon| if on { v.push((t, label, icon)); };
+    add(folders && files.len() <= 1 && terminal().is_some(), Tool::Terminal, "在此处打开终端", "utilities-terminal-symbolic");
+    add(true, Tool::CopyPath, "复制路径", "copy-path-symbolic");
+    add(folders && has("code"), Tool::Code, "在此处打开 VSCode", "format-text-code-symbolic");
+    add(png && place && has("magick"), Tool::Png, "图片转 PNG", "image-x-generic-symbolic");
+    let video = is("video/");
+    add(video && place && has("ffmpeg"), Tool::Gif, "视频转 GIF", "video-x-generic-symbolic");
+    add(video && place && has("ffmpeg"), Tool::Compress, "压缩视频", "view-restore-symbolic");
+    add(files.len() == 1 && (video || is("audio/")) && has("ffprobe"), Tool::Info, "多媒体信息", "dialog-information-symbolic");
+    add(!files.is_empty() && foreign(files) && has("pkexec"), Tool::Own, "获取所有权", "changes-prevent-symbolic");
     v
 }
 
-/// For the selected `files`, or for `dir` itself when there are none.
-pub fn actions(dir: &Path, files: &[Entry]) -> Vec<Action> {
-    let background = files.is_empty();
-    let paths: Vec<PathBuf> = if background { vec![dir.to_owned()] } else { files.iter().map(|f| f.path.clone()).collect() };
-    let mut v = Vec::new();
-    if Path::new(HELPER).exists() {
-        let is = |f: &Entry, t: &str| f.mime.starts_with(t);
-        let folders = files.iter().all(|f| f.is_dir);
-        let videos = !background && files.iter().all(|f| is(f, "video/"));
-        let media = files.len() == 1 && (is(&files[0], "video/") || is(&files[0], "audio/"));
-        let png = !background && files.iter().all(|f| {
-            let n = f.name.to_lowercase();
-            is(f, "image/") && f.mime != "image/png" && !n.ends_with(".png") && !n.ends_with(".apng")
-                && rustix::fs::access(&f.path, rustix::fs::Access::READ_OK).is_ok() && f.path.parent().is_some_and(writable)
+// Terminal
+
+fn terminal() -> Option<PathBuf> {
+    let own = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty());
+    // xdg-terminal-exec follows the terminal chosen for the desktop.
+    std::iter::once("xdg-terminal-exec").chain(own.as_deref()).chain(["kitty", "foot", "ghostty", "alacritty", "wezterm", "konsole", "gnome-terminal", "xfce4-terminal", "xterm"]).find_map(find_program)
+}
+pub fn open_terminal(dir: &Path) -> Result<(), String> { crate::apps::spawn(Command::new(terminal().ok_or("没有找到终端程序")?).current_dir(dir)) }
+
+// Pictures and video
+
+/// The first frame of each picture as a PNG beside it, a few at a time.
+pub fn to_png(files: &[PathBuf], p: &Progress) -> Report {
+    p.total.store(files.len() as u64, Relaxed);
+    let (next, r) = (AtomicUsize::new(0), Mutex::new(Report::default()));
+    let one = |f: &PathBuf| -> Result<PathBuf, String> {
+        let input = File::open(f).map_err(|e| e.to_string())?;
+        // From stdin, so ImageMagick can't read anything into the file's name. PNG has no rotation tag, so turn the picture itself.
+        let o = Command::new("magick").args(["-background", "none", "-", "-delete", "1--1", "-auto-orient", "png:-"]).stdin(input).stderr(Stdio::piped()).output().map_err(|e| e.to_string())?;
+        if !o.status.success() || o.stdout.is_empty() { return Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("转换失败").into()); }
+        ops::save_new(f.parent().unwrap_or(Path::new("/")), &format!("{}.png", stem(f)), &o.stdout).map_err(|e| e.to_string())
+    };
+    std::thread::scope(|s| for _ in 0..files.len().min(4) {
+        s.spawn(|| while !p.cancel.load(Relaxed) && let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
+            let x = one(f);
+            let mut r = r.lock().unwrap();
+            match x { Ok(to) => r.made.push((f.clone(), to)), Err(e) => r.errors.push(format!("{}：{e}", f.display())) }
+            p.done.fetch_add(1, Relaxed);
         });
-        let mut outputs = HashSet::new();
-        let gif = videos && files.iter().all(|f| {
-            let out = f.path.with_extension("gif");
-            f.path.extension().is_some() && f.path.parent().is_some_and(writable) && out.symlink_metadata().is_err() && outputs.insert(out)
+    });
+    r.into_inner().unwrap()
+}
+
+fn stem(f: &Path) -> String { f.file_stem().unwrap_or_default().to_string_lossy().into_owned() }
+
+fn ffmpeg() -> Command { let mut c = Command::new("ffmpeg"); c.args(["-hide_banner", "-v", "error", "-nostats", "-progress", "pipe:1", "-y"]); c }
+
+/// Runs ffmpeg, moving the bar from `from` to `to`, in thousandths of one file.
+fn encode(c: &mut Command, seconds: f64, base: u64, from: f64, to: f64, p: &Progress) -> Result<(), String> {
+    let line = |l: &str| if let Some(t) = l.strip_prefix("out_time_us=").and_then(|t| t.parse::<f64>().ok()) && seconds > 0.0 {
+        p.done.store(base + (from + (to - from) * (t / 1e6 / seconds).clamp(0.0, 1.0)) as u64, Relaxed);
+    };
+    let (ok, out) = process::run(c, "", p, |_| {}, line).map_err(|e| e.to_string())?;
+    if ok { return Ok(()); }
+    let e: Vec<&str> = out.lines().filter(|l| !l.trim().is_empty() && !l.split_once('=').is_some_and(|(k, _)| k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))).collect();
+    Err(e.iter().take(3).copied().collect::<Vec<_>>().join("\n"))
+}
+
+/// Makes one file from each, in a folder that's cleaned up whatever happens.
+fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, f64, u64) -> Result<(PathBuf, String), String>) -> Report {
+    p.total.store(files.len() as u64 * 1000, Relaxed);
+    let mut r = Report::default();
+    for (i, f) in files.iter().enumerate() {
+        let base = i as u64 * 1000;
+        p.done.store(base, Relaxed);
+        let dir = f.parent().unwrap_or(Path::new("/"));
+        let x = TempDir::new(dir).map_err(|e| e.to_string()).and_then(|t| {
+            let seconds = probe(f).map_or(0.0, |i| i.seconds);
+            let (from, name) = make(f, t.path(), seconds, base)?;
+            ops::place(&from, dir, &name).map_err(|e| e.to_string())
         });
-        let own = rustix::process::getuid().as_raw();
-        let meta: Vec<_> = files.iter().map(|f| f.path.symlink_metadata().ok().filter(|m| !m.is_symlink()).map(|m| m.uid())).collect();
-        let foreign = meta.iter().all(Option::is_some) && meta.iter().flatten().any(|u| *u != own);
-        let terminal = has("kitty") || has("foot");
-        let mut add = |on: bool, label: &str, icon: &'static str, mode: &str| if on { v.push(builtin(label, icon, mode, dir, &paths)); };
-        add(folders && paths.len() == 1 && (terminal || has("xdg-terminal-exec")), "在此处打开终端", "utilities-terminal-symbolic", "terminal");
-        add(true, "复制路径", "copy-path-symbolic", "paths");
-        add(folders && has("code"), "在此处打开 VSCode", "format-text-code-symbolic", "code");
-        add(png, "图片转 PNG", "image-x-generic-symbolic", "png");
-        add(gif && terminal && has("video2gif") && has("ffmpeg"), "视频转 GIF", "video-x-generic-symbolic", "gif");
-        add(videos && terminal && has("compressvideos") && has("ffmpeg"), "压缩视频", "view-restore-symbolic", "compress");
-        add(media && terminal && has("media-info") && has("ffmpeg"), "多媒体信息", "dialog-information-symbolic", "info");
-        add(foreign && has("getown") && has("pkexec"), "获取所有权", "changes-prevent-symbolic", "owner");
+        if p.cancel.load(Relaxed) { r.cancelled = true; break; }
+        match x { Ok(to) => r.made.push((f.clone(), to)), Err(e) => r.errors.push(format!("{}：{e}", f.file_name().unwrap_or_default().to_string_lossy())) }
     }
-    let place = if background { "background" } else if files.iter().all(|f| f.is_dir) { "folder" } else { "file" };
-    v.extend(scripts(&crate::config_dir().join("Thunar/actions"), place, dir, &paths));
-    v
+    r
 }
 
-/// The user's own scripts, with the same header comments as in the Thunar extension.
-fn scripts(from: &Path, place: &str, cwd: &Path, paths: &[PathBuf]) -> Vec<Action> {
-    let mut names: Vec<String> = std::fs::read_dir(from).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|n| !n.starts_with('.') && !n.ends_with('~')).collect();
-    names.sort();
-    let mut offered = None;
-    names.into_iter().filter_map(|n| {
-        let p = from.join(&n);
-        if !crate::is_executable(&p) { return None; }
-        let head = std::fs::read(&p).ok()?;
-        let head = String::from_utf8_lossy(&head[..head.len().min(1022)]).into_owned();
-        let words = |k: &str| head.lines().find_map(|l| l.strip_prefix(&format!("# {k}:"))).map(|w| w.split_whitespace().collect::<Vec<_>>());
-        if !words("Show-On").unwrap_or_else(|| vec!["background"]).contains(&place) { return None; }
-        if words("Needs").is_some_and(|w| w.iter().any(|x| crate::find_program(x).is_none())) { return None; }
-        if let Some(w) = words("Clipboard") {
-            let types = offered.get_or_insert_with(|| Command::new("timeout").args(["0.3", "wl-paste", "-l"]).output().map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default());
-            if !types.lines().any(|t| w.iter().any(|x| t.starts_with(x))) { return None; }
+/// Up to 720 wide and 25 frames a second, the fastest rate below 50 that GIF timing hits exactly.
+pub fn to_gif(files: &[PathBuf], p: &Progress) -> Report {
+    each(files, p, |f, tmp, seconds, base| {
+        const SCALE: &str = "fps=min(25\\,source_fps),scale=min(720\\,iw):-1:flags=lanczos";
+        let (palette, out) = (tmp.join("palette.png"), tmp.join("out.gif"));
+        // Finding the colours first and drawing in a second run needs little memory however long the video is.
+        encode(ffmpeg().arg("-i").arg(f).args(["-vf", &format!("{SCALE},palettegen=stats_mode=diff"), "-frames:v", "1", "-update", "1"]).arg(&palette), seconds, base, 0.0, 400.0, p)?;
+        encode(ffmpeg().arg("-i").arg(f).arg("-i").arg(&palette).args(["-lavfi", &format!("{SCALE}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")]).arg(&out), seconds, base, 400.0, 1000.0, p)?;
+        Ok((out, format!("{}.gif", stem(f))))
+    })
+}
+
+/// Names and quality numbers for "compress video"; higher is smaller.
+pub const LEVELS: [(&str, u8); 3] = [("清晰", 26), ("均衡", 30), ("体积最小", 35)];
+
+fn vaapi() -> Option<PathBuf> {
+    fs::read_dir("/sys/class/drm").ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("renderD")).find(|e| {
+        fs::read_link(e.path().join("device/driver")).is_ok_and(|d| d.file_name().is_some_and(|n| ["amdgpu", "i915", "xe"].iter().any(|x| n == *x)))
+    }).map(|e| Path::new("/dev/dri").join(e.file_name()))
+}
+
+/// H.264 in MP4, which plays everywhere. Uses the first graphics card that can, or else the processor.
+pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
+    each(files, p, |f, tmp, seconds, base| {
+        let out = tmp.join("out.mp4");
+        let q = level.to_string();
+        const EVEN: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
+        let gpu = vaapi();
+        let mut last = Err("没有可用的编码器".into());
+        for how in 0..3 {
+            let mut c = ffmpeg();
+            match (how, &gpu) {
+                (0, _) if Path::new("/dev/nvidia0").exists() => { c.arg("-i").arg(f).args(["-vf", EVEN, "-c:v", "h264_nvenc", "-preset", "p5", "-cq", &q, "-b:v", "0", "-pix_fmt", "yuv420p"]); }
+                (1, Some(d)) => { c.arg("-vaapi_device").arg(d).arg("-i").arg(f).args(["-vf", &format!("{EVEN},format=nv12,hwupload"), "-c:v", "h264_vaapi", "-qp", &q]); }
+                (2, _) => { c.arg("-i").arg(f).args(["-vf", EVEN, "-c:v", "libx264", "-preset", "medium", "-crf", &q, "-pix_fmt", "yuv420p"]); }
+                _ => continue,
+            }
+            c.args(["-map", "0:v:0", "-map", "0:a?", "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart"]).arg(&out);
+            last = encode(&mut c, seconds, base, 0.0, 1000.0, p);
+            if last.is_ok() || p.cancel.load(Relaxed) { break; }
         }
-        let rest = n.trim_start_matches(|c: char| c.is_ascii_digit());
-        let label = rest.strip_prefix('-').filter(|_| rest.len() < n.len()).unwrap_or(&n).to_owned();
-        Some(Action { label, icon: "application-x-executable-symbolic", argv: std::iter::once(p).chain(paths.iter().cloned()).collect(), cwd: cwd.into() })
-    }).collect()
+        last?;
+        let (new, old) = (out.metadata().map_or(0, |m| m.len()), f.metadata().map_or(0, |m| m.len()));
+        if new >= old { return Err(format!("压缩后没有变小（{} → {}），没有保留", crate::human_size(old), crate::human_size(new))); }
+        Ok((out, format!("{}_compressed.mp4", stem(f))))
+    })
+}
+
+pub struct Info { pub seconds: f64, pub lines: Vec<(&'static str, String)> }
+
+pub fn probe(f: &Path) -> Result<Info, String> {
+    let o = Command::new("ffprobe").args(["-v", "error", "-show_format", "-show_streams", "-i"]).arg(f).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+    if !o.status.success() { return Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()); }
+    Ok(parse_probe(&String::from_utf8_lossy(&o.stdout)))
+}
+
+fn parse_probe(s: &str) -> Info {
+    let rate = |b: Option<&str>| b.and_then(|b| b.parse::<f64>().ok()).filter(|b| *b > 0.0).map(|b| if b >= 1e6 { format!("{:.1} Mb/s", b / 1e6) } else { format!("{:.0} kb/s", b / 1e3) });
+    let (mut lines, mut head, mut seconds) = (vec![], vec![], 0f64);
+    for part in s.split("[/STREAM]").flat_map(|p| p.split("[/FORMAT]")) {
+        let get = |k: &str| part.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).map(str::trim).filter(|v| !v.is_empty() && *v != "N/A" && *v != "unknown");
+        let join = |v: Vec<Option<String>>| v.into_iter().flatten().collect::<Vec<_>>().join("  ·  ");
+        let lang = get("TAG:language").filter(|l| *l != "und").map(str::to_owned);
+        let codec = get("codec_name").map(str::to_uppercase);
+        if part.contains("[FORMAT]") {
+            seconds = get("duration").and_then(|d| d.parse().ok()).unwrap_or(0.0);
+            for (k, t) in [("标题", "title"), ("艺术家", "artist"), ("专辑", "album")] { if let Some(v) = get(&format!("TAG:{t}")).or_else(|| get(&format!("TAG:{}", t.to_uppercase()))) { head.push((k, v.to_owned())); } }
+            if seconds > 0.0 { let t = seconds.round() as u64; head.push(("时长", if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) })); }
+            if let Some(r) = rate(get("bit_rate")) { head.push(("总码率", r)); }
+        } else { match get("codec_type") {
+            Some("video") => {
+                let size = get("width").zip(get("height")).map(|(w, h)| format!("{w}×{h}"));
+                let cover = get("DISPOSITION:attached_pic") == Some("1");
+                let fps = get("avg_frame_rate").and_then(|f| f.split_once('/')).and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).filter(|f| f.is_finite() && *f > 0.0 && !cover).map(|f| format!("{} fps", (f * 100.0).round() / 100.0));
+                let hdr = matches!(get("color_transfer"), Some("smpte2084" | "arib-std-b67")).then(|| "HDR".to_owned());
+                lines.push((if cover { "封面" } else { "视频" }, join(vec![codec, size, fps, rate(get("bit_rate")).filter(|_| !cover), hdr])));
+            }
+            Some("audio") => {
+                let ch = get("channels").map(|c| match c { "1" => "单声道".into(), "2" => "双声道".into(), "6" => "5.1 声道".into(), "8" => "7.1 声道".into(), c => format!("{c} 声道") });
+                lines.push(("音频", join(vec![codec, get("sample_rate").and_then(|r| r.parse::<f64>().ok()).map(|r| format!("{} kHz", r / 1e3)), ch, rate(get("bit_rate")), lang])));
+            }
+            Some("subtitle") => lines.push(("字幕", join(vec![codec, lang, get("TAG:title").map(str::to_owned)]))),
+            _ => {}
+        } }
+    }
+    head.extend(lines);
+    Info { seconds, lines: head }
+}
+
+// Ownership
+
+/// Taking these over would break sudo, systemd or pacman.
+fn protected(p: &Path) -> bool {
+    let Ok(p) = p.canonicalize() else { return true };
+    if !p.is_dir() || p.starts_with("/usr/local") { return false; }
+    ["/", "/home", "/opt", "/root", "/run", "/tmp", "/var", "/var/lib", "/var/cache", "/var/log", "/mnt", "/media"].iter().any(|d| p == Path::new(d))
+        || ["/usr", "/etc", "/boot", "/efi", "/dev", "/proc", "/sys", "/var/lib/pacman", "/var/lib/systemd"].iter().any(|d| p.starts_with(d))
+}
+
+fn foreign(files: &[Entry]) -> bool {
+    let own = rustix::process::getuid().as_raw();
+    let meta: Vec<_> = files.iter().filter_map(|f| f.path.symlink_metadata().ok()).collect();
+    meta.len() == files.len() && meta.iter().all(|m| !m.is_symlink()) && meta.iter().any(|m| m.uid() != own) && !files.iter().any(|f| protected(&f.path))
+}
+
+/// Asks for the administrator's password through polkit.
+pub fn take_ownership(files: &[PathBuf]) -> Vec<String> {
+    if let Some(f) = files.iter().find(|f| protected(f)) { return vec![format!("{} 是系统目录，不能更改所有者", f.display())]; }
+    let who = format!("{}:{}", rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
+    match Command::new("pkexec").args(["/usr/bin/chown", "-hR", &who, "--"]).args(files).stdin(Stdio::null()).output() {
+        // 126: the password window was closed.
+        Ok(o) if o.status.success() || o.status.code() == Some(126) => vec![],
+        Ok(o) => vec![String::from_utf8_lossy(&o.stderr).trim().to_owned()],
+        Err(e) => vec![e.to_string()],
+    }
+}
+
+/// A program or script the user may start.
+pub fn runnable(e: &Entry) -> bool {
+    !e.is_dir && e.mode & 0o111 != 0 && (program(e) || ["shellscript", "python", "perl", "ruby"].iter().any(|t| e.mime.contains(t)))
+}
+/// A binary, which no other program could open.
+pub fn program(e: &Entry) -> bool { !e.is_dir && e.mode & 0o111 != 0 && ["application/x-executable", "application/x-pie-executable", "application/vnd.appimage", "application/x-iso9660-appimage"].contains(&e.mime) }
+pub fn start(f: &Path) -> Result<(), String> { crate::apps::spawn(Command::new(f).current_dir(f.parent().unwrap_or(Path::new("/")))) }
+
+pub fn set_mode(f: &Path, mode: u32) -> std::io::Result<()> { fs::set_permissions(f, fs::Permissions::from_mode(mode & 0o7777)) }
+
+/// "shorin, users" for the properties window.
+pub fn owner(f: &Path) -> String {
+    let Ok(m) = f.metadata() else { return String::new() };
+    let name = |file: &str, id: u32| fs::read_to_string(file).ok().and_then(|s| s.lines().find(|l| l.split(':').nth(2) == Some(&id.to_string())).and_then(|l| l.split(':').next()).map(str::to_owned)).unwrap_or_else(|| id.to_string());
+    format!("{}，群组 {}", name("/etc/passwd", m.uid()), name("/etc/group", m.gid()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     #[test]
-    fn scripts_follow_their_header() {
+    fn media_details() {
+        let i = parse_probe("[STREAM]\ncodec_name=h264\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30000/1001\nbit_rate=2500000\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\nsample_rate=48000\nchannels=2\nbit_rate=N/A\nTAG:language=jpn\n[/STREAM]\n[FORMAT]\nduration=3725.4\nbit_rate=900000\nTAG:title=片\n[/FORMAT]\n");
+        assert_eq!(i.lines, [("标题", "片".into()), ("时长", "1:02:05".into()), ("总码率", "900 kb/s".into()), ("视频", "H264  ·  1920×1080  ·  29.97 fps  ·  2.5 Mb/s".into()), ("音频", "AAC  ·  48 kHz  ·  双声道  ·  jpn".into())]);
+    }
+
+    #[test]
+    fn system_folders_are_protected() {
+        for p in ["/", "/usr/share", "/etc", "/bin", "/no/such/place"] { assert!(protected(Path::new(p)), "{p}"); }
+        assert!(!protected(Path::new(env!("CARGO_MANIFEST_DIR"))));
+    }
+
+    #[test]
+    fn videos_and_pictures_convert() {
+        if ["ffmpeg", "ffprobe", "magick"].iter().any(|p| find_program(p).is_none()) { return; }
         let t = tempfile::tempdir().unwrap();
-        for (n, s) in [("2-乙", "#!/bin/sh\n# Show-On: file folder\n"), ("1-甲", "#!/bin/sh\n# Show-On: file\n# Needs: sh\n"), ("空白", "#!/bin/sh\n"), ("3-无", "#!/bin/sh\n# Show-On: file\n# Needs: no-such-program\n"), ("旧~", "#!/bin/sh\n# Show-On: file\n")] {
-            let p = t.path().join(n);
-            std::fs::write(&p, s).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let labels = |place| scripts(t.path(), place, Path::new("/"), &[]).into_iter().map(|a| a.label).collect::<Vec<_>>();
-        assert_eq!(labels("file"), ["甲", "乙"]);
-        assert_eq!(labels("folder"), ["乙"]);
-        assert_eq!(labels("background"), ["空白"]);
+        let v = t.path().join("a 'b.mkv");
+        assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=641x361:r=30:d=1", "-c:v", "libx264", "-crf", "1", "-pix_fmt", "yuv444p"]).arg(&v).status().unwrap().success());
+        let p = Progress::default();
+        let g = to_gif(&[v.clone()], &p);
+        assert!(g.errors.is_empty(), "{:?}", g.errors);
+        assert_eq!(g.made[0].1, t.path().join("a 'b.gif"));
+        let c = compress(&[v.clone()], 35, &p);
+        assert!(c.errors.is_empty(), "{:?}", c.errors);
+        assert!(probe(&c.made[0].1).unwrap().lines.iter().any(|l| l.1.starts_with("H264  ·  640×360")));
+        let r = to_png(&[g.made[0].1.clone(), t.path().join("none.jpg")], &p);
+        assert_eq!((r.made[0].1.clone(), r.errors.len()), (t.path().join("a 'b.png"), 1));
+        assert_eq!(fs::read_dir(t.path()).unwrap().count(), 4);
     }
 }

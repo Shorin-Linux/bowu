@@ -7,6 +7,7 @@ use std::process::Command;
 pub enum Target {
     Dir(PathBuf),
     Trash,
+    Recent,
     /// smb://, sftp:// and so on, mounted through gvfs when opened.
     Remote(String),
     /// A drive that isn't mounted: its device.
@@ -20,6 +21,21 @@ pub struct Place {
     pub target: Target,
     /// The device to unmount with the eject button.
     pub eject: Option<String>,
+}
+
+impl Place {
+    /// What the sidebar settings call it. Stays the same when a drive is mounted.
+    pub fn key(&self) -> String {
+        match (&self.eject, &self.target) {
+            // /dev/sdb1 is another stick tomorrow.
+            (Some(d), _) | (_, Target::Device(d)) if d.starts_with("/dev/") => format!("drive:{}", self.label),
+            (Some(d), _) => d.clone(),
+            (_, Target::Dir(p)) => crate::to_uri(p),
+            (_, Target::Trash) => "trash:///".into(),
+            (_, Target::Recent) => "recent:///".into(),
+            (_, Target::Remote(u) | Target::Device(u)) => u.clone(),
+        }
+    }
 }
 
 fn place(label: impl Into<String>, icon: &'static str, target: Target) -> Place {
@@ -56,10 +72,12 @@ pub fn special_dirs() -> Vec<(PathBuf, &'static str, &'static str)> {
 pub fn bookmarks_file() -> PathBuf { crate::config_dir().join("gtk-3.0/bookmarks") }
 
 pub fn places(special: &[(PathBuf, &'static str, &'static str)]) -> Vec<Place> {
-    let mut v = Vec::new();
+    let home = crate::home();
+    let mut v = vec![place("计算机", "computer-symbolic", Target::Remote("computer:///".into())), place(home.file_name().unwrap_or_default().to_string_lossy(), "user-home-symbolic", Target::Dir(home.clone()))];
     if let Some((p, _, icon)) = special.iter().find(|d| d.1 == "user-desktop").filter(|d| d.0.is_dir()) {
         v.push(place(p.file_name().unwrap_or_default().to_string_lossy(), icon, Target::Dir(p.clone())));
     }
+    v.push(place("最近访问", "document-open-recent-symbolic", Target::Recent));
     v.push(place("回收站", "user-trash-symbolic", Target::Trash));
     for l in std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines() {
         let (uri, label) = l.split_once(' ').map_or((l, None), |(u, n)| (u, Some(n)));
@@ -92,6 +110,35 @@ pub fn remove_bookmark(uri: &str) -> std::io::Result<()> {
     let s = std::fs::read_to_string(&file)?;
     let kept: String = s.lines().filter(|l| l.split(' ').next() != Some(uri)).flat_map(|l| [l, "\n"]).collect();
     std::fs::write(file, kept)
+}
+
+pub fn is_bookmark(uri: &str) -> bool { std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines().any(|l| l.split(' ').next() == Some(uri)) }
+
+/// Rewrites the bookmarks as whole lines, so labels and unknown entries survive.
+fn edit_bookmarks(uri: &str, f: impl FnOnce(&mut Vec<String>, usize)) -> std::io::Result<()> {
+    let file = bookmarks_file();
+    let mut v: Vec<String> = std::fs::read_to_string(&file)?.lines().map(str::to_owned).collect();
+    if let Some(i) = v.iter().position(|l| l.split(' ').next() == Some(uri)) { f(&mut v, i); }
+    std::fs::write(file, v.iter().flat_map(|l| [l.as_str(), "\n"]).collect::<String>())
+}
+pub fn rename_bookmark(uri: &str, label: &str) -> std::io::Result<()> {
+    let label = label.replace('\n', " ");
+    edit_bookmarks(uri, |v, i| v[i] = if label.trim().is_empty() { uri.to_owned() } else { format!("{uri} {}", label.trim()) })
+}
+pub fn move_bookmark(uri: &str, down: bool) -> std::io::Result<()> {
+    edit_bookmarks(uri, |v, i| { let j = if down { i + 1 } else { i.wrapping_sub(1) }; if j < v.len() { v.swap(i, j); } })
+}
+
+/// Files other programs opened lately, newest first.
+pub fn recent() -> Vec<crate::list::Entry> { parse_recent(&std::fs::read_to_string(crate::data_dir().join("recently-used.xbel")).unwrap_or_default()).into_iter().filter_map(|p| crate::list::Entry::read(p).ok()).take(200).collect() }
+
+fn parse_recent(s: &str) -> Vec<PathBuf> {
+    let mut v: Vec<(&str, PathBuf)> = s.split("<bookmark ").skip(1).filter_map(|b| {
+        let get = |k: &str| b.split('>').next()?.split_once(&format!("{k}=\""))?.1.split('"').next();
+        Some((get("modified")?, crate::from_uri(&get("href")?.replace("&apos;", "'").replace("&amp;", "&"))?))
+    }).collect();
+    v.sort_by(|a, b| b.0.cmp(a.0));
+    v.into_iter().map(|x| x.1).collect()
 }
 
 /// Drives a user can open, from lsblk. Takes a process, so call it off the UI thread.
@@ -179,6 +226,11 @@ pub fn watch_devices(changed: impl Fn() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn recent_files_newest_first() {
+        let s = r#"<xbel><bookmark href="file:///a%20b" added="1" modified="2026-01-01T00:00:00Z"><info/></bookmark><bookmark href="https://x/" modified="2027"></bookmark><bookmark href="file:///c&amp;d" modified="2026-02-01T00:00:00Z">"#;
+        assert_eq!(parse_recent(s), [Path::new("/c&d"), Path::new("/a b")]);
+    }
     #[test]
     fn labels_come_back_from_lsblk() {
         assert_eq!(unescape(r"荣\xe2\x80\x80a\x5cx\x2"), "荣\u{2000}a\\x\\x2");

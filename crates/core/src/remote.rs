@@ -30,12 +30,12 @@ fn local(uri: &str) -> Option<PathBuf> {
 }
 
 fn lists_only(uri: &str) -> bool {
-    uri.starts_with("network:") || uri.strip_prefix("smb://").is_some_and(|r| !r.trim_end_matches('/').contains('/'))
+    uri.starts_with("network:") || uri.starts_with("computer:") || uri.strip_prefix("smb://").is_some_and(|r| !r.trim_end_matches('/').contains('/'))
 }
 
 /// Mounts `uri` when needed and says where to look.
 pub fn open(uri: &str, login: Option<(&str, &str)>) -> Result<Opened, Failed> {
-    if uri.starts_with("network:") { return Ok(Opened::Listing(uri.into())); }
+    if uri.starts_with("network:") || uri.starts_with("computer:") { return Ok(Opened::Listing(uri.into())); }
     if let Some(p) = local(uri) { return Ok(Opened::Dir(p)); }
     ensure(uri, login)?;
     if lists_only(uri) { return Ok(Opened::Listing(uri.into())); }
@@ -83,7 +83,7 @@ fn mount(mut c: Command, login: Option<(&str, &str)>) -> Result<(), Failed> {
 
 /// What gvfs lists at `uri`. Each entry's path is the address it opens.
 pub fn list(uri: &str) -> Result<Vec<Entry>, String> {
-    if !uri.starts_with("network:") { ensure(uri, None).map_err(|e| match e { Failed::Other(e) => e, Failed::Password(_) => "需要重新登录，请从侧栏或路径栏打开".into() })?; }
+    if !uri.starts_with("network:") && !uri.starts_with("computer:") { ensure(uri, None).map_err(|e| match e { Failed::Other(e) => e, Failed::Password(_) => "需要重新登录，请从侧栏或路径栏打开".into() })?; }
     Ok(parse_list(&out(&["list", "-l", "-a", "standard::display-name,standard::target-uri", uri])?))
 }
 
@@ -97,9 +97,22 @@ fn parse_list(s: &str) -> Vec<Entry> {
 
 pub fn unmount(uri: &str) -> Result<(), String> { out(&["mount", "-u", uri]).map(drop) }
 
-/// Phones and cameras.
-pub fn phones() -> Vec<Place> {
-    parse_phones(&out(&["mount", "-li"]).unwrap_or_default()).into_iter().map(|(label, uri, mounted)| {
+/// Phones and cameras, and the network places that are connected.
+pub fn mounts() -> (Vec<Place>, Vec<Place>) {
+    let s = out(&["mount", "-li"]).unwrap_or_default();
+    let shares = parse_shares(&s).into_iter().filter_map(|(label, uri)| {
+        Some(Place { label, icon: "folder-remote-symbolic", eject: Some(uri.clone()), target: if lists_only(&uri) { Target::Remote(uri) } else { Target::Dir(local(&uri)?) } })
+    }).collect();
+    (phones(&s), shares)
+}
+
+fn parse_shares(s: &str) -> Vec<(String, String)> {
+    s.lines().filter(|l| l.starts_with("Mount(")).filter_map(|l| l.split_once("): ")?.1.rsplit_once(" -> "))
+        .filter(|(_, u)| ["smb:", "sftp:", "ftp:", "ftps:", "dav:", "davs:", "nfs:", "afp:", "google-drive:", "onedrive:"].iter().any(|p| u.starts_with(p))).map(|(n, u)| (n.trim().into(), u.trim().into())).collect()
+}
+
+fn phones(s: &str) -> Vec<Place> {
+    parse_phones(s).into_iter().map(|(label, uri, mounted)| {
         // A mounted one is an ordinary folder, with an eject button.
         let dir = if mounted { local(&uri) } else { None };
         let icon = if uri.starts_with("gphoto2:") { "camera-photo-symbolic" } else { "phone-symbolic" };
@@ -132,6 +145,7 @@ mod tests {
     fn phones_and_shares_are_found() {
         let s = "Drive(0): Disk\n  Type: X\n  Volume(0): CD      \n    Type: Y\nVolume(0): 荣耀Power2\n  Type: GProxyVolume\n  activation_root=mtp://HONOR_1/\n  Mount(0): 荣耀Power2 -> mtp://HONOR_1/\n    Type: Z\nVolume(1): Cam\n  activation_root=gphoto2://c/\nMount(2): g -> smb://h/g/\n";
         assert_eq!(parse_phones(s), [("荣耀Power2".into(), "mtp://HONOR_1/".into(), true), ("Cam".into(), "gphoto2://c/".into(), false)]);
+        assert_eq!(parse_shares(s), [("g".into(), "smb://h/g/".into())]);
         let v = parse_list("G\t0\t(mountable)\tstandard::display-name=My G standard::target-uri=smb://h/G\nx\t0\t(regular)\n");
         assert_eq!((v.len(), v[0].name.as_str(), v[0].path.to_str()), (1, "My G", Some("smb://h/G")));
         assert!(lists_only("smb://h/") && lists_only("smb://h") && !lists_only("smb://h/g/"));

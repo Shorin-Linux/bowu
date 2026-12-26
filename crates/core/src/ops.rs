@@ -80,7 +80,25 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn valid_name(name: &str) -> io::Result<()> {
+/// Moves a finished `from` to a free name like `name` in `dir`, on the same file system.
+pub(crate) fn place(from: &Path, dir: &Path, name: &str) -> io::Result<PathBuf> {
+    let m = from.symlink_metadata()?;
+    // Moving a folder writes to it, which an archive's own permissions may forbid.
+    let locked = m.is_dir() && m.mode() & 0o200 == 0;
+    if locked { fs::set_permissions(from, fs::Permissions::from_mode(m.mode() & 0o7777 | 0o700))?; }
+    let to = claim(dir, name, m.is_dir(), |to| rename_new(from, to))?.0;
+    if locked { fs::set_permissions(&to, m.permissions()).ok(); }
+    Ok(to)
+}
+
+/// Writes a new file, with a number in its name if that's taken.
+pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
+    let (to, mut f) = claim(dir, name, false, |p| OpenOptions::new().write(true).create_new(true).open(p))?;
+    if let Err(e) = f.write_all(data) { fs::remove_file(&to).ok(); return Err(e); }
+    Ok(to)
+}
+
+pub fn valid_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "名称不能为空，也不能包含 /"));
     }

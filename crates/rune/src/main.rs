@@ -21,6 +21,7 @@ fn main() {
         ..AppSpec::new("mifm", (1000.0, 740.0), App::new, view::view)
     };
     rune::App::new(spec)
+        .on_modifiers(|s: &mut App, m, _| s.shift = m.shift)
         .on_close_request(|s: &mut App, _| {
             if s.jobs.is_empty() { s.save_tabs(); return CloseResponse::Close; }
             s.dialog = Some(Dialog::Message("还有文件操作没完成".into(), "现在关闭会中断它。请等它完成，或者先在状态栏取消。".into()));

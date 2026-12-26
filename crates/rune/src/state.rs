@@ -13,19 +13,22 @@ use mifm_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
 use mifm_core::places::{self, Place, Target};
 use mifm_core::theme::{self, Theme};
 use mifm_core::remote::{self, Failed, Opened};
-use mifm_core::{actions, thumbs, watch::Watcher};
+use mifm_core::actions::{self, Tool};
+use mifm_core::{archive, custom, thumbs, watch::Watcher};
 use rune::{ClipboardOffer, Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::menu::Menu;
 use crate::prefs::{Prefs, ZOOM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Loc { Dir(PathBuf), Trash, /** A place only gvfs can list: a server's shares, or the network. */ Net(String) }
+pub enum Loc { Dir(PathBuf), Trash, Recent, /** A place only gvfs can list: a server's shares, or the network. */ Net(String) }
 
 impl Loc {
     pub fn title(&self) -> String {
         match self {
             Loc::Trash => "回收站".into(),
+            Loc::Recent => "最近访问".into(),
+            Loc::Net(u) if u.starts_with("computer:") => "计算机".into(),
             Loc::Net(u) if u.starts_with("network:") => "网络".into(),
             Loc::Net(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
             // gvfs names its folders like "smb-share:server=host,share=g".
@@ -37,7 +40,9 @@ impl Loc {
             Loc::Dir(p) => p.file_name().map_or_else(|| "文件系统".into(), |n| n.to_string_lossy().into_owned()),
         }
     }
-    pub fn text(&self) -> String { match self { Loc::Net(u) => u.clone(), Loc::Trash => "trash:///".into(), Loc::Dir(p) => p.display().to_string() } }
+    pub fn text(&self) -> String { match self { Loc::Net(u) => u.clone(), Loc::Trash => "trash:///".into(), Loc::Recent => "recent:///".into(), Loc::Dir(p) => p.display().to_string() } }
+    /// Whether its files are real ones, to copy and change.
+    pub fn real(&self) -> bool { matches!(self, Loc::Dir(_) | Loc::Recent) }
 }
 
 pub struct Tab {
@@ -81,6 +86,15 @@ pub enum Dialog {
     NewFile(TextEdit, Option<PathBuf>),
     Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String> },
     Delete(Vec<PathBuf>),
+    Archive { paths: Vec<PathBuf>, name: TextEdit, format: usize, password: TextEdit },
+    Unlock { paths: Vec<PathBuf>, here: bool, password: TextEdit, wrong: bool },
+    Info(String, Vec<(&'static str, String)>),
+    Select(TextEdit),
+    NameBookmark(String, TextEdit),
+    /// The list of the user's own menu entries.
+    Actions,
+    /// Name, command, patterns, range, submenu.
+    EditAction { at: Option<usize>, action: custom::Action, fields: [TextEdit; 5], error: &'static str },
     EmptyTrash,
     Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
@@ -92,7 +106,12 @@ enum Msg {
     Changed(i32),
     Interface,
     Devices(Vec<Place>),
-    Phones(Vec<Place>),
+    Mounts(Vec<Place>, Vec<Place>),
+    Undone(u64, Vec<String>, Undo, bool),
+    Unpacked { id: u64, made: Vec<PathBuf>, errors: Vec<String>, locked: Vec<PathBuf>, here: bool, wrong: bool },
+    Packed(u64, Result<Option<PathBuf>, String>),
+    Info(PathBuf, Vec<(&'static str, String)>),
+    Sum((u64, u64), Arc<AtomicBool>),
     Plugged,
     Opened(u64, String, Result<Loc, Failed>, bool),
     Apps(Vec<Program>),
@@ -101,10 +120,12 @@ enum Msg {
     Done(u64, Kind, Report),
     Trashed(u64, Vec<PathBuf>, Vec<String>),
     Refresh(u64, Vec<String>),
-    Probe(PathBuf, bool, bool),
     Size((u64, u64), Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
 }
+
+#[derive(Default)]
+struct Sum { paths: HashSet<PathBuf>, serial: u64, size: Option<(u64, u64)>, stop: Arc<AtomicBool> }
 
 pub struct App {
     pub tabs: Vec<Tab>,
@@ -117,12 +138,19 @@ pub struct App {
     pub places: Vec<Place>,
     pub devices: Vec<Place>,
     pub phones: Vec<Place>,
+    /// Connected network places.
+    pub shares: Vec<Place>,
+    pub custom: Vec<custom::Action>,
+    pub shift: bool,
+    said: Option<(&'static str, Instant)>,
+    sum: RefCell<Sum>,
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
     pub jobs: Vec<Job>,
     pub cut: HashSet<PathBuf>,
     pub undo: Vec<Undo>,
+    pub redo: Vec<Undo>,
     pub drop_on: Option<PathBuf>,
     pub dragging: bool,
     /// Rubber band in content points: x0, y0, x1, y1.
@@ -170,8 +198,8 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, theme: theme::load(), prefs: Prefs::load(),
-            places: places::places(&special), special, devices: vec![], phones: vec![], apps: Arc::default(), menu: None, dialog: None, jobs: vec![],
-            cut: HashSet::new(), undo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, jobs: vec![],
+            cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
             scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
             images: ImageCache::new(Arc::new(move || { l.store(true, Relaxed); wake(&w); })), loaded, icons: RefCell::default(), thumbs: RefCell::default(),
             thumb_queue: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
@@ -179,6 +207,7 @@ impl App {
         let arg = std::env::args_os().nth(1);
         let dir = match &arg {
             Some(a) if a.to_str().is_some_and(|a| a.starts_with("trash:")) => None,
+            Some(a) if a.to_str().is_some_and(|a| a.starts_with("recent:")) => { s.open_tab(Loc::Recent); return s; }
             Some(a) => Some(a.to_str().and_then(mifm_core::from_uri).unwrap_or_else(|| a.into())),
             None => Some(mifm_core::home()),
         };
@@ -200,7 +229,7 @@ impl App {
         let mut front = 0;
         for l in text.lines() {
             let (on, u) = l.strip_prefix('*').map_or((false, l), |u| (true, u));
-            let loc = if u == "trash:///" { Loc::Trash } else { match mifm_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") => Loc::Net(u.into()), _ => continue } };
+            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match mifm_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") => Loc::Net(u.into()), _ => continue } };
             if on { front = self.tabs.len(); }
             let t = self.new_tab(loc);
             self.tabs.push(t);
@@ -211,7 +240,7 @@ impl App {
     }
 
     pub fn save_tabs(&self) {
-        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Trash => "trash:///".into(), Loc::Net(u) => u.clone(), Loc::Dir(p) => mifm_core::to_uri(p) })).collect();
+        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => mifm_core::to_uri(p), l => l.text() })).collect();
         std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
     }
 
@@ -231,7 +260,7 @@ impl App {
 
     pub fn refresh_devices(&self) {
         self.spawn(|| Some(Msg::Devices(places::devices())));
-        self.spawn(|| Some(Msg::Phones(remote::phones())));
+        self.spawn(|| { let (p, s) = remote::mounts(); Some(Msg::Mounts(p, s)) });
     }
 
     pub fn tab(&self) -> &Tab { &self.tabs[self.cur] }
@@ -313,7 +342,7 @@ impl App {
         if fresh {
             let old = self.tab_mut().watch.take();
             self.unwatch(old);
-            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) => None, Loc::Trash => self.watcher.add(&mifm_core::data_dir().join("Trash/files")) };
+            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) | Loc::Recent => None, Loc::Trash => self.watcher.add(&mifm_core::data_dir().join("Trash/files")) };
             let t = self.tab_mut();
             t.watch = wd;
             (t.entries, t.shown, t.search, t.error) = (vec![], vec![], None, None);
@@ -336,6 +365,7 @@ impl App {
             let r = match loc {
                 Loc::Net(u) => remote::list(&u).map(|v| (v, vec![])),
                 Loc::Dir(p) => list::list(&p).map(|v| (v, vec![])).map_err(|e| e.to_string()),
+                Loc::Recent => Ok((places::recent(), vec![])),
                 Loc::Trash => ops::trash_list().map(|items| items.into_iter().filter_map(|i| {
                     let mut e = Entry::read(ops::trash_file(&i)?).ok()?;
                     e.name = i.name.to_string_lossy().into_owned();
@@ -391,12 +421,12 @@ impl App {
     pub fn arrange(&mut self, i: usize) {
         let p = self.prefs.clone();
         let t = &mut self.tabs[i];
-        // The trash keeps its order, newest first.
-        if t.loc != Loc::Trash { list::sort(&mut t.entries, p.sort, p.desc); }
+        // These keep their order, newest first.
+        if !matches!(t.loc, Loc::Trash | Loc::Recent) { list::sort(&mut t.entries, p.sort, p.desc); }
         let q = if !matches!(t.loc, Loc::Dir(_)) { t.search.as_ref().map(|e| e.text.to_lowercase()) } else { None };
         t.shown = (0..t.entries.len()).filter(|&i| {
             let e = &t.entries[i];
-            (p.hidden || t.loc == Loc::Trash || !e.hidden()) && q.as_ref().is_none_or(|q| e.name.to_lowercase().contains(q.as_str()))
+            (p.hidden || matches!(t.loc, Loc::Trash | Loc::Recent) || !e.hidden()) && q.as_ref().is_none_or(|q| e.name.to_lowercase().contains(q.as_str()))
         }).collect();
         let there: HashSet<&PathBuf> = t.shown.iter().map(|&i| &t.entries[i].path).collect();
         t.selected.retain(|p| there.contains(p));
@@ -464,20 +494,30 @@ impl App {
     fn fail(&mut self, title: &str, body: impl Into<String>) { self.dialog = Some(Dialog::Message(title.into(), body.into())); }
     fn check(&mut self, title: &str, r: Result<(), String>) { if let Err(e) = r { self.fail(title, e); } }
 
-    pub fn open(&mut self, e: &Entry) {
+    /// What a double click does. `launch` always hands files to their program, even archives.
+    pub fn open(&mut self, e: &Entry, launch: bool) {
         if let Loc::Net(_) = self.tab().loc { self.open_place(&Target::Remote(e.path.to_string_lossy().into_owned()), false); }
         else if self.tab().loc == Loc::Trash { self.properties(vec![e.clone()]); }
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
+        else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
+        else if actions::program(e) { let r = actions::start(&e.path); self.report(r); }
+        else if archive::is_archive(e.mime) && !self.apps.is_empty() && apps::for_mime(&self.apps, e.mime).is_empty() {
+            let mut filter = TextEdit::new("");
+            filter.focused = true;
+            self.dialog = Some(Dialog::OpenWith { mime: e.mime, paths: vec![e.path.clone()], filter, default: false });
+        }
         else { self.check("打不开文件", apps::open(std::slice::from_ref(&e.path))); }
     }
 
-    pub fn open_chosen(&mut self) {
+    pub fn open_chosen(&mut self, launch: bool) {
         let v = self.chosen();
-        if let [one] = &v[..] { self.open(one); return; }
+        if let [one] = &v[..] { self.open(one, launch); return; }
         if self.tab().loc == Loc::Trash { return; }
         let (dirs, files): (Vec<_>, Vec<_>) = v.into_iter().partition(|e| e.is_dir);
         for d in dirs { self.open_tab(Loc::Dir(d.path)); }
         // Each opens in the default app for its own type.
+        let (packed, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| !launch && archive::is_archive(f.mime));
+        self.extract(packed.into_iter().map(|f| f.path).collect(), false, None);
         for f in files { self.check("打不开文件", apps::open(&[f.path])); }
     }
 
@@ -485,6 +525,7 @@ impl App {
         match t.clone() {
             Target::Dir(p) => if new_tab { self.open_tab(Loc::Dir(p)) } else { self.go(Loc::Dir(p)) },
             Target::Trash => if new_tab { self.open_tab(Loc::Trash) } else { self.go(Loc::Trash) },
+            Target::Recent => if new_tab { self.open_tab(Loc::Recent) } else { self.go(Loc::Recent) },
             Target::Remote(u) => self.connect(u, None, new_tab),
             Target::Device(d) => self.spawn(move || Some(places::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), Msg::Go))),
         }
@@ -509,6 +550,7 @@ impl App {
     pub fn go_text(&mut self) {
         let s = self.path.text.trim().to_owned();
         if s.starts_with("trash:") { self.go(Loc::Trash); return; }
+        if s.starts_with("recent:") { self.go(Loc::Recent); return; }
         let p = mifm_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
             Some(r) if r.is_empty() || r.starts_with('/') => mifm_core::home().join(r.trim_start_matches('/')),
             _ => PathBuf::from(&s),
@@ -523,7 +565,7 @@ impl App {
 
     pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
         let v = self.chosen_paths();
-        if v.is_empty() || self.dir().is_none() { return; }
+        if v.is_empty() || !self.tab().loc.real() { return; }
         let uris: Vec<String> = v.iter().map(|p| mifm_core::to_uri(p)).collect();
         let text: Vec<String> = v.iter().map(|p| p.display().to_string()).collect();
         tx.copy_formats(ClipboardOffer::new()
@@ -536,8 +578,42 @@ impl App {
     pub fn paste(&mut self, dir: PathBuf, tx: &mut Tx) {
         tx.read_clipboard_format("x-special/gnome-copied-files", move |s: &mut App, data, tx| match data {
             Some(d) => s.paste_uris(&String::from_utf8_lossy(&d), dir),
-            None => tx.read_clipboard_format("text/uri-list", move |s: &mut App, data, _| if let Some(d) = data { s.paste_uris(&String::from_utf8_lossy(&d), dir); }),
+            None => tx.read_clipboard_format("text/uri-list", move |s: &mut App, data, tx| match data {
+                Some(d) => s.paste_uris(&String::from_utf8_lossy(&d), dir),
+                None => s.paste_image(dir, tx),
+            }),
         });
+    }
+
+    pub fn paste_link(&mut self, dir: PathBuf, tx: &mut Tx) {
+        tx.read_clipboard_format("text/uri-list", move |s: &mut App, data, tx| match data {
+            Some(d) => s.link_uris(&String::from_utf8_lossy(&d), dir),
+            None => tx.read_clipboard_format("x-special/gnome-copied-files", move |s: &mut App, data, _| if let Some(d) = data { s.link_uris(&String::from_utf8_lossy(&d), dir); }),
+        });
+    }
+    fn link_uris(&mut self, s: &str, dir: PathBuf) { self.transfer(Kind::Link, s.lines().filter_map(|l| mifm_core::from_uri(l.trim())).collect(), dir); }
+
+    /// Saves a copied picture as a file.
+    pub fn paste_image(&mut self, dir: PathBuf, tx: &mut Tx) {
+        tx.clipboard_formats(move |_: &mut App, all, tx| {
+            const KINDS: [(&str, &str); 8] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif"), ("image/svg+xml", "svg"), ("image/avif", "avif"), ("image/tiff", "tif"), ("image/bmp", "bmp")];
+            let Some((mime, ending)) = KINDS.into_iter().find(|k| all.iter().any(|a| a == k.0)) else { return };
+            tx.read_clipboard_format(mime, move |s: &mut App, data, _| {
+                let Some(d) = data.filter(|d| !d.is_empty()) else { return s.fail("粘贴失败", "剪贴板里的图片读不出来，请重新复制一次。") };
+                let name = format!("图片_{}.{ending}", jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d_%H-%M-%S"));
+                match ops::save_new(&dir, &name, &d) {
+                    Ok(p) => { s.did(Undo::Made(vec![p.clone()])); s.tab_mut().reveal = vec![p]; s.load(false); }
+                    Err(e) => s.fail("粘贴失败", e.to_string()),
+                }
+            });
+        });
+    }
+
+    /// Opens the folder menu once it's known what can be pasted, so it never changes on screen.
+    pub fn background_menu(&mut self, x: f32, y: f32, tx: &mut Tx) {
+        self.tab_mut().selected.clear();
+        self.menu = None;
+        tx.clipboard_formats(move |s: &mut App, all, _| if s.dialog.is_none() { s.menu = Some(Menu::new(x, y, crate::menu::background(s, &all))); });
     }
 
     fn paste_uris(&mut self, s: &str, dir: PathBuf) {
@@ -608,36 +684,171 @@ impl App {
         self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().and_then(ops::purge).err().into_iter().collect())));
     }
 
-    pub fn undo(&mut self) {
-        let Some(u) = self.undo.pop() else { return };
-        let (id, p) = self.job("正在撤销");
+    /// Remembers something to undo. What was undone before can't be redone after it.
+    fn did(&mut self, u: Undo) { self.undo.push(u); self.redo.clear(); }
+
+    /// Undoes the last thing, or with `back` false redoes what was undone.
+    pub fn undo(&mut self, back: bool) {
+        let Some(u) = (if back { &mut self.undo } else { &mut self.redo }).pop() else { return };
+        let (id, p) = self.job(if back { "正在撤销" } else { "正在重做" });
         self.spawn(move || {
             let mut errors = vec![];
-            match u {
-                Undo::Move(v) => for (from, to) in v.into_iter().rev() {
-                    let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
-                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已经存在，没有移回去", from.display())); }
-                    else if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
-                    else {
-                        let r = ops::transfer(Kind::Move, &[to], dir, Conflict::KeepBoth, &p);
-                        errors.extend(r.errors);
-                        for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
+            // Each step's opposite is a step too.
+            let other = match u {
+                Undo::Move(v) => {
+                    let mut done = vec![];
+                    for (from, to) in v.into_iter().rev() {
+                        let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
+                        if from.symlink_metadata().is_ok() { errors.push(format!("{} 已经存在，没有移回去", from.display())); continue; }
+                        if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
+                        else {
+                            let r = ops::transfer(Kind::Move, std::slice::from_ref(&to), dir, Conflict::KeepBoth, &p);
+                            errors.extend(r.errors);
+                            for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
+                        }
+                        if from.symlink_metadata().is_ok() { done.push((to, from)); }
                     }
-                },
-                Undo::Made(v) => errors = ops::to_trash(&v),
-                Undo::Trash(v) => match ops::trash_list() {
-                    // Newest first, so this finds what was trashed last.
-                    Ok(all) => { let items = v.iter().filter_map(|p| all.iter().find(|i| i.original_path() == *p).cloned()).collect(); errors.extend(ops::restore(items).err()); }
-                    Err(e) => errors.push(e),
-                },
-            }
-            Some(Msg::Refresh(id, errors))
+                    Undo::Move(done)
+                }
+                Undo::Made(v) => { errors = ops::to_trash(&v); Undo::Trash(v.into_iter().filter(|p| p.symlink_metadata().is_err()).collect()) }
+                Undo::Trash(v) => {
+                    match ops::trash_list() {
+                        // Newest first, so this finds what was trashed last.
+                        Ok(all) => { let items = v.iter().filter_map(|p| all.iter().find(|i| i.original_path() == *p).cloned()).collect(); errors.extend(ops::restore(items).err()); }
+                        Err(e) => errors.push(e),
+                    }
+                    Undo::Made(v.into_iter().filter(|p| p.symlink_metadata().is_ok()).collect())
+                }
+            };
+            Some(Msg::Undone(id, errors, other, back))
         });
+    }
+
+    // Archives and tools
+
+    /// Several with the same password are asked for once.
+    pub fn extract(&mut self, v: Vec<PathBuf>, here: bool, password: Option<String>) {
+        if v.is_empty() { return; }
+        let (id, p) = self.job("正在解压");
+        p.total.store(v.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>().max(1), Relaxed);
+        self.spawn(move || {
+            let (mut made, mut errors, mut locked, mut wrong) = (vec![], vec![], vec![], false);
+            for a in v {
+                if p.cancel.load(Relaxed) { break; }
+                let (m, e) = archive::extract(&a, here, password.as_deref(), &p);
+                made.extend(m);
+                match e {
+                    Some(archive::Failed::Password(w)) => { wrong |= w; locked.push(a); }
+                    Some(archive::Failed::Other(e)) => errors.push(format!("{}：{e}", a.file_name().unwrap_or_default().to_string_lossy())),
+                    None => {}
+                }
+            }
+            Some(Msg::Unpacked { id, made, errors, locked, here, wrong })
+        });
+    }
+
+    pub fn archive_dialog(&mut self) {
+        let v = self.chosen();
+        let (Some(first), Some(dir)) = (v.first(), self.dir()) else { return };
+        let name = if v.len() > 1 { Loc::Dir(dir).title() } else if first.is_dir { first.name.clone() } else { first.path.file_stem().unwrap_or_default().to_string_lossy().into_owned() };
+        let mut e = TextEdit::new(name.as_str());
+        e.focused = true;
+        e.set_selection(0, name.len());
+        let can = archive::formats();
+        let format = if can.contains(&self.prefs.format) { self.prefs.format } else { can.first().copied().unwrap_or(0) };
+        self.dialog = Some(Dialog::Archive { paths: v.into_iter().map(|e| e.path).collect(), name: e, format, password: TextEdit::new("").secure() });
+    }
+
+    /// Runs something that makes a new file from each selected one.
+    pub fn convert(&mut self, label: &'static str, f: impl FnOnce(&[PathBuf], &Progress) -> Report + Send + 'static) {
+        let v = self.chosen_paths();
+        if v.is_empty() { return; }
+        let (id, p) = self.job(label);
+        self.spawn(move || Some(Msg::Done(id, Kind::Copy, f(&v, &p))));
+    }
+
+    pub fn tool(&mut self, t: Tool) {
+        let v = self.chosen_paths();
+        match t {
+            Tool::Terminal => if let Some(d) = v.first().cloned().or_else(|| self.dir()) { let r = actions::open_terminal(&d); self.report(r); },
+            Tool::Code => {
+                let v = if v.is_empty() { self.dir().into_iter().collect() } else { v };
+                let r = apps::spawn(std::process::Command::new("code").arg("--").args(v));
+                self.report(r);
+            }
+            Tool::Png => self.convert("正在转换图片", actions::to_png),
+            Tool::Gif => self.convert("正在转换 GIF", actions::to_gif),
+            Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读不出多媒体信息".into(), e) })); },
+            Tool::Own => { let (id, _) = self.job("正在更改所有者"); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
+            Tool::CopyPath | Tool::Compress => {}
+        }
+    }
+
+    // Sidebar
+
+    /// Every section with all it could show.
+    pub fn sections(&self) -> [(&'static str, &'static str, Vec<Place>); 3] {
+        let one = |label: &str, icon, target| Place { label: label.into(), icon, target, eject: None };
+        let mut devices = vec![one("文件系统", "drive-harddisk-system-symbolic", Target::Dir("/".into()))];
+        devices.extend(self.devices.iter().chain(&self.phones).cloned());
+        let mut net = vec![one("浏览网络", "network-workgroup-symbolic", Target::Remote("network:///".into()))];
+        net.extend(self.shares.iter().cloned());
+        [("位置", "folder-symbolic", self.places.clone()), ("设备", "drive-harddisk-symbolic", devices), ("网络", "network-workgroup-symbolic", net)]
+    }
+
+    pub fn show_place(&mut self, key: &str) {
+        let h = &mut self.prefs.hide;
+        if h.iter().any(|k| k == key) { h.retain(|k| k != key); } else { h.push(key.into()); }
+        self.prefs.save();
+    }
+
+    /// Reads everything again: the folder, previews that failed, drives and the user's actions.
+    pub fn refresh(&mut self) {
+        self.thumbs.borrow_mut().retain(|_, t| !matches!(t.1, Thumb::None));
+        self.places = places::places(&self.special);
+        self.custom = custom::load();
+        if self.tab().search.as_ref().is_some_and(|q| !q.text.trim().is_empty()) { self.search(); } else { self.load(false); }
+        self.refresh_devices();
+        self.note("已刷新");
+    }
+
+    /// Says something in the status bar for a moment.
+    pub fn note(&mut self, s: &'static str) { self.said = Some((s, Instant::now() + Duration::from_millis(1500))); }
+
+    pub fn show_in_folder(&mut self, p: PathBuf) {
+        let Some(d) = p.parent() else { return };
+        self.go(Loc::Dir(d.into()));
+        self.tab_mut().reveal = vec![p];
+        self.apply_reveal(self.cur);
+    }
+
+    pub fn select_dialog(&mut self) {
+        let mut e = TextEdit::new("*");
+        e.focused = true;
+        e.set_selection(0, 1);
+        self.dialog = Some(Dialog::Select(e));
+    }
+
+    /// Bytes and items in the selected folders, once known. Asking starts counting.
+    pub fn folder_size(&self) -> Option<(u64, u64)> {
+        let (t, mut sum) = (self.tab(), self.sum.borrow_mut());
+        if sum.paths == t.selected && (sum.serial == t.serial || sum.size.is_none()) { return sum.size; }
+        let old = if sum.paths == t.selected { sum.size } else { None };
+        sum.stop.store(true, Relaxed);
+        *sum = Sum { paths: t.selected.clone(), serial: t.serial, size: old, stop: Arc::default() };
+        let (dirs, stop) = (self.shown().filter(|e| e.is_dir && t.selected.contains(&e.path)).map(|e| e.path.clone()).collect::<Vec<_>>(), sum.stop.clone());
+        self.spawn(move || {
+            // Someone moving through folders with the arrow keys doesn't stop at each.
+            std::thread::sleep(Duration::from_millis(120));
+            let s = dirs.iter().map(|p| ops::total_size(p, &stop)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1.saturating_sub(1)));
+            (!stop.load(Relaxed)).then_some(Msg::Sum(s, stop))
+        });
+        old
     }
 
     pub fn rename_dialog(&mut self) {
         let v = self.chosen();
-        if self.dir().is_none() { return; }
+        if !self.tab().loc.real() { return; }
         let [e] = &v[..] else {
             if v.is_empty() { return; }
             let mut find = TextEdit::new("");
@@ -664,7 +875,7 @@ impl App {
             if todo.is_empty() || todo.len() == before { break; }
         }
         self.tab_mut().reveal = done.iter().map(|d| d.1.clone()).collect();
-        if !done.is_empty() { self.undo.push(Undo::Move(done)); }
+        if !done.is_empty() { self.did(Undo::Move(done)); }
         self.end_job(0, errors);
         self.load(false);
     }
@@ -683,13 +894,34 @@ impl App {
         let Some(d) = self.dialog.take() else { return };
         let made = match d {
             Dialog::Rename(p, e) => match ops::rename(&p, e.text.trim()) {
-                Ok(to) => { if to != p { self.undo.push(Undo::Move(vec![(p, to.clone())])); } Ok(to) }
+                Ok(to) => { if to != p { self.did(Undo::Move(vec![(p, to.clone())])); } Ok(to) }
                 Err(x) => { self.fail("重命名失败", x.to_string()); return; }
             },
-            Dialog::NewDir(e) => self.dir().map(|d| ops::new_dir(&d, e.text.trim())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.undo.push(Undo::Made(vec![p.clone()]))),
-            Dialog::NewFile(e, t) => self.dir().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.undo.push(Undo::Made(vec![p.clone()]))),
+            Dialog::NewDir(e) => self.dir().map(|d| ops::new_dir(&d, e.text.trim())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
+            Dialog::NewFile(e, t) => self.dir().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
             Dialog::Delete(v) => { self.delete(v); return; }
+            Dialog::Archive { paths, name, format, password } => {
+                let Some(dir) = self.dir() else { return };
+                let n = name.text.trim().to_owned();
+                if let Err(e) = ops::valid_name(&n) { self.fail("压缩失败", e.to_string()); return; }
+                if self.prefs.format != format { self.prefs.format = format; self.prefs.save(); }
+                let (id, p) = self.job("正在压缩");
+                self.spawn(move || Some(Msg::Packed(id, archive::create(&paths, &dir, &n, format, if archive::FORMATS[format].2 { &password.text } else { "" }, &p))));
+                return;
+            }
+            Dialog::Unlock { paths, here, password, .. } => { self.extract(paths, here, Some(password.text.clone())); return; }
+            Dialog::Select(e) => { let v = self.shown().filter(|f| custom::matches(&e.text, &f.name)).map(|f| f.path.clone()).collect(); self.tab_mut().selected = v; return; }
+            Dialog::NameBookmark(u, e) => { let r = places::rename_bookmark(&u, &e.text).map_err(|e| e.to_string()); self.report(r); return; }
+            Dialog::EditAction { at, mut action, fields, .. } => {
+                let [name, command, patterns, range, submenu] = std::array::from_fn(|i| fields[i].text.trim().to_owned());
+                if name.is_empty() || command.is_empty() { self.dialog = Some(Dialog::EditAction { at, action, fields, error: "名称和命令都要填。" }); return; }
+                (action.name, action.command, action.patterns, action.range, action.submenu) = (name, command, patterns, range, submenu);
+                match at.and_then(|i| self.custom.get_mut(i)) { Some(a) => *a = action, None => self.custom.push(action) }
+                self.dialog = Some(Dialog::Actions);
+                self.save_actions();
+                return;
+            }
             Dialog::Login { uri, user, password, .. } => { self.connect(uri, Some((user.text.trim().to_owned(), password.text.clone())), false); return; }
             Dialog::EmptyTrash => { self.empty_trash(); return; }
             Dialog::Conflict { kind, sources, dir, .. } => { self.start(kind, sources, dir, Conflict::KeepBoth); return; }
@@ -703,7 +935,7 @@ impl App {
     }
 
     pub fn cancel(&mut self) {
-        if let Some(Dialog::Properties { stop, .. }) = self.dialog.take() { stop.store(true, Relaxed); }
+        match self.dialog.take() { Some(Dialog::Properties { stop, .. }) => stop.store(true, Relaxed), Some(Dialog::EditAction { .. }) => self.dialog = Some(Dialog::Actions), _ => {} }
     }
 
     pub fn properties(&mut self, entries: Vec<Entry>) {
@@ -716,16 +948,20 @@ impl App {
         self.dialog = Some(Dialog::Properties { entries, size: None, stop });
     }
 
-    pub fn toggle_executable(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
+    pub fn set_mode(&mut self, change: impl FnOnce(u32) -> u32) {
         let Some(Dialog::Properties { entries, .. }) = &mut self.dialog else { return };
         let [e] = &mut entries[..] else { return };
-        // Whoever may read it may then run it.
-        let mode = if e.mode & 0o111 != 0 { e.mode & !0o111 } else { e.mode | ((e.mode & 0o444) >> 2) };
-        match std::fs::set_permissions(&e.path, std::fs::Permissions::from_mode(mode & 0o7777)) { Ok(()) => e.mode = mode, Err(x) => self.fail("改不了权限", x.to_string()) }
+        let mode = change(e.mode);
+        match actions::set_mode(&e.path, mode) { Ok(()) => e.mode = mode, Err(x) => self.fail("改不了权限", x.to_string()) }
     }
 
-    pub fn probe(&self, dir: PathBuf) { self.spawn(move || { let (l, i) = actions::probe_paste(&dir); Some(Msg::Probe(dir, l, i)) }); }
+    pub fn save_actions(&mut self) { if let Err(e) = custom::save(&self.custom) { self.fail("自定义动作没有保存", e.to_string()); } }
+    pub fn edit_action(&mut self, at: Option<usize>) {
+        let a = at.and_then(|i| self.custom.get(i).cloned()).unwrap_or_else(|| custom::Action { patterns: "*".into(), types: [true; 6], ..Default::default() });
+        let mut fields = [&a.name, &a.command, &a.patterns, &a.range, &a.submenu].map(|s| TextEdit::new(s.as_str()));
+        fields[0].focused = true;
+        self.dialog = Some(Dialog::EditAction { at, action: a, fields, error: "" });
+    }
 
     pub fn program(&mut self, name: &str, args: &[&std::ffi::OsStr]) {
         let r = apps::spawn(std::process::Command::new(name).args(args));
@@ -774,7 +1010,7 @@ impl App {
     pub fn thumb(&self, e: &Entry) -> Option<Image> {
         // Every byte of a remote file comes over the wire.
         let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
-        if e.is_dir || e.size == 0 || e.size > limit || !matches!(self.tab().loc, Loc::Dir(_)) && self.tab().loc != Loc::Trash { return None; }
+        if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
             Some((m, t)) if *m == e.modified => return if let Thumb::Some(i) = t && i.is_ready() { Some(i.clone()) } else { None },
             _ => {}
@@ -807,6 +1043,7 @@ impl App {
         let mut any = !self.jobs.is_empty() | self.loaded.swap(false, Relaxed);
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
+        if let Some((_, until)) = self.said { if until > now { tx.wake_after(until - now); } else { self.said = None; any = true; } }
         for i in 0..self.tabs.len() {
             if !self.tabs[i].stale || self.tabs[i].loading { continue; }
             if let Some(wait) = self.tabs[i].rest.and_then(|r| r.checked_duration_since(now)).filter(|w| !w.is_zero()) { tx.wake_after(wait); continue; }
@@ -866,7 +1103,28 @@ impl App {
             }
             Msg::Interface => self.reload_theme(),
             Msg::Devices(d) => self.devices = d,
-            Msg::Phones(d) => self.phones = d,
+            Msg::Mounts(p, s) => (self.phones, self.shares) = (p, s),
+            Msg::Undone(id, errors, other, back) => {
+                let some = match &other { Undo::Move(v) => !v.is_empty(), Undo::Made(v) | Undo::Trash(v) => !v.is_empty() };
+                if some { (if back { &mut self.redo } else { &mut self.undo }).push(other); }
+                self.end_job(id, errors);
+                self.reload_all();
+            }
+            Msg::Unpacked { id, made, errors, locked, here, wrong } => {
+                self.end_job(id, errors);
+                if !locked.is_empty() && self.dialog.is_none() {
+                    let mut password = TextEdit::new("").secure();
+                    password.focused = true;
+                    self.dialog = Some(Dialog::Unlock { paths: locked, here, password, wrong });
+                }
+                self.made(made);
+            }
+            Msg::Packed(id, r) => match r {
+                Ok(p) => { self.end_job(id, vec![]); self.made(p.into_iter().collect()); }
+                Err(e) => { self.end_job(id, vec![]); self.fail("压缩失败", e); }
+            },
+            Msg::Info(p, v) => self.dialog = Some(Dialog::Info(p.file_name().unwrap_or_default().to_string_lossy().into_owned(), v)),
+            Msg::Sum(v, st) => { let mut s = self.sum.borrow_mut(); if Arc::ptr_eq(&s.stop, &st) { s.size = Some(v); } }
             Msg::Plugged => self.refresh_devices(),
             Msg::Opened(id, uri, r, new_tab) => {
                 self.jobs.retain(|j| j.id != id);
@@ -887,23 +1145,32 @@ impl App {
             Msg::Error(t, b) => self.fail(&t, b),
             Msg::Done(id, kind, r) => {
                 let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
-                if !r.made.is_empty() { self.undo.push(if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) }); }
+                if !r.made.is_empty() { self.did(if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) }); }
                 self.end_job(id, r.errors);
                 if to.first().and_then(|p| p.parent()) == self.dir().as_deref() { self.tab_mut().reveal = to; }
                 self.reload_all();
             }
             Msg::Trashed(id, v, errors) => {
                 let gone: Vec<PathBuf> = v.into_iter().filter(|p| p.symlink_metadata().is_err()).collect();
-                if !gone.is_empty() { self.undo.push(Undo::Trash(gone)); }
+                if !gone.is_empty() { self.did(Undo::Trash(gone)); }
                 self.end_job(id, errors);
                 self.reload_all();
             }
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
-            Msg::Probe(dir, link, image) => if self.dir() == Some(dir.clone()) && let Some(m) = &mut self.menu { m.add_paste(actions::paste_actions(&dir, link, image)); },
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
             Msg::Thumb(p, m, t) => { let v = t.map_or(Thumb::None, |f| Thumb::Some(self.images.file_scaled(f, 256.0, 1.0))); self.thumbs.borrow_mut().insert(p, (m, v)); }
         }
     }
+
+    /// Selects new files, when they're in the folder on screen.
+    fn made(&mut self, v: Vec<PathBuf>) {
+        if v.is_empty() { return; }
+        if v[0].parent() == self.dir().as_deref() { self.tab_mut().reveal = v.clone(); }
+        self.did(Undo::Made(v));
+        self.reload_all();
+    }
+
+    pub fn said(&self) -> Option<&'static str> { self.said.map(|s| s.0) }
 
     fn reload_theme(&mut self) {
         let t = theme::load();

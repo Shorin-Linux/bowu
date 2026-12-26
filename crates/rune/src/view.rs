@@ -1,12 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
+use mifm_core::actions;
 use mifm_core::apps;
+use mifm_core::archive;
+use mifm_core::custom;
+use mifm_core::mime::describe;
 use mifm_core::list::{Entry, SortBy};
 use mifm_core::ops::Conflict;
 use mifm_core::places::{Place, Target};
 use mifm_core::theme::Rgba;
-use rune::{Align, Anim, Color, Cx, DragItem, El, Family, GrowthSpec, Image, Phase, PointerButton, PointerPress, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input};
+use rune::{Align, Anim, Color, Cx, DragItem, El, Family, GrowthSpec, Image, Phase, PointerButton, PointerPress, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Transition, Tx, col, el, row, spacer, text, text_input};
 
 use crate::keys;
 use crate::menu::{self, Item, Menu};
@@ -65,7 +69,7 @@ fn toolbar(s: &App, l: &Look) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
     let path = row().h(38.0).grow(1.0).min_w(0.0).px(12.0).gap(8.0).center_y().radius(12.0).fill(l.field)
-        .child(glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Net(_) => "network-workgroup-symbolic", Loc::Dir(p) => s.special.iter().find(|d| d.0 == *p).map_or("folder-symbolic", |d| d.2) }, 16.0, l.accent))
+        .child(glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Recent => "document-open-recent-symbolic", Loc::Net(_) => "network-workgroup-symbolic", Loc::Dir(p) => s.special.iter().find(|d| d.0 == *p).map_or("folder-symbolic", |d| d.2) }, 16.0, l.accent))
         .child(text_input(&s.path, l.font).key("path").label("位置").single_line().grow(1.0).color(l.text)
             .on_edit(|s: &mut App| &mut s.path).on_submit(|s: &mut App, _| s.go_text())
             .on_input_key(|s: &mut App, ev, _| { if ev.key == rune::Key::Escape { let i = s.cur; s.switch(i); s.path.focused = false; true } else { false } }));
@@ -80,7 +84,7 @@ fn toolbar(s: &App, l: &Look) -> El {
         bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).border(1.0, l.accent.alpha(0.5))
             .child(text_input(q, l.font).key("search").label("搜索").single_line().grow(1.0).color(l.text).placeholder("在这个文件夹里搜索", l.dim)
                 .on_edit_opt(|s: &mut App| s.tab_mut().search.as_mut()).on_input_change(|s: &mut App, _| s.search())
-                .on_submit(|s: &mut App, _| if s.tab().shown.len() == 1 { s.select_all(); s.open_chosen(); })
+                .on_submit(|s: &mut App, _| if s.tab().shown.len() == 1 { s.select_all(); s.open_chosen(false); })
                 .on_input_key(|s: &mut App, ev, _| if ev.key == rune::Key::Escape { keys::stop_search(s); true } else { false })));
     }
     bar.child(button(s, l, "find", "edit-find-symbolic", "搜索", true, |s, _| if s.tab().search.is_some() { keys::stop_search(s) } else { keys::start_search(s) }))
@@ -89,18 +93,18 @@ fn toolbar(s: &App, l: &Look) -> El {
 fn heading(l: &Look, t: &str) -> El { row().h(34.0).pl(12.0).center_y().child(text(t).font(l.bold).color(l.text)) }
 
 fn sidebar(s: &App, l: &Look) -> El {
-    let mut v = col().w_full().pb(8.0).child(heading(l, "位置"));
-    for p in &s.places { v = v.child(place(s, l, p)); }
-    let root = Place { label: "文件系统".into(), icon: "drive-harddisk-system-symbolic", target: Target::Dir("/".into()), eject: None };
-    v = v.child(heading(l, "设备")).child(place(s, l, &root));
-    for p in s.devices.iter().chain(&s.phones) { v = v.child(place(s, l, p)); }
-    let net = Place { label: "浏览网络".into(), icon: "network-workgroup-symbolic", target: Target::Remote("network:///".into()), eject: None };
-    v = v.child(heading(l, "网络")).child(place(s, l, &net));
-    col().key("side").w(SIDE).h_full().scroll(ScrollSpec::default()).child(v)
+    let mut v = col().w_full().pb(8.0);
+    for (label, _, places) in s.sections() {
+        let shown: Vec<&Place> = places.iter().filter(|p| !s.prefs.hide.contains(&p.key())).collect();
+        if shown.is_empty() { continue; }
+        v = v.child(heading(l, label)).children(shown.into_iter().map(|p| place(s, l, p)));
+    }
+    col().key("side").label("侧栏").w(SIDE).h_full().scroll(ScrollSpec::default()).child(v)
+        .on_secondary_press(|s: &mut App, p: PointerPress, _| s.menu = Some(Menu::new(p.x, p.y, menu::sidebar(s))))
 }
 
 fn place(s: &App, l: &Look, p: &Place) -> El {
-    let here = match (&p.target, &s.tab().loc) { (Target::Dir(a), Loc::Dir(b)) => a == b, (Target::Trash, Loc::Trash) => true, (Target::Remote(a), Loc::Net(b)) => a == b, _ => false };
+    let here = match (&p.target, &s.tab().loc) { (Target::Dir(a), Loc::Dir(b)) => a == b, (Target::Trash, Loc::Trash) | (Target::Recent, Loc::Recent) => true, (Target::Remote(a), Loc::Net(b)) => a == b, _ => false };
     let (t, t2, pm) = (p.target.clone(), p.target.clone(), p.clone());
     let mut e = row().key(format!("place-{:?}", p.target)).label(p.label.clone()).h(36.0).w_full().px(8.0).center_y().child(
         row().h(34.0).grow(1.0).min_w(0.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if here { l.accent.alpha(0.2) } else { Color::TRANSPARENT }).hover(if here { l.accent.alpha(0.2) } else { l.hover })
@@ -137,12 +141,20 @@ fn status(s: &App, l: &Look) -> El {
     let all: Vec<&Entry> = if sel.is_empty() { s.shown().collect() } else { sel };
     let dirs = all.iter().filter(|e| e.is_dir).count();
     let (files, size) = (all.len() - dirs, all.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
+    // Counting over the network would take ages.
+    let local = t.loc.real() && !all.iter().any(|e| mifm_core::remote::is_remote(&e.path));
     let mut p = vec![];
-    if let ([e], false) = (&all[..], t.selected.is_empty()) { p.push(format!("“{}”", e.name)); if !e.is_dir { p.push(mifm_core::human_size(size)); } p.push(if e.is_dir { "文件夹".into() } else { e.mime.into() }); }
+    if let Some(n) = s.said() { p.push(n.to_owned()); }
+    if let ([e], false) = (&all[..], t.selected.is_empty()) { p.push(format!("“{}”", e.name)); 
+        if !e.is_dir { p.push(mifm_core::human_size(size)); }
+        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", mifm_core::human_size(b)))); }
+        p.push(describe(e.mime).into());
+    }
     else {
         if !t.selected.is_empty() { p.push("已选中".into()); }
         if dirs > 0 { p.push(format!("{dirs} 个文件夹")); }
         if files > 0 { p.push(format!("{files} 个文件：{}", mifm_core::human_size(size))); }
+        if !t.selected.is_empty() && dirs > 0 && local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| format!("共 {}", mifm_core::human_size(b + size)))); }
         if all.is_empty() { p.push(if t.loading { "正在读取…" } else { "没有文件" }.into()); }
     }
     if let Some(n) = t.free { p.push(format!("可用空间：{}", mifm_core::human_size(n))); }
@@ -233,23 +245,19 @@ fn files(s: &App, l: &Look, width: f32) -> El {
                 Phase::Up => s.band = None,
             }
         })
-        .on_secondary_press(|s: &mut App, p: PointerPress, _| {
-            s.tab_mut().selected.clear();
-            s.menu = Some(Menu::new(p.x, p.y, menu::background(s)));
-            if let Some(d) = s.dir() { s.probe(d); }
-        })
+        .on_secondary_press(|s: &mut App, p: PointerPress, tx| s.background_menu(p.x, p.y, tx))
         .on_drop_files(|s: &mut App, f, tx| if let Some(d) = s.dir() { s.dropped(f, d, tx); })
         .on_drop_hover(|s: &mut App, on, _| s.drop_on = if on { s.dir() } else { None });
     if over { card = card.border(2.0, l.accent.alpha(0.6)); }
     if let Some(e) = &t.error { card = card.child(notice(l, &format!("打不开这个文件夹：{e}"))); }
-    else if t.shown.is_empty() && !t.loading { card = card.child(notice(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现网络上的电脑。可以在路径栏输入地址，例如 smb://192.168.0.1/" } else { "文件夹是空的" })); }
+    else if t.shown.is_empty() && !t.loading { card = card.child(notice(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if t.loc == Loc::Recent { "没有最近访问的文件" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现网络上的电脑。可以在路径栏输入地址，例如 smb://192.168.0.1/" } else { "文件夹是空的" })); }
     row().w_full().grow(1.0).min_h(0.0).pr(8.0).child(card)
 }
 
 fn notice(l: &Look, t: &str) -> El { row().pin(Some(20.0), Some(60.0), Some(20.0), None).justify_center().child(text(t.to_owned()).font(l.font).color(l.dim).wrap()) }
 
 fn drag_item(s: &App, p: &Path) -> Option<DragItem> {
-    if s.dir().is_none() { return None; }
+    if !s.tab().loc.real() { return None; }
     let v = if s.tab().selected.contains(p) { s.chosen_paths() } else { vec![p.to_owned()] };
     Some(v.into_iter().fold(DragItem::new(), |d, p| d.file(p)).allow_move().within_app())
 }
@@ -261,8 +269,8 @@ fn wire(e: El, f: &Entry) -> El {
     let (open, dir) = (f.clone(), f.is_dir);
     let mut e = e.role("option").label(f.name.clone())
         .on_press(move |s: &mut App, tx: &mut Tx| { s.path.focused = false; let m = tx.mods(); s.click(&a, m.ctrl, m.shift) })
-        .on_double_press(move |s: &mut App, tx: &mut Tx| if !tx.mods().ctrl && !tx.mods().shift { s.open(&open) })
-        .on_middle_press(move |s: &mut App| if dir && s.tab().loc != Loc::Trash { let c = s.cur; s.open_tab(Loc::Dir(b.clone())); s.switch(c); })
+        .on_double_press(move |s: &mut App, tx: &mut Tx| if !tx.mods().ctrl && !tx.mods().shift { s.open(&open, false) })
+        .on_middle_press(move |s: &mut App| if dir && matches!(s.tab().loc, Loc::Dir(_)) { let c = s.cur; s.open_tab(Loc::Dir(b.clone())); s.switch(c); })
         .on_secondary_press(move |s: &mut App, p: PointerPress, _| { if !s.tab().selected.contains(&d) { s.click(&d, false, false); } s.menu = Some(Menu::new(p.x, p.y, menu::files(s))); })
         .drag_out(move |s: &App| drag_item(s, &m))
         .on_drag_start(move |s: &mut App, _: &mut Tx| { s.dragging = true; if !s.tab().selected.contains(&g) { s.click(&g, false, false); } })
@@ -313,7 +321,7 @@ fn list_row(s: &App, l: &Look, f: &Entry) -> El {
     let e = row().key(format!("file-{}", f.path.display())).w_full().h(LIST_ROW).pl(10.0).pr(8.0).center_y().fill(if on { l.selected } else { Color::TRANSPARENT }).hover(if on { l.selected } else { l.hover })
         .child(file_picture(s, f, 20.0).opacity(if s.cut.contains(&f.path) || f.hidden() { 0.5 } else { 1.0 }))
         .child(row().grow(1.0).min_w(0.0).px(8.0).child(text(name).font(l.font).color(l.text).grow(1.0).truncate_middle()))
-        .child(small(if f.is_dir { String::new() } else { mifm_core::human_size(f.size) }, 100.0)).child(small(if f.is_dir { "文件夹".into() } else { f.mime.into() }, 170.0)).child(small(when(f.modified), 150.0));
+        .child(small(if f.is_dir { String::new() } else { mifm_core::human_size(f.size) }, 100.0)).child(small(describe(f.mime).into(), 170.0)).child(small(when(f.modified), 150.0));
     wire(e, f)
 }
 
@@ -326,7 +334,7 @@ fn height(v: &[Item]) -> f32 { v.iter().map(|i| if matches!(i, Item::Line) { LIN
 fn menu_layer(s: &App, l: &Look, m: &Menu, w: f32, h: f32) -> El {
     const W: f32 = 270.0;
     let (x, y) = (m.x.min(w - W - 4.0).max(4.0), m.y.min(h - height(&m.items) - 4.0).max(4.0));
-    let mut e = el().key(format!("menu-layer-{}", m.id)).hover_motion_within(Anim::INSTANT, Anim::INSTANT).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    let mut e = el().key(format!("menu-layer-{}", m.id)).transition(Transition::none()).mount_whole().hover_motion_within(Anim::INSTANT, Anim::INSTANT).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_background_press(|s: &mut App| s.menu = None).on_secondary_press(|s: &mut App, _: PointerPress, _| s.menu = None)
         .child(panel(s, l, &m.items, x, y, W, h, m.sub, true, format!("menu-{}", m.id)));
     if let Some(i) = m.sub && let Some(Item::Sub { items, .. }) = m.items.get(i) {
@@ -346,7 +354,8 @@ fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open
         v = v.child(match it {
             Item::Line => col().h(LINE).w_full().justify_center().child(el().h(1.0).w_full().fill(l.border.alpha(0.6))),
             Item::Do { label, icon, hint, cmd, on } => {
-                let e = base(label, icon, *on).child(text(*hint).font(l.small).color(l.dim)).on_hover(move |s: &mut App| if top && let Some(m) = &mut s.menu { m.sub = None; });
+                let (label, icon, hint): (&str, &str, &str) = if s.shift && matches!(cmd, menu::Cmd::Trash) { ("永久删除…", "edit-delete-symbolic", "Shift+Delete") } else { (label, icon, hint) };
+                let e = base(label, icon, *on).child(text(hint.to_owned()).font(l.small).color(l.dim)).on_hover(move |s: &mut App| if top && let Some(m) = &mut s.menu { m.sub = None; });
                 let cmd = cmd.clone();
                 if *on { e.hover(l.text.alpha(0.1)).press(l.accent.alpha(0.35)).press_motion(Anim::INSTANT, Anim::INSTANT).on_press(move |s: &mut App, tx: &mut Tx| menu::run(s, cmd.clone(), tx)) } else { e.on_background_press(|_: &mut App| {}) }
             }
@@ -354,7 +363,7 @@ fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open
                 .on_hover(move |s: &mut App| if let Some(m) = &mut s.menu { m.sub = Some(i); }).on_press(move |s: &mut App| if let Some(m) = &mut s.menu { m.sub = Some(i); }),
         });
     }
-    let e = col().key(key).role("menu").absolute(x, y).w(w).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {});
+    let e = col().key(key).transition(Transition::none()).mount_whole().role("menu").absolute(x, y).w(w).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {});
     if height(items) > h - 8.0 { e.h(h - 8.0).child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(v)) } else { e.child(v) }
 }
 
@@ -394,6 +403,49 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         Dialog::NewDir(e) => ("新建文件夹".into(), vec![field(e, "")], vec![cancel(), push("ok", "创建", true, App::confirm)]),
         Dialog::NewFile(e, _) => ("新建文件".into(), vec![field(e, "")], vec![cancel(), push("ok", "创建", true, App::confirm)]),
         Dialog::Delete(v) => (format!("永久删除{}？", names(v)), vec![para("删除后无法恢复。".into())], vec![cancel(), danger("永久删除")]),
+        Dialog::Select(e) => ("按名称选择".into(), vec![input(l, e, "pattern", "例如 *.jpg;*.png", |d| if let Dialog::Select(e) = d { Some(e) } else { None }), para("* 代表任意文字，? 代表一个字，多个条件用分号隔开。".into())], vec![cancel(), push("ok", "选择", true, App::confirm)]),
+        Dialog::NameBookmark(_, e) => ("改显示名称".into(), vec![input(l, e, "bookmark", "留空则用文件夹的名称", |d| if let Dialog::NameBookmark(_, e) = d { Some(e) } else { None }), para("只改侧栏里显示的名称，文件夹本身不变。".into())], vec![cancel(), push("ok", "确定", true, App::confirm)]),
+        Dialog::Info(name, v) => (name.clone(), v.iter().map(|(k, t)| row().w_full().gap(12.0).child(text(*k).font(l.font).color(l.dim).w(60.0)).child(text(t.clone()).font(l.font).color(l.text).grow(1.0).min_w(0.0).wrap_anywhere())).collect(), vec![push("ok", "关闭", true, App::cancel)]),
+        Dialog::Unlock { paths, password, wrong, .. } => {
+            let t = if *wrong { "密码不对，请再试一次。" } else { "这个压缩包有密码。" };
+            (format!("解压{}", names(paths)), vec![para(t.into()), input(l, password, "password", "密码", |d| if let Dialog::Unlock { password, .. } = d { Some(password) } else { None })], vec![cancel(), push("ok", "解压", true, App::confirm)])
+        }
+        Dialog::Archive { paths, name, format, password } => {
+            let mut chips = row().w_full().gap(6.0);
+            for i in archive::formats() {
+                let on = i == *format;
+                chips = chips.child(row().key(format!("format-{i}")).label(archive::FORMATS[i].0).checked(on).h(32.0).px(13.0).center().radius(9.0).fill(if on { l.accent } else { l.field }).hover(if on { l.accent } else { l.text.alpha(0.16) })
+                    .child(text(archive::FORMATS[i].0).font(l.font).color(if on { l.accent_text } else { l.text })).on_press(move |s: &mut App| if let Some(Dialog::Archive { format, .. }) = &mut s.dialog { *format = i; }));
+            }
+            let mut v = vec![input(l, name, "archive-name", "名称", |d| if let Dialog::Archive { name, .. } = d { Some(name) } else { None }), chips, para(archive::FORMATS[*format].1.into())];
+            if archive::FORMATS[*format].2 { v.push(input(l, password, "archive-password", "密码（可以不填）", |d| if let Dialog::Archive { password, .. } = d { Some(password) } else { None })); }
+            (format!("压缩{}", names(paths)), v, vec![cancel(), push("ok", "压缩", true, App::confirm)])
+        }
+        Dialog::Actions => {
+            let mut v = col().w_full().gap(2.0);
+            let n = s.custom.len();
+            for (i, a) in s.custom.iter().enumerate() {
+                v = v.child(row().key(format!("action-{i}")).label(a.name.clone()).w_full().h(46.0).pl(10.0).pr(4.0).gap(4.0).center_y().radius(8.0).hover(l.hover).on_press(move |s: &mut App| s.edit_action(Some(i)))
+                    .child(col().grow(1.0).min_w(0.0).child(text(a.name.clone()).font(l.font).color(l.text).truncate()).child(text(a.command.clone()).font(l.small).color(l.dim).truncate()))
+                    .child(button(s, l, "up", "go-up-symbolic", "上移", i > 0, move |s, _| { s.custom.swap(i, i - 1); s.save_actions(); }))
+                    .child(button(s, l, "down", "go-down-symbolic", "下移", i + 1 < n, move |s, _| { s.custom.swap(i, i + 1); s.save_actions(); }))
+                    .child(button(s, l, "remove", "edit-delete-symbolic", "删除", true, move |s, _| { s.custom.remove(i); s.save_actions(); })));
+            }
+            let body = if n == 0 { para("把自己的命令加进右键菜单。还没有添加。".into()) } else { col().key("actions").w_full().max_h(360.0).scroll(ScrollSpec::default()).child(v) };
+            ("自定义动作".into(), vec![body], vec![push("cancel", "关闭", false, App::cancel), push("add", "添加…", true, |s| s.edit_action(None))])
+        }
+        Dialog::EditAction { at, action, fields, error } => {
+            const HINTS: [(&str, &str, &str); 5] = [("a-name", "名称", "右键菜单里显示的名称"), ("a-command", "命令", "例如 gimp %F"), ("a-patterns", "文件名", "例如 *.jpg;*.png，* 表示全部"), ("a-range", "数量", "例如 2-5，留空则不限"), ("a-submenu", "子菜单", "留空则直接放在菜单里")];
+            let mut v: Vec<El> = (0..5).map(|i| row().w_full().gap(10.0).center_y().child(text(HINTS[i].1).font(l.font).color(l.dim).w(52.0))
+                .child(input(l, &fields[i], HINTS[i].0, HINTS[i].2, move |d| if let Dialog::EditAction { fields, .. } = d { Some(&mut fields[i]) } else { None }).grow(1.0).min_w(0.0))).collect();
+            v.insert(2, para("%f 选中的文件，%F 选中的全部文件，%d 所在文件夹，%n 文件名，%u 网址形式。大写表示全部。".into()));
+            v.push(text("在选中这些时显示").font(l.font).color(l.dim));
+            for r in [0..3, 3..6] {
+                v.push(row().w_full().children(r.map(|i| check(s, l, custom::TYPES[i].0, custom::TYPES[i].1, action.types[i]).w(138.0).on_press(move |s: &mut App| if let Some(Dialog::EditAction { action, .. }) = &mut s.dialog { action.types[i] = !action.types[i]; }))));
+            }
+            if !error.is_empty() { v.push(text(*error).font(l.font).color(red)); }
+            (if at.is_some() { "编辑动作" } else { "添加动作" }.into(), v, vec![cancel(), push("ok", "保存", true, App::confirm)])
+        }
         Dialog::EmptyTrash => ("清空回收站？".into(), vec![para(if s.tab().loc == Loc::Trash { format!("里面的 {} 项会被永久删除，无法恢复。", s.trash_count()) } else { "里面的所有文件会被永久删除，无法恢复。".into() })], vec![cancel(), danger("清空")]),
         Dialog::Conflict { sources, dir, names, .. } => {
             fn pick(s: &mut App, how: Conflict) { if let Some(Dialog::Conflict { kind, sources, dir, .. }) = s.dialog.take() { s.start(kind, sources, dir, how); } }
@@ -402,11 +454,11 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                 let more = if names.len() > 5 { format!("\n还有 {} 项", names.len() - 5) } else { String::new() };
                 (format!("{} 项已存在", names.len()), vec![para(format!("“{place}”里已有这些同名的项目：")), para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
             };
-            body.push(para("替换：原有的移到回收站\n保留两者：新的自动加上编号".into()));
+            body.push(para("替换：原有的移到回收站\n都保留：自动重命名添加编号".into()));
             let mut b = vec![cancel()];
             // With a single file, skipping is the same as cancelling.
             if sources.len() > 1 { b.push(push("skip", "跳过同名的", false, |s| pick(s, Conflict::Skip))); }
-            b.extend([push("both", "保留两者", false, |s| pick(s, Conflict::KeepBoth)), push("replace", "替换", false, |s| pick(s, Conflict::Replace))]);
+            b.extend([push("both", "都保留", false, |s| pick(s, Conflict::KeepBoth)), push("replace", "替换", false, |s| pick(s, Conflict::Replace))]);
             (title, body, b)
         }
         Dialog::Login { uri, user, password, wrong } => {
@@ -438,10 +490,17 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             let mut v = vec![];
             if let [e] = &entries[..] {
                 v.push(row().w_full().justify_center().child(file_picture(s, e, 64.0)));
-                v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { e.mime.into() }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
+                v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
                 if e.is_link && let Ok(t) = std::fs::read_link(&e.path) { v.push(line("链接到", t.display().to_string())); }
-                v.extend([line("大小", total), line("修改时间", when(e.modified)), line("权限", mode(e.mode))]);
-                if !e.is_dir && s.tab().loc != Loc::Trash { v.push(check(s, l, "exec", "允许作为程序运行", e.mode & 0o111 != 0).on_press(App::toggle_executable)); }
+                v.extend([line("大小", total), line("修改时间", when(e.modified)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
+                if s.tab().loc != Loc::Trash {
+                    // Whoever may read it may then run it.
+                    if !e.is_dir { v.push(check(s, l, "exec", "允许作为程序运行", e.mode & 0o111 != 0).on_press(|s: &mut App| s.set_mode(|m| if m & 0o111 != 0 { m & !0o111 } else { m | ((m & 0o444) >> 2) }))); }
+                    for (k, who, shift) in [("own", "所有者可以", 6), ("grp", "群组可以", 3), ("all", "其他人可以", 0)] {
+                        let bit = |name: &str, i: u32| { let b = 1 << (shift + i); check(s, l, k, name, e.mode & b != 0).key(format!("{k}-{i}")).on_press(move |s: &mut App| s.set_mode(|m| m ^ b)) };
+                        v.push(row().w_full().gap(18.0).center_y().child(text(who).font(l.font).color(l.dim).w(84.0)).child(bit("读取", 2)).child(bit("修改", 1)).child(bit(if e.is_dir { "进入" } else { "执行" }, 0)));
+                    }
+                }
             } else { v.extend([line("选中", format!("{} 项", entries.len())), line("大小", total)]); }
             ("属性".into(), v, vec![push("ok", "关闭", true, App::cancel)])
         }
@@ -449,6 +508,14 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
     let card = col().key("dialog").role("dialog").label(title.clone()).modal(true, |s: &mut App| s.cancel()).w(460.0).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(1.0, l.border).shadow(10.0, 40.0, Color::BLACK.alpha(0.5))
         .child(text(title).font(l.bold).color(l.text)).children(body).child(row().w_full().gap(8.0).child(spacer()).children(buttons));
     el().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill(Color::BLACK.alpha(0.35)).child(card)
+}
+
+/// A text field of the open dialog; `get` finds what it edits.
+fn input(l: &Look, e: &TextEdit, key: &'static str, hint: &'static str, get: impl Fn(&mut Dialog) -> Option<&mut TextEdit> + 'static) -> El {
+    let t = text_input(e, l.font).key(key).label(hint).single_line().grow(1.0).color(l.text).placeholder(hint, l.dim)
+        .on_edit_opt(move |s: &mut App| s.dialog.as_mut().and_then(&get))
+        .on_submit(|s: &mut App, _| s.confirm()).on_input_key(|s: &mut App, ev, _| if ev.key == rune::Key::Escape { s.cancel(); true } else { false });
+    row().w_full().h(38.0).px(12.0).center_y().radius(10.0).fill(l.field).child(if key.ends_with("password") { t.secure() } else { t })
 }
 
 fn check(s: &App, l: &Look, key: &'static str, label: &str, on: bool) -> El {

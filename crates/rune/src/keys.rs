@@ -15,7 +15,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         match ev.key {
             Key::Escape => s.cancel(),
             // Choosing for the user would be wrong where the buttons differ this much.
-            Key::Enter if !matches!(s.dialog, Some(Dialog::Conflict { .. } | Dialog::OpenWith { .. })) => s.confirm(),
+            Key::Enter if !matches!(s.dialog, Some(Dialog::Conflict { .. } | Dialog::OpenWith { .. } | Dialog::Actions)) => s.confirm(),
             _ => return false,
         }
         return true;
@@ -30,8 +30,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             let cmd = match (c, m.shift) {
                 ('c', false) => Cmd::Copy, ('x', false) => Cmd::Cut, ('a', false) => Cmd::SelectAll, ('i', true) => Cmd::Invert,
                 ('v', false) => match s.dir() { Some(d) => Cmd::Paste(d), None => return true },
-                ('v', true) => { paste_smart(s, "link"); return true; }
-                ('z', false) => Cmd::Undo, ('n', true) => Cmd::NewDir, ('n', false) => Cmd::NewWindow, ('t', false) => Cmd::NewTab, ('h', false) => Cmd::Hidden, ('r', false) => Cmd::Reload,
+                ('v', true) => match s.dir() { Some(d) => Cmd::PasteLink(d), None => return true },
+                ('z', false) => Cmd::Undo, ('z', true) | ('y', false) => Cmd::Redo, ('s', false) => { s.select_dialog(); return true; } ('n', true) => Cmd::NewDir, ('n', false) => Cmd::NewWindow, ('t', false) => Cmd::NewTab, ('h', false) => Cmd::Hidden, ('r', false) => Cmd::Reload,
                 ('d', false) => match s.dir() { Some(d) => Cmd::Bookmark(d), None => return true },
                 ('+' | '=', _) => Cmd::Zoom(1), ('-', _) => Cmd::Zoom(-1),
                 ('0', _) => { s.set_prefs(|p| p.zoom = 4); return true; }
@@ -50,7 +50,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Up if m.alt => s.up(),
         Key::Home if m.alt => s.go(Loc::Dir(mifm_core::home())),
         Key::Enter if m.alt => run(s, Cmd::Properties, tx),
-        Key::Down if m.alt => s.open_chosen(),
+        Key::Down if m.alt => s.open_chosen(false),
         Key::BrowserBack => s.back(),
         Key::BrowserForward => s.forward(),
         Key::Left if !s.prefs.list => s.move_cursor(-1, m.shift, tx),
@@ -63,26 +63,19 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::PageDown => s.move_cursor(cols * 6, m.shift, tx),
         Key::Home => s.move_cursor(isize::MIN / 2, m.shift, tx),
         Key::End => s.move_cursor(isize::MAX / 2, m.shift, tx),
-        Key::Enter => s.open_chosen(),
+        Key::Enter => s.open_chosen(false),
         Key::Backspace => s.up(),
         Key::Delete if m.shift => run(s, Cmd::Delete, tx),
         Key::Delete => s.trash(),
         Key::Function(2) => s.rename_dialog(),
         Key::Function(5) => run(s, Cmd::Reload, tx),
         Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else { s.tab_mut().selected.clear() } }
-        Key::Text(t) if m.alt && t == "t" => if let Some(d) = s.dir() && let Some(a) = mifm_core::actions::actions(&d, &[]).into_iter().find(|a| a.label == "在此处打开终端") { run(s, Cmd::Run(a), tx); },
-        Key::Text(t) if m.cmd && m.alt && t == "v" => paste_smart(s, "image"),
+        Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() { s.tab_mut().selected.clear(); run(s, Cmd::Tool(mifm_core::actions::Tool::Terminal), tx); },
+        Key::Text(t) if m.cmd && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
         Key::Text(t) if !m.alt && !m.cmd && !t.trim().is_empty() => s.type_ahead(t, tx),
         _ => return false,
     }
     true
-}
-
-/// The Thunar extension's own shortcuts: Ctrl+Shift+V pastes links and Ctrl+Alt+V images.
-fn paste_smart(s: &mut App, mode: &str) {
-    let Some(d) = s.dir() else { return };
-    let v = mifm_core::actions::paste_actions(&d, mode == "link", mode == "image");
-    if let Some(a) = v.first() { let r = a.run(); s.report(r); }
 }
 
 pub fn focus_path(s: &mut App) {
