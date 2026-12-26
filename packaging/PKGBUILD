@@ -4,7 +4,7 @@ pkgver=0.1.0.r25.ge59d12c
 pkgrel=1
 pkgdesc='Fast, Thunar-like file manager that follows your GTK theme'
 arch=('x86_64')
-license=('LicenseRef-unknown')
+license=('MIT')
 depends=('glibc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
          'glib2' 'hicolor-icon-theme' 'util-linux' 'coreutils' '7zip' 'libarchive')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
