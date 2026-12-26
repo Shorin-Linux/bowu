@@ -1,5 +1,6 @@
 //! The context menu: what it offers and what each item does.
 
+use std::time::Instant;
 use std::path::PathBuf;
 
 use bowu_core::actions::{self, Tool};
@@ -22,7 +23,7 @@ pub enum Cmd {
 #[derive(Clone, Debug)]
 pub enum Item { Do { label: String, icon: String, hint: &'static str, cmd: Cmd, on: bool }, Sub { label: String, icon: String, items: Vec<Item> }, Line }
 
-pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize> }
+pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize>, /** When it and its open submenu were first drawn. */ since: Option<Instant>, sub_since: Option<(usize, Instant)> }
 
 fn item(label: &str, icon: &str, hint: &'static str, cmd: Cmd) -> Item { Item::Do { label: label.into(), icon: icon.into(), hint, cmd, on: true } }
 fn off(i: Item, on: bool) -> Item { match i { Item::Do { label, icon, hint, cmd, .. } => Item::Do { label, icon, hint, cmd, on }, i => i } }
@@ -52,7 +53,21 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
 impl Menu {
     pub fn new(x: f32, y: f32, items: Vec<Item>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None }
+        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None, since: None, sub_since: None }
+    }
+    /// Notes what's being drawn for the first time. True while something is still appearing.
+    pub fn appear(&mut self) -> bool {
+        let now = Instant::now();
+        self.since.get_or_insert(now);
+        if self.sub_since.map(|s| s.0) != self.sub { self.sub_since = self.sub.map(|i| (i, now)); }
+        let (a, b) = self.shown();
+        a < 1.0 || b < 1.0
+    }
+    /// How far the menu and its submenu have appeared, up to 1: quickly at first, then settling.
+    pub fn shown(&self) -> (f32, f32) {
+        // The first frame already shows a little, one screen refresh in.
+        let one = |t: Option<Instant>| t.map_or(1.0, |t| 1.0 - (1.0 - ((t.elapsed().as_secs_f32() + 0.008) / 0.13).min(1.0)).powi(3));
+        (one(self.since), one(self.sub_since.map(|s| s.1)))
     }
 }
 

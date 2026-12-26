@@ -380,6 +380,7 @@ impl Program for App {
         self.frame += 1;
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
         if self.glide() { w.redraw(); }
+        if self.menu.as_mut().is_some_and(|m| m.appear()) { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);
         if std::mem::take(&mut self.new_icons) {

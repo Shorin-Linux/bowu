@@ -50,6 +50,12 @@ fn glyph(s: &App, name: &str, size: f32, tint: Color) -> El {
     picture(s.icon(&[name, name.strip_suffix("-symbolic").unwrap_or(name)], size), size, tint)
 }
 
+/// An app's icon, or the one for programs when the theme hasn't got it.
+fn app_icon(s: &App, l: &Look, name: &str) -> El {
+    let names = [name, "application-x-executable", "application-x-executable-symbolic"];
+    picture(s.icon(if name.is_empty() { &names[1..] } else { &names }, 24.0), 24.0, l.text)
+}
+
 fn button(s: &App, l: &Look, key: impl Into<String>, icon: &str, label: &str, on: bool, act: Act) -> El {
     let e = row().key(key).label(label).size(34.0, 34.0).center().radius(10.0).child(glyph(s, icon, 16.0, if on { l.text } else { a(l.text, 0.35) }));
     if on { e.hover(l.hover).on_press(act) } else { e }
@@ -361,12 +367,13 @@ fn height(v: &[Item]) -> f32 { v.iter().map(|i| if matches!(i, Item::Line) { LIN
 
 fn menu_layer(s: &App, l: &Look, m: &Menu, w: f32, h: f32) -> El {
     const W: f32 = 270.0;
+    let shown = m.shown();
     let (x, y) = (m.x.min(w - W - 4.0).max(4.0), m.y.min(h - height(&m.items) - 4.0).max(4.0));
-    let mut e = el().key("menu-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(Act::CloseMenu).child(panel(s, l, &m.items, x, y, W, h, m.sub, true, format!("menu-{}", m.id)));
+    let mut e = el().key("menu-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(Act::CloseMenu).child(panel(s, l, &m.items, x, y, W, h, m.sub, true, format!("menu-{}", m.id)).shown(shown.0));
     if let Some(i) = m.sub && let Some(Item::Sub { items, .. }) = m.items.get(i) {
         let top = y + height(&m.items[..i]) - 12.0;
         let sx = if x + W * 2.0 - 4.0 < w { x + W - 4.0 } else { (x - W + 4.0).max(4.0) };
-        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false, format!("sub-{}-{i}", m.id)));
+        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false, format!("sub-{}-{i}", m.id)).shown(shown.1));
     }
     e
 }
@@ -410,6 +417,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
     let cancel = || push("cancel", "取消", false, Act::Cancel);
     let ok = |t: &str| vec![cancel(), push("ok", t, true, Act::Ok)];
     let names = |v: &[PathBuf]| if let [p] = v { format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy()) } else { format!("选中的 {} 项", v.len()) };
+    // What's left of the buttons.
+    let mut left = el().grow(1.0);
     let (title, body, buttons): (String, Vec<El>, Vec<El>) = match d {
         Dialog::Message(t, b) => (t.clone(), vec![para(b.clone())], vec![push("ok", "知道了", true, Act::Cancel)]),
         Dialog::Rename(_, e) => ("重命名".into(), vec![field(e, 0, "名称")], ok("重命名")),
@@ -476,9 +485,12 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         Dialog::Login { uri, user, password, wrong } => ("需要登录".into(), vec![para(if *wrong { format!("用户名或密码不对：{uri}") } else { uri.clone() }), field(user, 0, "用户名"), field(password, 1, "密码")], ok("连接")),
         Dialog::OpenWith { mime, filter, default, .. } => {
             let q = filter.text.to_lowercase();
-            let v = list("apps", 320.0).h(320.0).children(s.apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)).map(|(i, x)|
-                row().key(format!("app-{i}")).label(x.name.clone()).h(38.0).w_full().px(10.0).gap(10.0).center_y().radius(8.0).hover(l.hover).on_press(Act::App(i)).child(glyph(s, &x.icon, 24.0, l.text)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End))));
-            ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v, check(s, l, "default".into(), &format!("以后都用它打开 {mime}"), *default, Act::Default)], vec![cancel()])
+            // Half a row at the end shows there's more.
+            let rows: Vec<El> = s.apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)).map(|(i, x)|
+                row().key(format!("app-{i}")).label(x.name.clone()).h(38.0).w_full().px(10.0).gap(10.0).center_y().radius(8.0).hover(l.hover).on_press(Act::App(i)).child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End))).collect();
+            let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s("没有找到程序")) } else { list("apps", 323.0).h(323.0).children(rows) };
+            left = check(s, l, "default".into(), &format!("以后都用它打开{}{}", if describe(mime).starts_with(|c: char| c.is_ascii()) { " " } else { "" }, describe(mime)), *default, Act::Default).grow(1.0);
+            ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
         }
         Dialog::Properties { entries, size, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
@@ -507,7 +519,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         }
     };
     let card = col().key("dialog").label(title.clone()).w(460.0).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
-        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).child(el().grow(1.0)).children(buttons));
+        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).center_y().child(left).children(buttons));
     col().key("scrim").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).center().fill([0, 0, 0, 89]).on_press(Act::Cancel).child(card)
 }
 
