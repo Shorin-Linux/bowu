@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=mifm
+GenericName=File Manager
+GenericName[zh_CN]=文件管理器
+Exec=mifm %f
+Icon=system-file-manager
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupNotify=true

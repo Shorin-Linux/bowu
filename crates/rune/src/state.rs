@@ -1,0 +1,848 @@
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+use mifm_core::apps::{self, App as Program};
+use mifm_core::list::{self, Entry, SortBy};
+use mifm_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
+use mifm_core::places::{self, Place, Target};
+use mifm_core::theme::{self, Theme};
+use mifm_core::{actions, watch::Watcher};
+use rune::{ClipboardOffer, Image, ImageCache, TextEdit, Tx, Waker};
+
+use crate::menu::Menu;
+use crate::prefs::{Prefs, ZOOM};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Loc { Dir(PathBuf), Trash }
+
+impl Loc {
+    pub fn title(&self) -> String {
+        match self { Loc::Trash => "回收站".into(), Loc::Dir(p) => p.file_name().map_or_else(|| "文件系统".into(), |n| n.to_string_lossy().into_owned()) }
+    }
+    pub fn text(&self) -> String { match self { Loc::Trash => "trash:///".into(), Loc::Dir(p) => p.display().to_string() } }
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub loc: Loc,
+    pub back: Vec<Loc>,
+    pub forward: Vec<Loc>,
+    /// Everything in the folder, or what a search found.
+    pub entries: Vec<Entry>,
+    pub shown: Vec<usize>,
+    pub selected: HashSet<PathBuf>,
+    /// Where Shift extends the selection from, and where the arrow keys are.
+    pub anchor: Option<PathBuf>,
+    pub cursor: Option<PathBuf>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub search: Option<TextEdit>,
+    trash: Vec<TrashItem>,
+    /// Newest request; older answers are dropped.
+    serial: u64,
+    stop: Arc<AtomicBool>,
+    watch: Option<i32>,
+    /// To select once it's listed.
+    reveal: Vec<PathBuf>,
+}
+
+pub struct Job { pub id: u64, pub label: &'static str, pub progress: Arc<Progress> }
+
+pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<PathBuf>) }
+
+pub enum Dialog {
+    Message(String, String),
+    Rename(PathBuf, TextEdit),
+    Batch { paths: Vec<PathBuf>, find: TextEdit, with: TextEdit },
+    NewDir(TextEdit),
+    NewFile(TextEdit, Option<PathBuf>),
+    Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String> },
+    Delete(Vec<PathBuf>),
+    EmptyTrash,
+    OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
+    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, stop: Arc<AtomicBool> },
+}
+
+enum Msg {
+    List(u64, u64, Result<(Vec<Entry>, Vec<TrashItem>), String>),
+    Changed(i32),
+    Interface,
+    Devices(Vec<Place>),
+    Apps(Vec<Program>),
+    Go(PathBuf),
+    Error(String, String),
+    Done(u64, Kind, Report),
+    Trashed(u64, Vec<PathBuf>, Vec<String>),
+    Refresh(u64, Vec<String>),
+    Probe(PathBuf, bool, bool),
+    Size((u64, u64), Arc<AtomicBool>),
+    Thumb(PathBuf, Option<PathBuf>),
+}
+
+pub struct App {
+    pub tabs: Vec<Tab>,
+    pub cur: usize,
+    pub path: TextEdit,
+    pub path_focus: bool,
+    pub theme: Theme,
+    pub prefs: Prefs,
+    pub special: Vec<(PathBuf, &'static str, &'static str)>,
+    pub places: Vec<Place>,
+    pub devices: Vec<Place>,
+    pub apps: Arc<Vec<Program>>,
+    pub menu: Option<Menu>,
+    pub dialog: Option<Dialog>,
+    pub jobs: Vec<Job>,
+    pub cut: HashSet<PathBuf>,
+    pub undo: Vec<Undo>,
+    pub drop_on: Option<PathBuf>,
+    pub dragging: bool,
+    /// Rubber band in content points: x0, y0, x1, y1.
+    pub band: Option<[f32; 4]>,
+    pub band_base: HashSet<PathBuf>,
+    pub scroll: Rc<Cell<f32>>,
+    /// Columns and rows on screen, for the arrow keys.
+    pub cols: Cell<usize>,
+    pub scale: Cell<f32>,
+    pub images: ImageCache,
+    icons: RefCell<HashMap<(String, u32), Image>>,
+    thumbs: RefCell<HashMap<PathBuf, Thumb>>,
+    typed: (String, Option<Instant>),
+    next: u64,
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    waker: Arc<OnceLock<Waker>>,
+    watcher: Watcher,
+    theme_watch: [Option<i32>; 2],
+}
+
+enum Thumb { Wait, None, Some(Image) }
+
+fn wake(w: &OnceLock<Waker>) { if let Some(w) = w.get() { w(); } }
+
+impl App {
+    pub fn new() -> Self {
+        let (tx, rx) = channel();
+        let waker: Arc<OnceLock<Waker>> = Arc::default();
+        let (w, t) = (waker.clone(), tx.clone());
+        let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); wake(&w); });
+        let config = mifm_core::config_dir();
+        let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
+        let w = waker.clone();
+        let special = places::special_dirs();
+        let mut s = App {
+            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, theme: theme::load(), prefs: Prefs::load(),
+            places: places::places(&special), special, devices: vec![], apps: Arc::default(), menu: None, dialog: None, jobs: vec![],
+            cut: HashSet::new(), undo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
+            scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
+            images: ImageCache::new(Arc::new(move || wake(&w))), icons: RefCell::default(), thumbs: RefCell::default(),
+            typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+        };
+        let arg = std::env::args_os().nth(1);
+        let dir = match &arg {
+            Some(a) if a.to_str().is_some_and(|a| a.starts_with("trash:")) => None,
+            Some(a) => Some(a.to_str().and_then(mifm_core::from_uri).unwrap_or_else(|| a.into())),
+            None => Some(mifm_core::home()),
+        };
+        let mut reveal = vec![];
+        let loc = dir.map_or(Loc::Trash, |d| {
+            let d = std::path::absolute(&d).unwrap_or(d);
+            // A file opens its folder with the file selected.
+            if d.is_file() && let Some(p) = d.parent() { reveal.push(d.clone()); Loc::Dir(p.into()) } else { Loc::Dir(d) }
+        });
+        if arg.is_none() && s.restore_tabs() { return s; }
+        s.open_tab(loc);
+        s.tabs[0].reveal = reveal;
+        s
+    }
+
+    /// Opens last time's tabs. Only the front one is read now.
+    fn restore_tabs(&mut self) -> bool {
+        let Ok(text) = std::fs::read_to_string(tabs_file()) else { return false };
+        let mut front = 0;
+        for l in text.lines() {
+            let (on, u) = l.strip_prefix('*').map_or((false, l), |u| (true, u));
+            let loc = if u == "trash:///" { Loc::Trash } else { match mifm_core::from_uri(u) { Some(p) if p.is_dir() => Loc::Dir(p), _ => continue } };
+            if on { front = self.tabs.len(); }
+            let t = self.new_tab(loc);
+            self.tabs.push(t);
+        }
+        if self.tabs.is_empty() { return false; }
+        self.switch(front);
+        true
+    }
+
+    pub fn save_tabs(&self) {
+        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Trash => "trash:///".into(), Loc::Dir(p) => mifm_core::to_uri(p) })).collect();
+        std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
+    }
+
+    pub fn setup(&mut self, waker: Waker) {
+        self.waker.set(waker).ok();
+        self.refresh_devices();
+        self.spawn(|| Some(Msg::Apps(apps::installed())));
+        self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
+    }
+
+    fn spawn(&self, f: impl FnOnce() -> Option<Msg> + Send + 'static) {
+        let (tx, w) = (self.tx.clone(), self.waker.clone());
+        std::thread::spawn(move || if let Some(m) = f() { tx.send(m).ok(); wake(&w); });
+    }
+
+    pub fn refresh_devices(&self) { self.spawn(|| Some(Msg::Devices(places::devices()))); }
+
+    pub fn tab(&self) -> &Tab { &self.tabs[self.cur] }
+    pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.cur] }
+    /// The folder on screen, unless it's the trash.
+    pub fn dir(&self) -> Option<PathBuf> { match &self.tab().loc { Loc::Dir(p) => Some(p.clone()), Loc::Trash => None } }
+
+    // Navigation
+
+    fn new_tab(&mut self, loc: Loc) -> Tab {
+        self.next += 1;
+        Tab {
+            id: self.next, loc, back: vec![], forward: vec![], entries: vec![], shown: vec![], selected: HashSet::new(), anchor: None, cursor: None,
+            loading: false, error: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, reveal: vec![],
+        }
+    }
+
+    pub fn open_tab(&mut self, loc: Loc) {
+        let at = (self.cur + 1).min(self.tabs.len());
+        let t = self.new_tab(loc);
+        self.tabs.insert(at, t);
+        self.cur = at;
+        self.load(true);
+    }
+
+    pub fn close_tab(&mut self, i: usize, tx: &mut Tx) {
+        if self.tabs.len() == 1 { self.save_tabs(); tx.close_window(); return; }
+        let t = self.tabs.remove(i);
+        t.stop.store(true, Relaxed);
+        self.unwatch(t.watch);
+        if self.cur > i || self.cur == self.tabs.len() { self.cur -= 1; }
+        let c = self.cur;
+        self.switch(c);
+    }
+
+    pub fn switch(&mut self, i: usize) {
+        self.cur = i.min(self.tabs.len() - 1);
+        // A restored tab that hasn't been read yet.
+        if self.tab().serial == 0 { self.load(true); } else { self.show_path(); }
+    }
+
+    fn show_path(&mut self) {
+        self.path = TextEdit::new(self.tab().loc.text());
+        self.path_focus = false;
+        self.band = None;
+        self.menu = None;
+    }
+
+    /// Two tabs on the same folder share one watch.
+    fn unwatch(&self, wd: Option<i32>) {
+        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) { self.watcher.remove(wd); }
+    }
+
+    pub fn go(&mut self, loc: Loc) {
+        let t = self.tab_mut();
+        if t.loc != loc { let old = std::mem::replace(&mut t.loc, loc); t.back.push(old); t.forward.clear(); }
+        self.load(true);
+    }
+    pub fn back(&mut self) {
+        let t = self.tab_mut();
+        if let Some(l) = t.back.pop() { let old = std::mem::replace(&mut t.loc, l); t.forward.push(old); self.load(true); }
+    }
+    pub fn forward(&mut self) {
+        let t = self.tab_mut();
+        if let Some(l) = t.forward.pop() { let old = std::mem::replace(&mut t.loc, l); t.back.push(old); self.load(true); }
+    }
+    pub fn up(&mut self) {
+        if let Some(d) = self.dir() && let Some(p) = d.parent() {
+            self.go(Loc::Dir(p.into()));
+            self.tab_mut().reveal = vec![d];
+            self.apply_reveal(self.cur);
+        }
+    }
+
+    /// Lists the tab's folder off the UI thread. `fresh` clears what's on screen first.
+    pub fn load(&mut self, fresh: bool) {
+        self.next += 1;
+        let serial = self.next;
+        if fresh {
+            let old = self.tab_mut().watch.take();
+            self.unwatch(old);
+            let wd = match &self.tab().loc { Loc::Dir(p) => self.watcher.add(p), Loc::Trash => self.watcher.add(&mifm_core::data_dir().join("Trash/files")) };
+            let t = self.tab_mut();
+            t.watch = wd;
+            (t.entries, t.shown, t.search, t.error) = (vec![], vec![], None, None);
+            t.selected.clear();
+            (t.anchor, t.cursor) = (None, None);
+            t.reveal.clear();
+            self.scroll.set(0.0);
+            self.show_path();
+        }
+        let t = self.tab_mut();
+        t.stop.store(true, Relaxed);
+        t.stop = Arc::default();
+        (t.serial, t.loading) = (serial, true);
+        let (id, loc) = (t.id, t.loc.clone());
+        self.spawn(move || {
+            let r = match loc {
+                Loc::Dir(p) => list::list(&p).map(|v| (v, vec![])).map_err(|e| e.to_string()),
+                Loc::Trash => ops::trash_list().map(|items| items.into_iter().filter_map(|i| {
+                    let mut e = Entry::read(ops::trash_file(&i)?).ok()?;
+                    e.name = i.name.to_string_lossy().into_owned();
+                    Some((e, i))
+                }).unzip()),
+            };
+            Some(Msg::List(id, serial, r))
+        });
+        // Most folders are read in a few milliseconds: waiting that long saves an empty frame.
+        if fresh {
+            let until = Instant::now() + Duration::from_millis(40);
+            while self.tab().loading && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); }
+        }
+    }
+
+    pub fn search(&mut self) {
+        let Loc::Dir(dir) = self.tab().loc.clone() else { self.arrange(self.cur); return };
+        let q = self.tab().search.as_ref().map(|e| e.text.trim().to_lowercase()).unwrap_or_default();
+        if q.is_empty() { self.load(false); return; }
+        self.next += 1;
+        let (serial, hidden) = (self.next, self.prefs.hidden);
+        let t = self.tab_mut();
+        t.stop.store(true, Relaxed);
+        t.stop = Arc::default();
+        (t.serial, t.loading) = (serial, true);
+        t.selected.clear();
+        let (id, stop) = (t.id, t.stop.clone());
+        self.spawn(move || {
+            // Lets a fast typist finish.
+            std::thread::sleep(Duration::from_millis(120));
+            let (mut queue, mut found) = (std::collections::VecDeque::from([dir]), vec![]);
+            while let Some(d) = queue.pop_front() {
+                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                    if stop.load(Relaxed) { return None; }
+                    let name = e.file_name().to_string_lossy().to_lowercase();
+                    if !hidden && name.starts_with('.') { continue; }
+                    if e.file_type().is_ok_and(|t| t.is_dir()) { queue.push_back(e.path()); }
+                    if name.contains(&q) && let Ok(e) = Entry::read(e.path()) { found.push(e); }
+                }
+                if found.len() >= 5000 { break; }
+            }
+            Some(Msg::List(id, serial, Ok((found, vec![]))))
+        });
+    }
+
+    /// Sorts and filters a tab's entries again.
+    pub fn arrange(&mut self, i: usize) {
+        let p = self.prefs.clone();
+        let t = &mut self.tabs[i];
+        // The trash keeps its order, newest first.
+        if t.loc != Loc::Trash { list::sort(&mut t.entries, p.sort, p.desc); }
+        let q = if t.loc == Loc::Trash { t.search.as_ref().map(|e| e.text.to_lowercase()) } else { None };
+        t.shown = (0..t.entries.len()).filter(|&i| {
+            let e = &t.entries[i];
+            (p.hidden || t.loc == Loc::Trash || !e.hidden()) && q.as_ref().is_none_or(|q| e.name.to_lowercase().contains(q.as_str()))
+        }).collect();
+        let there: HashSet<&PathBuf> = t.shown.iter().map(|&i| &t.entries[i].path).collect();
+        t.selected.retain(|p| there.contains(p));
+    }
+
+    fn arrange_all(&mut self) { for i in 0..self.tabs.len() { self.arrange(i); } }
+
+    fn apply_reveal(&mut self, i: usize) {
+        let t = &mut self.tabs[i];
+        let hit: Vec<PathBuf> = t.shown.iter().map(|&i| &t.entries[i].path).filter(|p| t.reveal.contains(p)).cloned().collect();
+        if hit.is_empty() { return; }
+        t.reveal.clear();
+        t.cursor = hit.first().cloned();
+        t.anchor = t.cursor.clone();
+        t.selected = hit.into_iter().collect();
+    }
+
+    // Selection
+
+    pub fn shown(&self) -> impl Iterator<Item = &Entry> { let t = self.tab(); t.shown.iter().map(|&i| &t.entries[i]) }
+    pub fn chosen(&self) -> Vec<Entry> { let t = self.tab(); self.shown().filter(|e| t.selected.contains(&e.path)).cloned().collect() }
+    pub fn chosen_paths(&self) -> Vec<PathBuf> { self.chosen().into_iter().map(|e| e.path).collect() }
+
+    pub fn click(&mut self, p: &Path, ctrl: bool, shift: bool) {
+        let order: Vec<PathBuf> = if shift { self.shown().map(|e| e.path.clone()).collect() } else { vec![] };
+        let t = self.tab_mut();
+        if shift && let Some(a) = &t.anchor && let (Some(a), Some(b)) = (order.iter().position(|x| x == a), order.iter().position(|x| x == p)) {
+            if !ctrl { t.selected.clear(); }
+            t.selected.extend(order[a.min(b)..=a.max(b)].iter().cloned());
+        } else if ctrl {
+            if !t.selected.remove(p) { t.selected.insert(p.into()); }
+            t.anchor = Some(p.into());
+        } else {
+            t.selected = HashSet::from([p.to_owned()]);
+            t.anchor = Some(p.into());
+        }
+        t.cursor = Some(p.into());
+    }
+
+    pub fn move_cursor(&mut self, by: isize, shift: bool, tx: &mut Tx) {
+        let n = self.tab().shown.len();
+        if n == 0 { return; }
+        let at = self.tab().cursor.as_ref().and_then(|c| self.shown().position(|e| e.path == *c));
+        let to = at.map_or(if by == isize::MAX / 2 || (by < 0 && by != isize::MIN / 2) { n - 1 } else { 0 }, |a| a.saturating_add_signed(by).min(n - 1));
+        let p = self.shown().nth(to).unwrap().path.clone();
+        self.click(&p, false, shift);
+        self.show_row(to, tx);
+    }
+
+    pub fn show_row(&self, i: usize, tx: &mut Tx) { tx.scroll_into_view(format!("row-{}", if self.prefs.list { i } else { i / self.cols.get().max(1) })); }
+
+    pub fn select_all(&mut self) { let all = self.shown().map(|e| e.path.clone()).collect(); self.tab_mut().selected = all; }
+    pub fn invert(&mut self) { let v = self.shown().filter(|e| !self.tab().selected.contains(&e.path)).map(|e| e.path.clone()).collect(); self.tab_mut().selected = v; }
+
+    pub fn type_ahead(&mut self, s: &str, tx: &mut Tx) {
+        if self.typed.1.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.typed.0.clear(); }
+        self.typed.0.push_str(&s.to_lowercase());
+        self.typed.1 = Some(Instant::now());
+        let hit = self.shown().enumerate().find(|(_, e)| e.name.to_lowercase().starts_with(&self.typed.0)).map(|(i, e)| (i, e.path.clone()));
+        if let Some((i, p)) = hit { self.click(&p, false, false); self.show_row(i, tx); }
+    }
+
+    // Files
+
+    fn fail(&mut self, title: &str, body: impl Into<String>) { self.dialog = Some(Dialog::Message(title.into(), body.into())); }
+    fn check(&mut self, title: &str, r: Result<(), String>) { if let Err(e) = r { self.fail(title, e); } }
+
+    pub fn open(&mut self, e: &Entry) {
+        if self.tab().loc == Loc::Trash { self.properties(vec![e.clone()]); }
+        else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
+        else { self.check("打不开文件", apps::open(std::slice::from_ref(&e.path))); }
+    }
+
+    pub fn open_chosen(&mut self) {
+        let v = self.chosen();
+        if let [one] = &v[..] { self.open(one); return; }
+        if self.tab().loc == Loc::Trash { return; }
+        let (dirs, files): (Vec<_>, Vec<_>) = v.into_iter().partition(|e| e.is_dir);
+        for d in dirs { self.open_tab(Loc::Dir(d.path)); }
+        // Each opens in the default app for its own type.
+        for f in files { self.check("打不开文件", apps::open(&[f.path])); }
+    }
+
+    pub fn open_place(&mut self, t: &Target, new_tab: bool) {
+        match t.clone() {
+            Target::Dir(p) => if new_tab { self.open_tab(Loc::Dir(p)) } else { self.go(Loc::Dir(p)) },
+            Target::Trash => if new_tab { self.open_tab(Loc::Trash) } else { self.go(Loc::Trash) },
+            Target::Remote(u) => self.spawn(move || Some(places::mount_remote(&u).map_or_else(|e| Msg::Error("连接不上".into(), e), Msg::Go))),
+            Target::Device(d) => self.spawn(move || Some(places::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), Msg::Go))),
+        }
+    }
+
+    pub fn eject(&mut self, device: String, mount: &Path) {
+        for i in 0..self.tabs.len() {
+            if matches!(&self.tabs[i].loc, Loc::Dir(p) if p.starts_with(mount)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(mifm_core::home())); self.switch(cur); }
+        }
+        self.spawn(move || Some(match places::unmount(&device) { Ok(()) => Msg::Devices(places::devices()), Err(e) => Msg::Error("卸载失败".into(), e) }));
+    }
+
+    /// From the path bar: a folder, a file, or an address.
+    pub fn go_text(&mut self) {
+        let s = self.path.text.trim().to_owned();
+        if s.starts_with("trash:") { self.go(Loc::Trash); return; }
+        let p = mifm_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
+            Some(r) if r.is_empty() || r.starts_with('/') => mifm_core::home().join(r.trim_start_matches('/')),
+            _ => PathBuf::from(&s),
+        });
+        if s.contains("://") && !s.starts_with("file:") { self.open_place(&Target::Remote(s), false); }
+        else if p.is_dir() {
+            let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
+            self.go(Loc::Dir(p));
+        } else if p.is_file() { self.check("打不开文件", apps::open(&[p])); self.show_path(); }
+        else { self.fail("找不到这个位置", s); }
+    }
+
+    pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
+        let v = self.chosen_paths();
+        if v.is_empty() || self.tab().loc == Loc::Trash { return; }
+        let uris: Vec<String> = v.iter().map(|p| mifm_core::to_uri(p)).collect();
+        let text: Vec<String> = v.iter().map(|p| p.display().to_string()).collect();
+        tx.copy_formats(ClipboardOffer::new()
+            .mime("x-special/gnome-copied-files", format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n")).into_bytes())
+            .mime("text/uri-list", format!("{}\r\n", uris.join("\r\n")).into_bytes())
+            .text(text.join("\n")));
+        self.cut = if cut { v.into_iter().collect() } else { HashSet::new() };
+    }
+
+    pub fn paste(&mut self, dir: PathBuf, tx: &mut Tx) {
+        tx.read_clipboard_format("x-special/gnome-copied-files", move |s: &mut App, data, tx| match data {
+            Some(d) => s.paste_uris(&String::from_utf8_lossy(&d), dir),
+            None => tx.read_clipboard_format("text/uri-list", move |s: &mut App, data, _| if let Some(d) = data { s.paste_uris(&String::from_utf8_lossy(&d), dir); }),
+        });
+    }
+
+    fn paste_uris(&mut self, s: &str, dir: PathBuf) {
+        let kind = if s.lines().next() == Some("cut") { Kind::Move } else { Kind::Copy };
+        let v: Vec<PathBuf> = s.lines().filter_map(|l| mifm_core::from_uri(l.trim())).collect();
+        if kind == Kind::Move { self.cut.clear(); }
+        self.transfer(kind, v, dir);
+    }
+
+    pub fn dropped(&mut self, files: &[PathBuf], dir: PathBuf, tx: &mut Tx) {
+        use std::os::unix::fs::MetadataExt;
+        let (own, ctrl) = (self.dragging, tx.mods().ctrl);
+        self.drop_on = None;
+        // Let go where the drag began.
+        if own && !ctrl && files.iter().all(|f| f.parent() == Some(&dir) || *f == dir) { return; }
+        let dev = |p: &Path| p.symlink_metadata().ok().map(|m| m.dev());
+        let same = dev(&dir).is_some() && files.iter().all(|f| dev(f) == dev(&dir));
+        let kind = if tx.mods().alt { Kind::Link } else if !ctrl && same && (own || tx.drop_operation() == Some(rune::DragOperation::Move)) { Kind::Move } else { Kind::Copy };
+        self.transfer(kind, files.to_vec(), dir);
+    }
+
+    /// Asks first when names are taken.
+    pub fn transfer(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf) {
+        if sources.is_empty() { return; }
+        let names = if kind == Kind::Link { vec![] } else { ops::conflicts(&sources, &dir) };
+        if names.is_empty() { self.start(kind, sources, dir, Conflict::KeepBoth); } else { self.dialog = Some(Dialog::Conflict { kind, sources, dir, names }); }
+    }
+
+    fn job(&mut self, label: &'static str) -> (u64, Arc<Progress>) {
+        self.next += 1;
+        let progress = Arc::<Progress>::default();
+        self.jobs.push(Job { id: self.next, label, progress: progress.clone() });
+        (self.next, progress)
+    }
+
+    pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) {
+        let (id, p) = self.job(match kind { Kind::Copy => "正在复制", Kind::Move => "正在移动", Kind::Link => "正在创建链接" });
+        self.spawn(move || Some(Msg::Done(id, kind, ops::transfer(kind, &sources, &dir, how, &p))));
+    }
+
+    pub fn trash(&mut self) {
+        let v = self.chosen_paths();
+        if v.is_empty() { return; }
+        if self.tab().loc == Loc::Trash { self.dialog = Some(Dialog::Delete(v)); return; }
+        let (id, _) = self.job("正在移到回收站");
+        self.spawn(move || { let e = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
+    }
+
+    pub fn delete(&mut self, v: Vec<PathBuf>) {
+        let items = self.trash_items(&v);
+        let in_trash = self.tab().loc == Loc::Trash;
+        let (id, _) = self.job("正在删除");
+        self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items).err().into_iter().collect() } else { ops::delete(&v) })));
+    }
+
+    fn trash_items(&self, v: &[PathBuf]) -> Vec<TrashItem> { self.tab().trash.iter().filter(|i| ops::trash_file(i).is_some_and(|p| v.contains(&p))).cloned().collect() }
+
+    pub fn restore(&mut self) {
+        let items = self.trash_items(&self.chosen_paths());
+        let (id, _) = self.job("正在还原");
+        self.spawn(move || Some(Msg::Refresh(id, ops::restore(items).err().into_iter().collect())));
+    }
+
+    pub fn empty_trash(&mut self) {
+        let (id, _) = self.job("正在清空回收站");
+        self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().and_then(ops::purge).err().into_iter().collect())));
+    }
+
+    pub fn undo(&mut self) {
+        let Some(u) = self.undo.pop() else { return };
+        let (id, p) = self.job("正在撤销");
+        self.spawn(move || {
+            let mut errors = vec![];
+            match u {
+                Undo::Move(v) => for (from, to) in v.into_iter().rev() {
+                    let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
+                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已经存在，没有移回去", from.display())); }
+                    else if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
+                    else {
+                        let r = ops::transfer(Kind::Move, &[to], dir, Conflict::KeepBoth, &p);
+                        errors.extend(r.errors);
+                        for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
+                    }
+                },
+                Undo::Made(v) => errors = ops::to_trash(&v),
+                Undo::Trash(v) => match ops::trash_list() {
+                    // Newest first, so this finds what was trashed last.
+                    Ok(all) => { let items = v.iter().filter_map(|p| all.iter().find(|i| i.original_path() == *p).cloned()).collect(); errors.extend(ops::restore(items).err()); }
+                    Err(e) => errors.push(e),
+                },
+            }
+            Some(Msg::Refresh(id, errors))
+        });
+    }
+
+    pub fn rename_dialog(&mut self) {
+        let v = self.chosen();
+        if self.tab().loc == Loc::Trash { return; }
+        let [e] = &v[..] else {
+            if v.is_empty() { return; }
+            let mut find = TextEdit::new("");
+            find.focused = true;
+            self.dialog = Some(Dialog::Batch { paths: v.into_iter().map(|e| e.path).collect(), find, with: TextEdit::new("") });
+            return;
+        };
+        let mut edit = TextEdit::new(e.name.as_str());
+        edit.focused = true;
+        // The ending stays unselected, so typing keeps it.
+        let end = if e.is_dir { e.name.len() } else { e.name.rfind('.').filter(|&i| i > 0).unwrap_or(e.name.len()) };
+        edit.set_selection(0, end);
+        self.dialog = Some(Dialog::Rename(e.path.clone(), edit));
+    }
+
+    fn batch(&mut self, paths: Vec<PathBuf>, new: Vec<String>) {
+        let (mut done, mut errors) = (vec![], vec![]);
+        let mut todo: Vec<(PathBuf, String)> = paths.into_iter().zip(new).filter(|(p, n)| p.file_name().is_none_or(|o| o.to_string_lossy() != *n)).collect();
+        // A name another file is about to give up works on a later pass.
+        loop {
+            let before = todo.len();
+            errors.clear();
+            todo.retain(|(p, n)| match ops::rename(p, n) { Ok(to) => { done.push((p.clone(), to)); false } Err(e) => { errors.push(format!("{}：{e}", p.file_name().unwrap_or_default().to_string_lossy())); true } });
+            if todo.is_empty() || todo.len() == before { break; }
+        }
+        self.tab_mut().reveal = done.iter().map(|d| d.1.clone()).collect();
+        if !done.is_empty() { self.undo.push(Undo::Move(done)); }
+        self.end_job(0, errors);
+        self.load(false);
+    }
+
+    pub fn new_dialog(&mut self, template: Option<PathBuf>, dir: bool) {
+        if self.dir().is_none() { return; }
+        let name = template.as_ref().and_then(|t| t.file_name()).map_or_else(|| if dir { "新建文件夹" } else { "新文件" }.to_owned(), |n| n.to_string_lossy().into_owned());
+        let mut e = TextEdit::new(name.as_str());
+        e.focused = true;
+        e.set_selection(0, if dir { name.len() } else { name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()) });
+        self.dialog = Some(if dir { Dialog::NewDir(e) } else { Dialog::NewFile(e, template) });
+    }
+
+    /// The dialog's main button.
+    pub fn confirm(&mut self) {
+        let Some(d) = self.dialog.take() else { return };
+        let made = match d {
+            Dialog::Rename(p, e) => match ops::rename(&p, e.text.trim()) {
+                Ok(to) => { if to != p { self.undo.push(Undo::Move(vec![(p, to.clone())])); } Ok(to) }
+                Err(x) => { self.fail("重命名失败", x.to_string()); return; }
+            },
+            Dialog::NewDir(e) => self.dir().map(|d| ops::new_dir(&d, e.text.trim())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.undo.push(Undo::Made(vec![p.clone()]))),
+            Dialog::NewFile(e, t) => self.dir().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.undo.push(Undo::Made(vec![p.clone()]))),
+            Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
+            Dialog::Delete(v) => { self.delete(v); return; }
+            Dialog::EmptyTrash => { self.empty_trash(); return; }
+            Dialog::Conflict { kind, sources, dir, .. } => { self.start(kind, sources, dir, Conflict::KeepBoth); return; }
+            Dialog::Properties { stop, .. } => { stop.store(true, Relaxed); return; }
+            _ => return,
+        };
+        match made {
+            Ok(p) => { self.tab_mut().reveal = vec![p]; self.load(false); }
+            Err(e) => self.fail("创建失败", e.to_string()),
+        }
+    }
+
+    pub fn cancel(&mut self) {
+        if let Some(Dialog::Properties { stop, .. }) = self.dialog.take() { stop.store(true, Relaxed); }
+    }
+
+    pub fn properties(&mut self, entries: Vec<Entry>) {
+        let stop = Arc::<AtomicBool>::default();
+        let (paths, st): (Vec<PathBuf>, _) = (entries.iter().map(|e| e.path.clone()).collect(), stop.clone());
+        self.spawn(move || {
+            let sum = paths.iter().map(|p| ops::total_size(p, &st)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+            Some(Msg::Size(sum, st))
+        });
+        self.dialog = Some(Dialog::Properties { entries, size: None, stop });
+    }
+
+    pub fn toggle_executable(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let Some(Dialog::Properties { entries, .. }) = &mut self.dialog else { return };
+        let [e] = &mut entries[..] else { return };
+        // Whoever may read it may then run it.
+        let mode = if e.mode & 0o111 != 0 { e.mode & !0o111 } else { e.mode | ((e.mode & 0o444) >> 2) };
+        match std::fs::set_permissions(&e.path, std::fs::Permissions::from_mode(mode & 0o7777)) { Ok(()) => e.mode = mode, Err(x) => self.fail("改不了权限", x.to_string()) }
+    }
+
+    pub fn probe(&self, dir: PathBuf) { self.spawn(move || { let (l, i) = actions::probe_paste(&dir); Some(Msg::Probe(dir, l, i)) }); }
+
+    pub fn program(&mut self, name: &str, args: &[&std::ffi::OsStr]) {
+        let r = apps::spawn(std::process::Command::new(name).args(args));
+        self.check("启动失败", r);
+    }
+    pub fn report(&mut self, r: Result<(), String>) { self.check("启动失败", r); }
+
+    // View settings
+
+    pub fn zoom(&mut self, by: isize) { self.prefs.zoom = self.prefs.zoom.saturating_add_signed(by).min(ZOOM.len() - 1); self.prefs.save(); }
+    pub fn set_prefs(&mut self, f: impl FnOnce(&mut Prefs)) { f(&mut self.prefs); self.prefs.save(); self.arrange_all(); }
+    pub fn sort_by(&mut self, by: SortBy) { self.set_prefs(|p| if p.sort == by { p.desc = !p.desc } else { (p.sort, p.desc) = (by, false) }); }
+
+    // Pictures
+
+    /// A themed icon; the first name that exists wins.
+    pub fn icon(&self, names: &[&str], size: f32) -> Image {
+        let scale = self.scale.get();
+        self.icons.borrow_mut().entry((names.join(","), (size * scale) as u32)).or_insert_with(|| {
+            // The two the Thunar extension draws itself.
+            let own = match names[0] {
+                "format-text-code-symbolic" => Some(("1.6", "M4 5 1 8l3 3M12 5l3 3-3 3M9.5 2.5l-3 11")),
+                "copy-path-symbolic" => Some(("1.5", "M1.5 13.5v-11H6l2 2h6.5v9zM9 7l-2 4")),
+                _ => None,
+            };
+            if let Some((width, d)) = own {
+                return self.images.svg(format!("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><path d='{d}' fill='none' stroke='#fff' stroke-width='{width}' stroke-linecap='round' stroke-linejoin='round'/></svg>").into_bytes(), size, scale);
+            }
+            // Papirus pads its 24 px symbols, and at a fractional scale the lookup would pick those.
+            let small = names[0].ends_with("-symbolic").then(|| std::iter::once(mifm_core::data_dir()).chain(mifm_core::data_dirs())
+                .map(|d| d.join("icons").join(&self.theme.icon_theme).join("symbolic/16").join(names[0]).with_added_extension("svg")).find(|f| f.exists())).flatten();
+            match small { Some(f) => self.images.file_scaled(f, size, scale), None => self.images.themed_icon(names, Some(&self.theme.icon_theme), size, scale) }
+        }).clone()
+    }
+
+    pub fn file_icon(&self, e: &Entry, size: f32) -> Image {
+        if e.is_dir {
+            let own = self.special.iter().find(|d| d.0 == e.path).map(|d| d.1);
+            return self.icon(&own.into_iter().chain(["folder", "inode-directory"]).collect::<Vec<_>>(), size);
+        }
+        let names = mifm_core::mime::icons(e.mime, e.mode & 0o111 != 0);
+        self.icon(&names.iter().map(String::as_str).collect::<Vec<_>>(), size)
+    }
+
+    /// A preview once there is one. Asking starts making it.
+    pub fn thumb(&self, e: &Entry) -> Option<Image> {
+        let video = e.mime.starts_with("video/");
+        if e.is_dir || e.size == 0 || !(video || e.mime.starts_with("image/")) || (!video && e.size > 200 << 20) { return None; }
+        match self.thumbs.borrow().get(&e.path) { Some(Thumb::Some(i)) => return i.is_ready().then(|| i.clone()), Some(_) => return None, None => {} }
+        self.thumbs.borrow_mut().insert(e.path.clone(), Thumb::Wait);
+        let (path, modified) = (e.path.clone(), e.modified);
+        // The pool keeps a folder full of videos from starting them all at once.
+        let (tx, w) = (self.tx.clone(), self.waker.clone());
+        rune::task::spawn("thumbnail", move || { let t = make_thumb(&path, modified, video); tx.send(Msg::Thumb(path, t)).ok(); wake(&w); }).ok();
+        None
+    }
+
+    // Messages
+
+    pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        let mut any = !self.jobs.is_empty();
+        while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
+        if !self.jobs.is_empty() { tx.wake_after(Duration::from_millis(150)); }
+        any
+    }
+
+    fn reload_all(&mut self) {
+        let cur = self.cur;
+        for i in 0..self.tabs.len() { if self.tabs[i].search.is_none() && self.tabs[i].serial != 0 { self.cur = i; self.load(false); } }
+        self.cur = cur;
+    }
+
+    fn end_job(&mut self, id: u64, errors: Vec<String>) {
+        self.jobs.retain(|j| j.id != id);
+        if !errors.is_empty() {
+            let more = errors.len().saturating_sub(8);
+            let mut s = errors.into_iter().take(8).collect::<Vec<_>>().join("\n");
+            if more > 0 { s.push_str(&format!("\n还有 {more} 个错误")); }
+            self.fail("有些文件没有处理成功", s);
+        }
+    }
+
+    fn handle(&mut self, m: Msg) {
+        match m {
+            Msg::List(id, serial, r) => {
+                let Some(i) = self.tabs.iter().position(|t| t.id == id && t.serial == serial) else { return };
+                let t = &mut self.tabs[i];
+                t.loading = false;
+                match r { Ok((e, items)) => (t.entries, t.trash, t.error) = (e, items, None), Err(e) => (t.entries, t.trash, t.error) = (vec![], vec![], Some(e)) }
+                self.arrange(i);
+                self.apply_reveal(i);
+            }
+            Msg::Changed(wd) => {
+                if self.theme_watch.contains(&Some(wd)) {
+                    self.special = places::special_dirs();
+                    self.places = places::places(&self.special);
+                    self.reload_theme();
+                    self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
+                }
+                let cur = self.cur;
+                for i in 0..self.tabs.len() { if self.tabs[i].watch == Some(wd) && self.tabs[i].search.is_none() { self.cur = i; self.load(false); } }
+                self.cur = cur;
+            }
+            Msg::Interface => self.reload_theme(),
+            Msg::Devices(d) => self.devices = d,
+            Msg::Apps(a) => self.apps = Arc::new(a),
+            Msg::Go(p) => { self.go(Loc::Dir(p)); self.refresh_devices(); }
+            Msg::Error(t, b) => self.fail(&t, b),
+            Msg::Done(id, kind, r) => {
+                let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
+                if !r.made.is_empty() { self.undo.push(if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) }); }
+                self.end_job(id, r.errors);
+                if to.first().and_then(|p| p.parent()) == self.dir().as_deref() { self.tab_mut().reveal = to; }
+                self.reload_all();
+            }
+            Msg::Trashed(id, v, errors) => {
+                let gone: Vec<PathBuf> = v.into_iter().filter(|p| p.symlink_metadata().is_err()).collect();
+                if !gone.is_empty() { self.undo.push(Undo::Trash(gone)); }
+                self.end_job(id, errors);
+                self.reload_all();
+            }
+            Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
+            Msg::Probe(dir, link, image) => if self.dir() == Some(dir.clone()) && let Some(m) = &mut self.menu { m.add_paste(actions::paste_actions(&dir, link, image)); },
+            Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
+            Msg::Thumb(p, t) => { let v = t.map_or(Thumb::None, |f| Thumb::Some(self.images.file_scaled(f, 256.0, 1.0))); self.thumbs.borrow_mut().insert(p, v); }
+        }
+    }
+
+    fn reload_theme(&mut self) {
+        let t = theme::load();
+        if t != self.theme { self.theme = t; self.icons.borrow_mut().clear(); }
+    }
+}
+
+/// New names for a batch rename. `{n}` counts, padded so the names sort.
+pub fn batch_names(paths: &[PathBuf], find: &str, with: &str) -> Vec<String> {
+    let digits = paths.len().to_string().len();
+    paths.iter().enumerate().map(|(i, p)| {
+        let old = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let with = with.replace("{n}", &format!("{:0digits$}", i + 1));
+        if !find.is_empty() { return old.replace(find, &with); }
+        if with.is_empty() { return old; }
+        let cut = if p.is_dir() { old.len() } else { old.rfind('.').filter(|&i| i > 0).unwrap_or(old.len()) };
+        format!("{}{}", with.replace("{name}", &old[..cut]), &old[cut..])
+    }).collect()
+}
+
+fn tabs_file() -> PathBuf { mifm_core::config_dir().join("mifm/tabs") }
+
+/// The shared thumbnail when it's current, or a file to draw it from.
+fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, video: bool) -> Option<PathBuf> {
+    let uri = mifm_core::to_uri(p);
+    let name = format!("{:x}.png", md5::compute(&uri));
+    let shared = mifm_core::cache_dir().join("thumbnails");
+    let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
+    for size in ["large", "x-large", "xx-large"] {
+        let f = shared.join(size).join(&name);
+        if current(&f) { return Some(f); }
+    }
+    if !video { return Some(p.to_owned()); }
+    let dir = mifm_core::cache_dir().join("mifm/thumbnails");
+    let f = dir.join(&name);
+    if current(&f) { return Some(f); }
+    std::fs::create_dir_all(&dir).ok()?;
+    let ok = std::process::Command::new("ffmpegthumbnailer").arg("-i").arg(p).arg("-o").arg(&f).args(["-s", "256"]).output().is_ok_and(|o| o.status.success());
+    ok.then_some(f)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn batch_rename_keeps_endings_and_counts() {
+        let v: Vec<PathBuf> = ["/x/one.jpg", "/x/two.jpg", "/x/.rc"].map(PathBuf::from).into();
+        assert_eq!(batch_names(&v, "", ""), ["one.jpg", "two.jpg", ".rc"]);
+        assert_eq!(batch_names(&v, "", "照片 {n}-{name}"), ["照片 1-one.jpg", "照片 2-two.jpg", "照片 3-.rc"]);
+        assert_eq!(batch_names(&v, "o", "0"), ["0ne.jpg", "tw0.jpg", ".rc"]);
+    }
+}
