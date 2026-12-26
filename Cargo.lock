@@ -37,6 +37,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bowu-native"
+version = "0.1.0"
+dependencies = [
+ "bowu-core",
+ "bowu-ui",
+ "libc",
+ "md5",
+]
+
+[[package]]
 name = "bowu-ui"
 version = "0.1.0"
 dependencies = [

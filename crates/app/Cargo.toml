@@ -1,0 +1,10 @@
+[package]
+name = "bowu-native"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+bowu-core = { path = "../core" }
+bowu-ui = { path = "../ui" }
+libc = "0.2"
+md5 = "0.8.1"
