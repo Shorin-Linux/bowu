@@ -285,8 +285,9 @@ impl App {
     fn wheel(&mut self, dy: f32, wheel: bool, end: bool, w: &mut Window) {
         let Some((x, y)) = self.ui.at else { return };
         let modal = self.menu.is_some() || self.dialog.is_some();
-        let on = self.ui.tree.hit(x, y, &|e| e.scroll.is_some() || (!modal && e.key == "files")).map(|e| (e.key.clone(), e.scroll));
+        let on = self.ui.tree.hit(x, y, &|e| if e.key == "area" || e.key == "files" { !modal } else { e.scroll.is_some() }).map(|e| (e.key.clone(), e.scroll));
         let Some((key, at)) = on else { return };
+        let at = at.filter(|_| key != "area");
         if w.mods().ctrl && !modal { if wheel && dy != 0.0 { self.zoom(if dy < 0.0 { 1 } else { -1 }); w.redraw(); } return; }
         if let Some(at) = at { self.ui.scrolls.insert(key, at + dy * if wheel { 4.0 } else { 1.0 }); return w.redraw(); }
         let (now, most) = (Instant::now(), self.ui.most());
