@@ -606,7 +606,7 @@ impl App {
             Read::Text => return Some(text(data)),
             Read::Image(dir, ending) => {
                 let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "剪贴板里的图片读不出来，请重新复制一次。"); return None };
-                let name = format!("图片_{}.{ending}", local(std::time::SystemTime::now(), true));
+                let name = format!("图片_{}.{ending}", bowu_core::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
                 match ops::save_new(&dir, &name, &d) {
                     Ok(p) => { self.did(Undo::Made(vec![p.clone()])); self.tab_mut().reveal = vec![p]; self.load(false); }
                     Err(e) => self.fail("粘贴失败", e.to_string()),
@@ -1211,15 +1211,6 @@ impl App {
         let t = theme::load();
         if t != self.theme { self.icons = bowu_core::icons::Icons::new(&t.icon_theme); self.theme = t; self.pics.borrow_mut().clear(); }
     }
-}
-
-/// A time as the user's clock shows it. `file` makes it fit for a file name.
-pub fn local(t: std::time::SystemTime, file: bool) -> String {
-    let s = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
-    // SAFETY: both point to live values, and all zeros is a valid `tm`.
-    let m = unsafe { let mut m = std::mem::zeroed(); libc::localtime_r(&s, &mut m); m };
-    let day = format!("{}-{:02}-{:02}", m.tm_year + 1900, m.tm_mon + 1, m.tm_mday);
-    if file { format!("{day}_{:02}-{:02}-{:02}", m.tm_hour, m.tm_min, m.tm_sec) } else { format!("{day} {:02}:{:02}", m.tm_hour, m.tm_min) }
 }
 
 pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {

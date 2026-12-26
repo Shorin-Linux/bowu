@@ -110,14 +110,43 @@ fn fix_names(root: &Path) {
 /// All names of an archive are in one encoding, and together they show which.
 fn decode(names: &[&[u8]]) -> Vec<String> {
     if names.is_empty() { return vec![]; }
-    let all = names.join(&b'\n');
-    let mut d = chardetng::EncodingDetector::new(chardetng::Iso2022JpDetection::Deny);
-    d.feed(&all, true);
-    let guess = d.guess(None, chardetng::Utf8Detection::Deny);
-    let fits = |e: &'static encoding_rs::Encoding| !e.decode_without_bom_handling(&all).1;
-    // A few characters aren't enough to tell; a Western guess for bytes that make sense as Chinese is wrong.
-    let e = if !guess.is_single_byte() && fits(guess) { guess } else if fits(encoding_rs::GBK) { encoding_rs::GBK } else { guess };
-    names.iter().map(|n| e.decode_without_bom_handling(n).0.into_owned()).collect()
+    let e = guess(&names.join(&b'\n'));
+    names.iter().map(|n| convert(n, e).unwrap_or_else(|| String::from_utf8_lossy(n).into_owned())).collect()
+}
+
+/// Which encoding these names are likely in. Short names don't tell much, so Chinese wins a tie.
+fn guess(all: &[u8]) -> &'static std::ffi::CStr {
+    let high = |b: u8| b >= 0x80;
+    let runs: Vec<&[u8]> = all.split(|b| !high(*b)).filter(|r| !r.is_empty()).collect();
+    let gbk = convert(all, c"GB18030");
+    // How much of it is the everyday part of the Chinese set.
+    let (mut common, mut pairs, mut korean, mut i) = (0, 0, 0, 0);
+    while i + 1 < all.len() { if !high(all[i]) { i += 1; continue; } let (a, b) = (all[i], all[i + 1]); pairs += 1; if (0xa1..=0xf7).contains(&a) && b >= 0xa1 { common += 1; } if (0xb0..=0xc8).contains(&a) && b >= 0xa1 { korean += 1; } i += 2; }
+    if gbk.is_some() && common * 10 >= pairs * 8 { return if pairs >= 10 && korean == pairs && convert(all, c"CP949").is_some() { c"CP949" } else { c"GB18030" }; }
+    let japanese = convert(all, c"CP932");
+    if japanese.as_ref().is_some_and(|s| s.chars().any(|c| ('\u{3041}'..='\u{30fa}').contains(&c))) { return c"CP932"; }
+    if runs.iter().all(|r| r.len() == 1) { return c"CP850"; }
+    if all.iter().filter(|b| high(**b)).all(|b| matches!(b, 0x80..=0xaf | 0xe0..=0xf1)) && runs.iter().any(|r| r.len() > 2) { return c"CP866"; }
+    if japanese.is_some() && all.iter().any(|b| (0x81..=0x9f).contains(b)) { return c"CP932"; }
+    if convert(all, c"BIG5-HKSCS").is_some() { return c"BIG5-HKSCS"; }
+    if gbk.is_some() { c"GB18030" } else { c"CP850" }
+}
+
+/// Text in another encoding, by the C library. None if it isn't valid in it.
+fn convert(b: &[u8], from: &std::ffi::CStr) -> Option<String> {
+    let mut out = vec![0u8; b.len() * 4 + 16];
+    // SAFETY: both buffers outlive the call, which is told how long they are.
+    unsafe {
+        let c = libc::iconv_open(c"UTF-8".as_ptr(), from.as_ptr());
+        if c as isize == -1 { return None; }
+        let (mut i, mut n, mut o, mut left) = (b.as_ptr() as *mut libc::c_char, b.len(), out.as_mut_ptr().cast::<libc::c_char>(), out.len());
+        let r = libc::iconv(c, &mut i, &mut n, &mut o, &mut left);
+        libc::iconv_close(c);
+        if r == usize::MAX || n > 0 { return None; }
+        let used = out.len() - left;
+        out.truncate(used);
+    }
+    String::from_utf8(out).ok()
 }
 
 /// Ending, what it's good for, and whether it takes a password.
@@ -173,9 +202,15 @@ mod tests {
 
     #[test]
     fn old_names_are_decoded() {
-        for (e, s) in [(encoding_rs::GBK, ["资料", "说明书.txt", "中文测试.txt"]), (encoding_rs::SHIFT_JIS, ["テスト", "日本語の説明.txt", "はじめに.txt"]), (encoding_rs::GBK, ["合同.doc", "合同.doc", "合同.doc"])] {
-            let raw: Vec<Vec<u8>> = s.iter().map(|s| e.encode(s).0.into_owned()).collect();
-            assert_eq!(decode(&raw.iter().map(Vec::as_slice).collect::<Vec<_>>()), s);
+        let raw: [(&str, &[&str]); 9] = [("GBK", &["资料", "说明书.txt", "中文测试.txt"]), ("CP932", &["テスト", "日本語の説明.txt", "はじめに.txt"]), ("GBK", &["合同.doc"; 3]), ("GBK", &["照片"]), ("CP932", &["写真.jpg"]),
+            ("BIG5", &["說明書.txt", "臺灣旅遊.jpg"]), ("CP949", &["사용 설명서.txt", "가족 사진 모음.zip"]), ("CP850", &["café.txt", "Übung.doc"]), ("CP866", &["Отчет.doc", "Фото"])];
+        for (e, s) in raw {
+            let bytes: Vec<Vec<u8>> = s.iter().map(|s| {
+                let mut c = Command::new("iconv").args(["-f", "UTF-8", "-t", e]).stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+                std::io::Write::write_all(&mut c.stdin.take().unwrap(), s.as_bytes()).unwrap();
+                c.wait_with_output().unwrap().stdout
+            }).collect();
+            assert_eq!(decode(&bytes.iter().map(Vec::as_slice).collect::<Vec<_>>()), s, "{e}");
         }
     }
 

@@ -18,7 +18,7 @@ use bowu_ui::paint::{Painter, Pixels};
 use crate::input::{Act, Field, Ui};
 use crate::menu::{self, Item, Menu};
 use crate::prefs::ZOOM;
-use crate::state::{App, Dialog, Job, Loc, local};
+use crate::state::{App, Dialog, Job, Loc};
 
 type El = bowu_ui::el::El<Act>;
 
@@ -304,7 +304,7 @@ fn header(s: &App, l: &Look) -> El {
     row().w_full().h(LIST_ROW).pl(30.0).pr(8.0).child(one("名称", SortBy::Name, None)).child(one("大小", SortBy::Size, Some(100.0))).child(one("类型", SortBy::Type, Some(170.0))).child(one("修改时间", SortBy::Modified, Some(150.0)))
 }
 
-fn when(e: &Entry) -> String { e.modified.map(|t| local(t, false)).unwrap_or_default() }
+fn when(e: &Entry) -> String { e.modified.map(|t| bowu_core::local(t, " ", false)).unwrap_or_default() }
 
 fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let on = s.tab().selected.contains(&f.path) || s.drop_on.as_ref() == Some(&f.path);

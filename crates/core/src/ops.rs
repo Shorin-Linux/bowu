@@ -224,7 +224,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress) -> io::
                 if from.canonicalize()?.starts_with(target.canonicalize().unwrap_or_else(|_| target.clone())) {
                     return Err(io::Error::other("要替换的文件夹里包含正在操作的文件"));
                 }
-                trash::delete(&target).map_err(|e| io::Error::other(format!("旧文件移不进回收站，没有替换：{e}")))?;
+                crate::trash::delete(&target).map_err(|e| io::Error::other(format!("旧文件移不进回收站，没有替换：{e}")))?;
             }
         }
     }
@@ -282,7 +282,7 @@ pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &
 }
 
 pub fn to_trash(paths: &[PathBuf]) -> Vec<String> {
-    paths.iter().filter_map(|p| trash::delete(p).err().map(|e| format!("{}：{e}", p.display()))).collect()
+    paths.iter().filter_map(|p| crate::trash::delete(p).err().map(|e| format!("{}：{e}", p.display()))).collect()
 }
 
 /// Deletes for good. The caller asks first.
@@ -293,25 +293,31 @@ pub fn delete(paths: &[PathBuf]) -> Vec<String> {
     }).collect()
 }
 
-pub use trash::TrashItem;
+pub use crate::trash::TrashItem;
 
-pub fn trash_list() -> Result<Vec<TrashItem>, String> {
-    let mut v = trash::os_limited::list().map_err(|e| e.to_string())?;
-    v.sort_by_key(|i| std::cmp::Reverse(i.time_deleted));
-    Ok(v)
+pub fn trash_list() -> Result<Vec<TrashItem>, String> { Ok(crate::trash::list()) }
+pub fn trash_file(i: &TrashItem) -> Option<PathBuf> { i.file() }
+fn each(v: Vec<TrashItem>, f: fn(&TrashItem) -> io::Result<()>) -> Result<(), String> {
+    let bad: Vec<String> = v.iter().filter_map(|i| f(i).err().map(|e| format!("{}：{e}", i.name.to_string_lossy()))).collect();
+    if bad.is_empty() { Ok(()) } else { Err(bad.join("\n")) }
 }
-/// Where a trashed item's data is: `info/x.trashinfo` describes `files/x`.
-pub fn trash_file(i: &TrashItem) -> Option<PathBuf> {
-    let info = Path::new(&i.id);
-    Some(info.parent()?.parent()?.join("files").join(info.file_stem()?))
+pub fn restore(items: Vec<TrashItem>) -> Result<(), String> { each(items, crate::trash::restore) }
+pub fn purge(items: Vec<TrashItem>) -> Result<(), String> { each(items, crate::trash::purge) }
+
+/// Moves to exactly `to`, which mustn't exist, copying if it's on another disk.
+pub(crate) fn move_new(from: &Path, to: &Path) -> io::Result<()> {
+    match rename_new(from, to) { Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {} r => return r }
+    if exists(to) { return Err(io::ErrorKind::AlreadyExists.into()); }
+    let mut copied = vec![];
+    if let Err(e) = copy_tree(from, to, &Progress::default(), &mut copied) {
+        // Someone else's, if they took the name just now. Otherwise it's our own half copy.
+        if e.kind() != io::ErrorKind::AlreadyExists && let Ok(m) = to.symlink_metadata() { if m.is_dir() { fs::remove_dir_all(to).ok(); } else { fs::remove_file(to).ok(); } }
+        return Err(e);
+    }
+    File::open(to.parent().unwrap_or(to)).and_then(|f| rustix::fs::syncfs(&f).map_err(Into::into)).ok();
+    for c in copied { let r = if c.symlink_metadata()?.is_dir() { fs::remove_dir(&c) } else { fs::remove_file(&c) }; r.map_err(|e| with_path(e, &c))?; }
+    Ok(())
 }
-pub fn restore(items: Vec<TrashItem>) -> Result<(), String> {
-    trash::os_limited::restore_all(items).map_err(|e| match e {
-        trash::Error::RestoreCollision { path, .. } => format!("原来的位置已经有同名文件：{}", path.display()),
-        e => e.to_string(),
-    })
-}
-pub fn purge(items: Vec<TrashItem>) -> Result<(), String> { trash::os_limited::purge_all(items).map_err(|e| e.to_string()) }
 
 #[cfg(test)]
 mod tests {
