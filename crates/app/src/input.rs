@@ -382,12 +382,13 @@ impl Program for App {
         if self.glide() { w.redraw(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);
-        if self.frame == 1 {
-            self.await_icons(Duration::from_millis(40));
+        if std::mem::take(&mut self.new_icons) {
+            // The first frame is in more of a hurry than one that replaces another.
+            self.await_icons(Duration::from_millis(if self.frame == 1 { 40 } else { 250 }));
             tree = view::view(self, p, pw, ph);
-            // Asking about devices runs other programs, which would only slow this frame down.
-            self.setup();
         }
+        // Asking about devices runs other programs, which would only slow the first frame down.
+        if self.frame == 1 { self.setup(); }
         tree.layout(p, k, [0.0, 0.0, pw, ph]);
         fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
         self.ui.scrolls.clear();

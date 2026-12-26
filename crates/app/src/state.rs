@@ -171,6 +171,8 @@ pub struct App {
     pub path: TextEdit,
     pub path_focus: bool,
     pub theme: Theme,
+    /// The next frame waits for its icons, so none is drawn without them.
+    pub new_icons: bool,
     pub prefs: Prefs,
     pub special: Vec<(PathBuf, &'static str, &'static str)>,
     pub places: Vec<Place>,
@@ -247,7 +249,7 @@ impl App {
         decoders[0].prepare();
         let special = places::special_dirs();
         let mut s = App {
-            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, prefs: Prefs::load(),
+            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: Prefs::load(),
             places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
@@ -1028,7 +1030,7 @@ impl App {
         let mut v = self.pics.borrow_mut();
         if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none()); v.shrink_to_fit(); self.quick.borrow_mut().clear(); }
     }
-    /// Waits a moment for icons on their way, so the first frame has them.
+    /// Waits a moment for icons on their way.
     pub fn await_icons(&mut self, most: Duration) {
         let until = Instant::now() + most;
         while self.asked.borrow().values().any(|k| self.pics.borrow().get(k).is_some_and(|p| p.icon)) && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); }
@@ -1146,7 +1148,7 @@ impl App {
                     self.reload_theme();
                     // Every program's settings are in there, and asking for ours takes three processes.
                     let c = self.checking.clone();
-                    if !c.swap(true, Relaxed) { self.spawn(move || { std::thread::sleep(Duration::from_millis(500)); c.store(false, Relaxed); theme::refresh_interface().then_some(Msg::Interface) }); }
+                    if !c.swap(true, Relaxed) { self.spawn(move || { std::thread::sleep(Duration::from_millis(250)); c.store(false, Relaxed); theme::refresh_interface().then_some(Msg::Interface) }); }
                 }
                 // `poll` reads it, now or once that makes sense.
                 for i in 0..self.tabs.len() {
@@ -1235,7 +1237,14 @@ impl App {
 
     fn reload_theme(&mut self) {
         let t = theme::load();
-        if t != self.theme { self.icons = bowu_core::icons::Icons::new(&t.icon_theme); self.theme = t; self.pics.borrow_mut().clear(); self.quick.borrow_mut().clear(); }
+        // Symbolic icons are coloured as they're drawn, so new colours alone need no new pictures.
+        if t.icon_theme != self.theme.icon_theme {
+            self.icons = bowu_core::icons::Icons::new(&t.icon_theme);
+            self.pics.borrow_mut().retain(|_, p| !p.icon);
+            self.quick.borrow_mut().clear();
+            self.new_icons = true;
+        }
+        self.theme = t;
     }
 }
 
