@@ -48,6 +48,10 @@ pub struct Tab {
     serial: u64,
     stop: Arc<AtomicBool>,
     watch: Option<i32>,
+    /// When the folder may be read again after a change, and whether one is waiting.
+    rest: Option<Instant>,
+    stale: bool,
+    asked: Option<Instant>,
     /// To select once it's listed.
     reveal: Vec<PathBuf>,
 }
@@ -113,6 +117,7 @@ pub struct App {
     pub images: ImageCache,
     icons: RefCell<HashMap<(String, u32), Image>>,
     thumbs: RefCell<HashMap<PathBuf, Thumb>>,
+    thumb_queue: Arc<ThumbQueue>,
     typed: (String, Option<Instant>),
     next: u64,
     tx: Sender<Msg>,
@@ -121,6 +126,11 @@ pub struct App {
     watcher: Watcher,
     theme_watch: [Option<i32>; 2],
 }
+
+type ThumbJob = (PathBuf, Option<std::time::SystemTime>, bool);
+/// Previews still to make, and how many threads are making them.
+#[derive(Default)]
+struct ThumbQueue(std::sync::Mutex<(Vec<ThumbJob>, usize)>);
 
 enum Thumb { Wait, None, Some(Image) }
 
@@ -142,7 +152,7 @@ impl App {
             cut: HashSet::new(), undo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
             scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
             images: ImageCache::new(Arc::new(move || wake(&w))), icons: RefCell::default(), thumbs: RefCell::default(),
-            typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+            thumb_queue: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         let arg = std::env::args_os().nth(1);
         let dir = match &arg {
@@ -208,7 +218,7 @@ impl App {
         self.next += 1;
         Tab {
             id: self.next, loc, back: vec![], forward: vec![], entries: vec![], shown: vec![], selected: HashSet::new(), anchor: None, cursor: None,
-            loading: false, error: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, reveal: vec![],
+            loading: false, error: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, rest: None, stale: false, asked: None, reveal: vec![],
         }
     }
 
@@ -290,6 +300,7 @@ impl App {
         t.stop.store(true, Relaxed);
         t.stop = Arc::default();
         (t.serial, t.loading) = (serial, true);
+        t.asked = Some(Instant::now());
         let (id, loc) = (t.id, t.loc.clone());
         self.spawn(move || {
             let r = match loc {
@@ -717,9 +728,22 @@ impl App {
         match self.thumbs.borrow().get(&e.path) { Some(Thumb::Some(i)) => return i.is_ready().then(|| i.clone()), Some(_) => return None, None => {} }
         self.thumbs.borrow_mut().insert(e.path.clone(), Thumb::Wait);
         let (path, modified) = (e.path.clone(), e.modified);
-        // The pool keeps a folder full of videos from starting them all at once.
-        let (tx, w) = (self.tx.clone(), self.waker.clone());
-        rune::task::spawn("thumbnail", move || { let t = make_thumb(&path, modified, video); tx.send(Msg::Thumb(path, t)).ok(); wake(&w); }).ok();
+        let q = &self.thumb_queue;
+        let mut work = q.0.lock().unwrap();
+        work.0.push((path, modified, video));
+        // Two at a time leave the rest of the machine alone.
+        if work.1 < 2 {
+            work.1 += 1;
+            let (q, tx, w) = (q.clone(), self.tx.clone(), self.waker.clone());
+            std::thread::spawn(move || loop {
+                let next = { let mut work = q.0.lock().unwrap(); let n = work.0.pop(); if n.is_none() { work.1 -= 1; } n };
+                // The newest request is what's on screen now.
+                let Some((path, modified, video)) = next else { return };
+                let t = make_thumb(&path, modified, video);
+                tx.send(Msg::Thumb(path, t)).ok();
+                wake(&w);
+            });
+        }
         None
     }
 
@@ -728,6 +752,14 @@ impl App {
     pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
         let mut any = !self.jobs.is_empty();
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
+        let (cur, now) = (self.cur, Instant::now());
+        for i in 0..self.tabs.len() {
+            if !self.tabs[i].stale || self.tabs[i].loading { continue; }
+            if let Some(wait) = self.tabs[i].rest.and_then(|r| r.checked_duration_since(now)).filter(|w| !w.is_zero()) { tx.wake_after(wait); continue; }
+            self.tabs[i].stale = false;
+            if self.tabs[i].search.is_none() { self.cur = i; self.load(false); any = true; }
+        }
+        self.cur = cur;
         if !self.jobs.is_empty() { tx.wake_after(Duration::from_millis(150)); }
         any
     }
@@ -757,6 +789,9 @@ impl App {
                 match r { Ok((e, items)) => (t.entries, t.trash, t.error) = (e, items, None), Err(e) => (t.entries, t.trash, t.error) = (vec![], vec![], Some(e)) }
                 self.arrange(i);
                 self.apply_reveal(i);
+                // A folder that keeps changing gets read a tenth of the time at most.
+                let t = &mut self.tabs[i];
+                t.rest = t.asked.map(|a| Instant::now() + a.elapsed() * 9);
             }
             Msg::Changed(wd) => {
                 if self.theme_watch.contains(&Some(wd)) {
@@ -766,7 +801,12 @@ impl App {
                     self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
                 }
                 let cur = self.cur;
-                for i in 0..self.tabs.len() { if self.tabs[i].watch == Some(wd) && self.tabs[i].search.is_none() { self.cur = i; self.load(false); } }
+                for i in 0..self.tabs.len() {
+                    if self.tabs[i].watch != Some(wd) || self.tabs[i].search.is_some() { continue; }
+                    if self.tabs[i].loading || self.tabs[i].rest.is_some_and(|r| r > Instant::now()) { self.tabs[i].stale = true; continue; }
+                    self.cur = i;
+                    self.load(false);
+                }
                 self.cur = cur;
             }
             Msg::Interface => self.reload_theme(),
@@ -825,12 +865,19 @@ fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, video: bool) ->
         let f = shared.join(size).join(&name);
         if current(&f) { return Some(f); }
     }
-    if !video { return Some(p.to_owned()); }
+    // A small picture is quicker to draw than to convert.
+    if !video && p.metadata().is_ok_and(|m| m.len() < 200 << 10) { return Some(p.to_owned()); }
     let dir = mifm_core::cache_dir().join("mifm/thumbnails");
     let f = dir.join(&name);
     if current(&f) { return Some(f); }
     std::fs::create_dir_all(&dir).ok()?;
-    let ok = std::process::Command::new("ffmpegthumbnailer").arg("-i").arg(p).arg("-o").arg(&f).args(["-s", "256"]).output().is_ok_and(|o| o.status.success());
+    // Written aside first, so a half-made preview is never picked up.
+    let part = dir.join(format!("{name}.{}.png", std::process::id()));
+    let ran = |c: &mut std::process::Command| c.output().is_ok_and(|o| o.status.success()) && part.exists();
+    let ok = (!video && ran(std::process::Command::new("glycin-thumbnailer").arg("-i").arg(&uri).arg("-o").arg(&part).args(["-s", "256"])))
+        || ran(std::process::Command::new("ffmpegthumbnailer").arg("-i").arg(p).arg("-o").arg(&part).args(["-s", "256"]));
+    let ok = ok && std::fs::rename(&part, &f).is_ok();
+    if !ok && !video { return Some(p.to_owned()); }
     ok.then_some(f)
 }
 
