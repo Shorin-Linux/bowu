@@ -243,8 +243,20 @@ enum Thumb { Wait, None, File(PathBuf) }
 /// A decoded picture, and the last frame it was in. None while it's on its way or can't be had.
 struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool }
 
+/// Where something from the command line leads. A file opens its folder with the file selected.
+fn place(a: &std::ffi::OsStr) -> (Loc, Vec<PathBuf>) {
+    match a.to_str() {
+        Some(a) if a.starts_with("trash:") => return (Loc::Trash, vec![]),
+        Some(a) if a.starts_with("recent:") => return (Loc::Recent, vec![]),
+        _ => {}
+    }
+    let d = a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| a.into());
+    let d = std::path::absolute(&d).unwrap_or(d);
+    match d.parent() { Some(p) if d.is_file() => (Loc::Dir(p.into()), vec![d.clone()]), _ => (Loc::Dir(d), vec![]) }
+}
+
 impl App {
-    pub fn new(theme: Theme, waker: Waker, choose: Option<Choose>) -> Self {
+    pub fn new(theme: Theme, waker: Waker, choose: Option<Choose>, places: Vec<std::ffi::OsString>) -> Self {
         let (tx, rx) = channel();
         let (w, t) = (waker.clone(), tx.clone());
         let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
@@ -265,22 +277,15 @@ impl App {
             s.open_tab(Loc::Dir(dir));
             return s;
         }
-        let arg = std::env::args_os().nth(1);
-        let dir = match &arg {
-            Some(a) if a.to_str().is_some_and(|a| a.starts_with("trash:")) => None,
-            Some(a) if a.to_str().is_some_and(|a| a.starts_with("recent:")) => { s.open_tab(Loc::Recent); return s; }
-            Some(a) => Some(a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| a.into())),
-            None => Some(bowu_core::home()),
-        };
-        let mut reveal = vec![];
-        let loc = dir.map_or(Loc::Trash, |d| {
-            let d = std::path::absolute(&d).unwrap_or(d);
-            // A file opens its folder with the file selected.
-            if d.is_file() && let Some(p) = d.parent() { reveal.push(d.clone()); Loc::Dir(p.into()) } else { Loc::Dir(d) }
-        });
-        if arg.is_none() && s.restore_tabs() { return s; }
+        if places.is_empty() && s.restore_tabs() { return s; }
+        let mut v = places.iter().map(|a| place(a));
+        let (loc, reveal) = v.next().unwrap_or_else(|| (Loc::Dir(bowu_core::home()), vec![]));
         s.open_tab(loc);
+        // A small folder has been read by now.
         s.tabs[0].reveal = reveal;
+        s.apply_reveal(0);
+        // Only the front one is read now.
+        for (loc, reveal) in v { let t = Tab { reveal, ..s.new_tab(loc) }; s.tabs.push(t); }
         s
     }
 
@@ -362,7 +367,7 @@ impl App {
     pub fn switch(&mut self, i: usize) {
         self.cur = i.min(self.tabs.len() - 1);
         // A restored tab that hasn't been read yet.
-        if self.tab().serial == 0 { self.load(true); } else { self.show_path(); }
+        if self.tab().serial == 0 { let v = std::mem::take(&mut self.tab_mut().reveal); self.load(true); self.tab_mut().reveal = v; self.apply_reveal(self.cur); } else { self.show_path(); }
         self.waker.wake();
     }
 

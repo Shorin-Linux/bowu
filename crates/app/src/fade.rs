@@ -4,8 +4,8 @@ use std::time::Instant;
 
 use bowu_ui::el::El;
 
-const IN: f32 = 0.13;
-const OUT: f32 = 0.11;
+const IN: f32 = 0.18;
+const OUT: f32 = 0.15;
 
 /// One place where something may be open. `S` is what presses do.
 pub struct Fade<S> { /** What's open, and since when. */ now: Option<(u64, Instant)>, /** How it looked when it closed, since when, and how visible it was. */ old: Option<(El<S>, Instant, f32)> }
@@ -43,10 +43,10 @@ mod tests {
         let tree = el().child(el().key("m-1").on_press(()));
         let at = |f: &mut Fade<()>, v| f.update(v, |i| format!("m-{i}"), &tree, "");
         assert!(!at(&mut f, None) && at(&mut f, Some(1)) && f.shown() < 0.5 && f.old().is_none());
-        std::thread::sleep(std::time::Duration::from_millis(140));
+        std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!at(&mut f, Some(1)) && f.shown() == 1.0);
         assert!(at(&mut f, None) && f.left() > 0.8 && f.old().unwrap().action.is_none());
-        std::thread::sleep(std::time::Duration::from_millis(120));
+        std::thread::sleep(std::time::Duration::from_millis(170));
         assert!(!at(&mut f, None) && f.old().is_none());
     }
 }

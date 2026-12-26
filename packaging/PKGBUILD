@@ -1,6 +1,6 @@
 # Maintainer: shorin
 pkgname=bowu
-pkgver=0.1.0.r25.ge59d12c
+pkgver=0.1.0.r36.g0764ed4
 pkgrel=1
 pkgdesc='Fast, Thunar-like file manager that follows your GTK theme'
 arch=('x86_64')
@@ -37,7 +37,7 @@ prepare() {
 
 build() {
   cd "$pkgname"
-  export CARGO_TARGET_DIR=target
+  export CARGO_TARGET_DIR=target BOWU_VERSION="$pkgver"
   local target="$CARCH-unknown-linux-gnu" std="$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock"
   export RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,-z,relro,-z,now,-z,pack-relative-relocs,--icf=all"
   if [[ $(rustc --version) == *nightly* && -f $std ]]; then
