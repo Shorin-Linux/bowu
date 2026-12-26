@@ -74,7 +74,7 @@ pub struct Tab {
     reveal: Vec<PathBuf>,
 }
 
-pub struct Job { pub id: u64, pub label: &'static str, pub progress: Arc<Progress> }
+pub struct Job { pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress> }
 
 pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<PathBuf>) }
 
@@ -147,7 +147,11 @@ pub struct App {
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
+    /// None when MIFM_KEEP is set, to compare.
+    idle: Option<mifm_core::memory::Idle>,
     pub jobs: Vec<Job>,
+    /// Whether the list of running jobs is open.
+    pub jobs_open: bool,
     pub cut: HashSet<PathBuf>,
     pub undo: Vec<Undo>,
     pub redo: Vec<Undo>,
@@ -198,7 +202,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, theme: theme::load(), prefs: Prefs::load(),
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, jobs: vec![],
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, idle: std::env::var_os("MIFM_KEEP").is_none().then(|| mifm_core::memory::Idle::start(Duration::from_secs(2))), jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
             scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
             images: ImageCache::new(Arc::new(move || { l.store(true, Relaxed); wake(&w); })), loaded, icons: RefCell::default(), thumbs: RefCell::default(),
@@ -642,15 +646,21 @@ impl App {
         if names.is_empty() { self.start(kind, sources, dir, Conflict::KeepBoth); } else { self.dialog = Some(Dialog::Conflict { kind, sources, dir, names }); }
     }
 
+    fn job_for(&mut self, label: &'static str, v: &[PathBuf]) -> (u64, Arc<Progress>) {
+        let r = self.job(label);
+        self.jobs.last_mut().unwrap().what = if let [p] = v { p.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { format!("{} 项", v.len()) };
+        r
+    }
+
     fn job(&mut self, label: &'static str) -> (u64, Arc<Progress>) {
         self.next += 1;
         let progress = Arc::<Progress>::default();
-        self.jobs.push(Job { id: self.next, label, progress: progress.clone() });
+        self.jobs.push(Job { id: self.next, label, what: String::new(), progress: progress.clone() });
         (self.next, progress)
     }
 
     pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) {
-        let (id, p) = self.job(match kind { Kind::Copy => "正在复制", Kind::Move => "正在移动", Kind::Link => "正在创建链接" });
+        let (id, p) = self.job_for(match kind { Kind::Copy => "正在复制", Kind::Move => "正在移动", Kind::Link => "正在创建链接" }, &sources);
         self.spawn(move || Some(Msg::Done(id, kind, ops::transfer(kind, &sources, &dir, how, &p))));
     }
 
@@ -658,7 +668,7 @@ impl App {
         let v = self.chosen_paths();
         if v.is_empty() || matches!(self.tab().loc, Loc::Net(_)) { return; }
         if self.tab().loc == Loc::Trash { self.dialog = Some(Dialog::Delete(v)); return; }
-        let (id, _) = self.job("正在移到回收站");
+        let (id, _) = self.job_for("正在移到回收站", &v);
         self.spawn(move || { let e = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
     }
 
@@ -729,7 +739,7 @@ impl App {
     /// Several with the same password are asked for once.
     pub fn extract(&mut self, v: Vec<PathBuf>, here: bool, password: Option<String>) {
         if v.is_empty() { return; }
-        let (id, p) = self.job("正在解压");
+        let (id, p) = self.job_for("正在解压", &v);
         p.total.store(v.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>().max(1), Relaxed);
         self.spawn(move || {
             let (mut made, mut errors, mut locked, mut wrong) = (vec![], vec![], vec![], false);
@@ -763,7 +773,7 @@ impl App {
     pub fn convert(&mut self, label: &'static str, f: impl FnOnce(&[PathBuf], &Progress) -> Report + Send + 'static) {
         let v = self.chosen_paths();
         if v.is_empty() { return; }
-        let (id, p) = self.job(label);
+        let (id, p) = self.job_for(label, &v);
         self.spawn(move || Some(Msg::Done(id, Kind::Copy, f(&v, &p))));
     }
 
@@ -905,7 +915,7 @@ impl App {
                 let n = name.text.trim().to_owned();
                 if let Err(e) = ops::valid_name(&n) { self.fail("压缩失败", e.to_string()); return; }
                 if self.prefs.format != format { self.prefs.format = format; self.prefs.save(); }
-                let (id, p) = self.job("正在压缩");
+                let (id, p) = self.job_for("正在压缩", &paths);
                 self.spawn(move || Some(Msg::Packed(id, archive::create(&paths, &dir, &n, format, if archive::FORMATS[format].2 { &password.text } else { "" }, &p))));
                 return;
             }
@@ -1039,6 +1049,7 @@ impl App {
     // Messages
 
     pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
+        if let Some(i) = &self.idle { i.busy(); }
         let mut any = !self.jobs.is_empty() | self.loaded.swap(false, Relaxed);
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
@@ -1062,6 +1073,7 @@ impl App {
 
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
         self.jobs.retain(|j| j.id != id);
+        if self.jobs.len() < 2 { self.jobs_open = false; }
         if !errors.is_empty() {
             let more = errors.len().saturating_sub(8);
             let mut s = errors.into_iter().take(8).collect::<Vec<_>>().join("\n");

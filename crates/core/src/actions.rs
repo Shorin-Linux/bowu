@@ -240,6 +240,13 @@ pub fn runnable(e: &Entry) -> bool {
 pub fn program(e: &Entry) -> bool { !e.is_dir && e.mode & 0o111 != 0 && ["application/x-executable", "application/x-pie-executable", "application/vnd.appimage", "application/x-iso9660-appimage"].contains(&e.mime) }
 pub fn start(f: &Path) -> Result<(), String> { crate::apps::spawn(Command::new(f).current_dir(f.parent().unwrap_or(Path::new("/")))) }
 
+/// Changes what one group of people may do: nothing, read, or read and write. Opening a folder also
+/// takes the "execute" bit, and a program stays one for those who may read it.
+pub fn access(mode: u32, shift: u32, level: usize, dir: bool) -> u32 {
+    let run = level > 0 && (dir || mode & 0o111 != 0);
+    mode & !(7 << shift) | ([0, 4, 6][level] | run as u32) << shift
+}
+
 pub fn set_mode(f: &Path, mode: u32) -> std::io::Result<()> { fs::set_permissions(f, fs::Permissions::from_mode(mode & 0o7777)) }
 
 /// "shorin, users" for the properties window.
@@ -253,6 +260,10 @@ pub fn owner(f: &Path) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn access_levels() {
+        assert_eq!([access(0o644, 3, 2, false), access(0o755, 0, 0, false), access(0o750, 0, 1, false), access(0o700, 3, 1, true), access(0o4755, 6, 1, false)], [0o664, 0o750, 0o755, 0o750, 0o4555]);
+    }
     #[test]
     fn media_details() {
         let i = parse_probe("[STREAM]\ncodec_name=h264\ncodec_type=video\nwidth=1920\nheight=1080\navg_frame_rate=30000/1001\nbit_rate=2500000\n[/STREAM]\n[STREAM]\ncodec_name=aac\ncodec_type=audio\nsample_rate=48000\nchannels=2\nbit_rate=N/A\nTAG:language=jpn\n[/STREAM]\n[FORMAT]\nduration=3725.4\nbit_rate=900000\nTAG:title=片\n[/FORMAT]\n");

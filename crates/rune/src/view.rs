@@ -15,7 +15,7 @@ use rune::{Align, Anim, Color, Cx, DragItem, El, Family, GrowthSpec, Image, Phas
 use crate::keys;
 use crate::menu::{self, Item, Menu};
 use crate::prefs::ZOOM;
-use crate::state::{App, Dialog, Loc};
+use crate::state::{App, Dialog, Job, Loc};
 
 const SIDE: f32 = 188.0;
 const PAD: f32 = 8.0;
@@ -60,6 +60,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     let mut root = col().key("root").w_full().h_full().fill(l.chrome)
         .on_any_press(|s: &mut App, b, _, _| if s.dialog.is_none() { match b { PointerButton::Back => s.back(), PointerButton::Forward => s.forward(), _ => {} } })
         .child(toolbar(s, &l)).child(main);
+    if s.jobs_open { root = root.child(jobs(s, &l)); }
     if let Some(m) = &s.menu { root = root.child(menu_layer(s, &l, m, w, h)); }
     if let Some(d) = &s.dialog { root = root.child(dialog(s, &l, d)); }
     root
@@ -163,15 +164,45 @@ fn status(s: &App, l: &Look) -> El {
     }
     if let Some(n) = t.free { p.push(format!("可用空间：{}", mifm_core::human_size(n))); }
     let mut r = row().h(30.0).w_full().pl(12.0).pr(12.0).gap(10.0).center_y().child(text(p.join("  |  ")).font(l.small).color(l.text.alpha(0.7)).grow(1.0).truncate());
-    for j in &s.jobs {
-        let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
-        let pr = j.progress.clone();
-        let f = if total > 0 { (done as f32 / total as f32).min(1.0) } else { 0.0 };
-        r = r.child(text(if total > 0 { format!("{} {:.0}%", j.label, f * 100.0) } else { j.label.into() }).font(l.small).color(l.text))
-            .child(el().size(90.0, 5.0).radius(2.5).fill(l.field).child(el().size(90.0 * f, 5.0).radius(2.5).fill(l.accent)));
-        if total > 0 { r = r.child(row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(move |_: &mut App| pr.cancel.store(true, Relaxed)).child(glyph(s, "window-close-symbolic", 13.0, l.text))); }
+    match &s.jobs[..] {
+        [] => {}
+        [j] => { r = r.child(text(done(j).map_or(j.label.into(), |f| format!("{} {:.0}%", j.label, f * 100.0))).font(l.small).color(l.text)).child(bar(l, done(j).unwrap_or(0.0), 90.0)).child(stop(s, l, j)); }
+        all => {
+            let f = all.iter().filter_map(done).sum::<f32>() / all.len() as f32;
+            r = r.child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if s.jobs_open { l.field } else { Color::TRANSPARENT }).hover(l.hover).on_press(|s: &mut App| s.jobs_open = !s.jobs_open)
+                .child(text(format!("{} 个任务 {:.0}%", all.len(), f * 100.0)).font(l.small).color(l.text)).child(bar(l, f, 90.0)).child(glyph(s, if s.jobs_open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)));
+        }
     }
     r
+}
+
+/// How far a job is, once that's known.
+fn done(j: &Job) -> Option<f32> {
+    let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
+    (total > 0).then(|| (done as f32 / total as f32).min(1.0))
+}
+
+fn bar(l: &Look, f: f32, w: f32) -> El { el().size(w, 5.0).radius(2.5).fill(l.field).child(el().size(w * f, 5.0).radius(2.5).fill(l.accent)) }
+
+fn stop(s: &App, l: &Look, j: &Job) -> El {
+    if done(j).is_none() { return el().size(22.0, 22.0); }
+    let p = j.progress.clone();
+    row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(move |_: &mut App| p.cancel.store(true, Relaxed)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
+}
+
+/// Every running job, above the status bar.
+fn jobs(s: &App, l: &Look) -> El {
+    const W: f32 = 320.0;
+    let mut v = col().w_full().padding(6.0);
+    for j in &s.jobs {
+        let f = done(j);
+        v = v.child(row().key(format!("job-{}", j.id)).w_full().px(10.0).py(7.0).gap(10.0).center_y()
+            .child(col().grow(1.0).min_w(0.0).gap(6.0)
+                .child(row().w_full().gap(8.0).child(text(format!("{} {}", j.label, j.what)).font(l.small).color(l.text).grow(1.0).min_w(0.0).truncate_middle()).child(text(f.map_or(String::new(), |f| format!("{:.0}%", f * 100.0))).font(l.small).color(l.dim)))
+                .child(bar(l, f.unwrap_or(0.0), W - 64.0)))
+            .child(stop(s, l, j)));
+    }
+    col().key("job-list").transition(Transition::none()).instant_changes().pin(None, None, Some(12.0), Some(36.0)).w(W).max_h(360.0).scroll(ScrollSpec::default()).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {}).child(v)
 }
 
 // The file area
@@ -498,12 +529,19 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                 if e.is_link && let Ok(t) = std::fs::read_link(&e.path) { v.push(line("链接到", t.display().to_string())); }
                 v.extend([line("大小", total), line("修改时间", when(e.modified)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
                 if s.tab().loc != Loc::Trash {
-                    // Whoever may read it may then run it.
-                    if !e.is_dir { v.push(check(s, l, "exec", "允许作为程序运行", e.mode & 0o111 != 0).on_press(|s: &mut App| s.set_mode(|m| if m & 0o111 != 0 { m & !0o111 } else { m | ((m & 0o444) >> 2) }))); }
-                    for (k, who, shift) in [("own", "所有者可以", 6), ("grp", "群组可以", 3), ("all", "其他人可以", 0)] {
-                        let bit = |name: &str, i: u32| { let b = 1 << (shift + i); check(s, l, k, name, e.mode & b != 0).key(format!("{k}-{i}")).on_press(move |s: &mut App| s.set_mode(|m| m ^ b)) };
-                        v.push(row().w_full().gap(18.0).center_y().child(text(who).font(l.font).color(l.dim).w(84.0)).child(bit("读取", 2)).child(bit("修改", 1)).child(bit(if e.is_dir { "进入" } else { "执行" }, 0)));
+                    v.push(el().h(1.0).w_full().fill(l.border.alpha(0.6)));
+                    for (key, who, shift) in [("owner", "所有者", 6), ("group", "群组", 3), ("others", "其他人", 0)] {
+                        let now = [0, 4, 6].iter().position(|b| e.mode >> shift & 6 == *b);
+                        let mut r = row().h(32.0).padding(3.0).gap(2.0).radius(10.0).fill(l.field);
+                        for (i, t) in ["不能访问", "只读", "可读写"].into_iter().enumerate() {
+                            let (on, dir) = (now == Some(i), e.is_dir);
+                            r = r.child(row().key(format!("{key}-{i}")).label(format!("{who}：{t}")).checked(on).w(88.0).h_full().center().radius(7.0).fill(if on { l.selected } else { Color::TRANSPARENT }).hover(if on { l.selected } else { l.hover })
+                                .child(text(t).font(l.small).color(if on { l.text } else { l.dim })).on_press(move |s: &mut App| s.set_mode(|m| actions::access(m, shift, i, dir))));
+                        }
+                        v.push(row().w_full().gap(12.0).center_y().child(text(who).font(l.font).color(l.dim).w(84.0)).child(r));
                     }
+                    // Whoever may read it may then run it.
+                    if !e.is_dir { v.push(row().w_full().pl(96.0).child(check(s, l, "exec", "可以作为程序运行", e.mode & 0o111 != 0).on_press(|s: &mut App| s.set_mode(|m| if m & 0o111 != 0 { m & !0o111 } else { m | ((m & 0o444) >> 2) })))); }
                 }
             } else { v.extend([line("选中", format!("{} 项", entries.len())), line("大小", total)]); }
             ("属性".into(), v, vec![push("ok", "关闭", true, App::cancel)])
