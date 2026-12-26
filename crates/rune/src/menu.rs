@@ -22,14 +22,17 @@ pub enum Cmd {
 #[derive(Clone, Debug)]
 pub enum Item { Do { label: String, icon: String, hint: &'static str, cmd: Cmd, on: bool }, Sub { label: String, icon: String, items: Vec<Item> }, Line }
 
-pub struct Menu { pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize> }
+pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize> }
 
 fn item(label: &str, icon: &str, hint: &'static str, cmd: Cmd) -> Item { Item::Do { label: label.into(), icon: icon.into(), hint, cmd, on: true } }
 fn off(i: Item, on: bool) -> Item { match i { Item::Do { label, icon, hint, cmd, .. } => Item::Do { label, icon, hint, cmd, on }, i => i } }
 fn action(a: Action) -> Item { Item::Do { label: a.label.clone(), icon: a.icon.into(), hint: "", cmd: Cmd::Run(a), on: true } }
 
 impl Menu {
-    pub fn new(x: f32, y: f32, items: Vec<Item>) -> Self { Menu { x, y, items, sub: None } }
+    pub fn new(x: f32, y: f32, items: Vec<Item>) -> Self { 
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None }
+     }
 
     /// The clipboard check ends after the menu is up.
     pub fn add_paste(&mut self, v: Vec<Action>) {
@@ -52,6 +55,7 @@ fn view_items(s: &App) -> Item {
 
 /// For the empty space of a folder.
 pub fn background(s: &App) -> Vec<Item> {
+    if let Loc::Net(_) = s.tab().loc { return vec![item("重新载入", "view-refresh-symbolic", "F5", Cmd::Reload)]; }
     let Some(dir) = s.dir() else {
         return vec![off(item("清空回收站", "user-trash-symbolic", "", Cmd::EmptyTrash), !s.tab().entries.is_empty()), Item::Line, item("全选", "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll)];
     };
@@ -82,6 +86,7 @@ pub fn background(s: &App) -> Vec<Item> {
 /// For the selected files.
 pub fn files(s: &App) -> Vec<Item> {
     let v = s.chosen();
+    if let Loc::Net(_) = s.tab().loc { return vec![item("打开", "folder-open-symbolic", "Enter", Cmd::Open)]; }
     if s.tab().loc == Loc::Trash {
         return vec![item("还原", "edit-undo-symbolic", "", Cmd::Restore), item("永久删除…", "edit-delete-symbolic", "Delete", Cmd::Delete), Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)];
     }
@@ -138,6 +143,7 @@ pub fn main(s: &App) -> Vec<Item> {
 pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
     s.menu = None;
     match c {
+        Cmd::Delete | Cmd::Properties | Cmd::OpenTabs if matches!(s.tab().loc, Loc::Net(_)) => {}
         Cmd::Open => s.open_chosen(),
         Cmd::OpenTabs => for e in s.chosen() { if e.is_dir { s.open_tab(Loc::Dir(e.path)); } },
         Cmd::OpenWindow => for e in s.chosen() { window(s, Some(e.path)); },

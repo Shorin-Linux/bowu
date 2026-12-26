@@ -12,20 +12,32 @@ use mifm_core::list::{self, Entry, SortBy};
 use mifm_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
 use mifm_core::places::{self, Place, Target};
 use mifm_core::theme::{self, Theme};
-use mifm_core::{actions, watch::Watcher};
+use mifm_core::remote::{self, Failed, Opened};
+use mifm_core::{actions, thumbs, watch::Watcher};
 use rune::{ClipboardOffer, Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::menu::Menu;
 use crate::prefs::{Prefs, ZOOM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Loc { Dir(PathBuf), Trash }
+pub enum Loc { Dir(PathBuf), Trash, /** A place only gvfs can list: a server's shares, or the network. */ Net(String) }
 
 impl Loc {
     pub fn title(&self) -> String {
-        match self { Loc::Trash => "回收站".into(), Loc::Dir(p) => p.file_name().map_or_else(|| "文件系统".into(), |n| n.to_string_lossy().into_owned()) }
+        match self {
+            Loc::Trash => "回收站".into(),
+            Loc::Net(u) if u.starts_with("network:") => "网络".into(),
+            Loc::Net(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
+            // gvfs names its folders like "smb-share:server=host,share=g".
+            Loc::Dir(p) if remote::is_remote(p) && p.parent().is_some_and(|d| d.ends_with("gvfs")) => {
+                let n = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+                let get = |k: &str| n.split([':', ',']).find_map(|x| x.strip_prefix(k)).map(str::to_owned);
+                get("share=").or_else(|| get("host=")).unwrap_or(n)
+            }
+            Loc::Dir(p) => p.file_name().map_or_else(|| "文件系统".into(), |n| n.to_string_lossy().into_owned()),
+        }
     }
-    pub fn text(&self) -> String { match self { Loc::Trash => "trash:///".into(), Loc::Dir(p) => p.display().to_string() } }
+    pub fn text(&self) -> String { match self { Loc::Net(u) => u.clone(), Loc::Trash => "trash:///".into(), Loc::Dir(p) => p.display().to_string() } }
 }
 
 pub struct Tab {
@@ -42,6 +54,7 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     pub loading: bool,
     pub error: Option<String>,
+    pub free: Option<u64>,
     pub search: Option<TextEdit>,
     trash: Vec<TrashItem>,
     /// Newest request; older answers are dropped.
@@ -69,15 +82,19 @@ pub enum Dialog {
     Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String> },
     Delete(Vec<PathBuf>),
     EmptyTrash,
+    Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
     Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, stop: Arc<AtomicBool> },
 }
 
 enum Msg {
-    List(u64, u64, Result<(Vec<Entry>, Vec<TrashItem>), String>),
+    List(u64, u64, Result<(Vec<Entry>, Vec<TrashItem>), String>, Option<u64>),
     Changed(i32),
     Interface,
     Devices(Vec<Place>),
+    Phones(Vec<Place>),
+    Plugged,
+    Opened(u64, String, Result<Loc, Failed>, bool),
     Apps(Vec<Program>),
     Go(PathBuf),
     Error(String, String),
@@ -86,7 +103,7 @@ enum Msg {
     Refresh(u64, Vec<String>),
     Probe(PathBuf, bool, bool),
     Size((u64, u64), Arc<AtomicBool>),
-    Thumb(PathBuf, Option<PathBuf>),
+    Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
 }
 
 pub struct App {
@@ -99,6 +116,7 @@ pub struct App {
     pub special: Vec<(PathBuf, &'static str, &'static str)>,
     pub places: Vec<Place>,
     pub devices: Vec<Place>,
+    pub phones: Vec<Place>,
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
@@ -115,8 +133,10 @@ pub struct App {
     pub cols: Cell<usize>,
     pub scale: Cell<f32>,
     pub images: ImageCache,
+    /// Set when a picture has finished loading, so the next poll draws it.
+    loaded: Arc<AtomicBool>,
     icons: RefCell<HashMap<(String, u32), Image>>,
-    thumbs: RefCell<HashMap<PathBuf, Thumb>>,
+    thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
     typed: (String, Option<Instant>),
     next: u64,
@@ -127,7 +147,7 @@ pub struct App {
     theme_watch: [Option<i32>; 2],
 }
 
-type ThumbJob = (PathBuf, Option<std::time::SystemTime>, bool);
+type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
 /// Previews still to make, and how many threads are making them.
 #[derive(Default)]
 struct ThumbQueue(std::sync::Mutex<(Vec<ThumbJob>, usize)>);
@@ -145,13 +165,15 @@ impl App {
         let config = mifm_core::config_dir();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let w = waker.clone();
+        let loaded = Arc::<AtomicBool>::default();
+        let l = loaded.clone();
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, theme: theme::load(), prefs: Prefs::load(),
-            places: places::places(&special), special, devices: vec![], apps: Arc::default(), menu: None, dialog: None, jobs: vec![],
+            places: places::places(&special), special, devices: vec![], phones: vec![], apps: Arc::default(), menu: None, dialog: None, jobs: vec![],
             cut: HashSet::new(), undo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
             scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
-            images: ImageCache::new(Arc::new(move || wake(&w))), icons: RefCell::default(), thumbs: RefCell::default(),
+            images: ImageCache::new(Arc::new(move || { l.store(true, Relaxed); wake(&w); })), loaded, icons: RefCell::default(), thumbs: RefCell::default(),
             thumb_queue: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         let arg = std::env::args_os().nth(1);
@@ -178,7 +200,7 @@ impl App {
         let mut front = 0;
         for l in text.lines() {
             let (on, u) = l.strip_prefix('*').map_or((false, l), |u| (true, u));
-            let loc = if u == "trash:///" { Loc::Trash } else { match mifm_core::from_uri(u) { Some(p) if p.is_dir() => Loc::Dir(p), _ => continue } };
+            let loc = if u == "trash:///" { Loc::Trash } else { match mifm_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") => Loc::Net(u.into()), _ => continue } };
             if on { front = self.tabs.len(); }
             let t = self.new_tab(loc);
             self.tabs.push(t);
@@ -189,13 +211,15 @@ impl App {
     }
 
     pub fn save_tabs(&self) {
-        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Trash => "trash:///".into(), Loc::Dir(p) => mifm_core::to_uri(p) })).collect();
+        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Trash => "trash:///".into(), Loc::Net(u) => u.clone(), Loc::Dir(p) => mifm_core::to_uri(p) })).collect();
         std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
     }
 
     pub fn setup(&mut self, waker: Waker) {
         self.waker.set(waker).ok();
         self.refresh_devices();
+        let (tx, w) = (self.tx.clone(), self.waker.clone());
+        places::watch_devices(move || { tx.send(Msg::Plugged).ok(); wake(&w); });
         self.spawn(|| Some(Msg::Apps(apps::installed())));
         self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
     }
@@ -205,12 +229,15 @@ impl App {
         std::thread::spawn(move || if let Some(m) = f() { tx.send(m).ok(); wake(&w); });
     }
 
-    pub fn refresh_devices(&self) { self.spawn(|| Some(Msg::Devices(places::devices()))); }
+    pub fn refresh_devices(&self) {
+        self.spawn(|| Some(Msg::Devices(places::devices())));
+        self.spawn(|| Some(Msg::Phones(remote::phones())));
+    }
 
     pub fn tab(&self) -> &Tab { &self.tabs[self.cur] }
     pub fn tab_mut(&mut self) -> &mut Tab { &mut self.tabs[self.cur] }
     /// The folder on screen, unless it's the trash.
-    pub fn dir(&self) -> Option<PathBuf> { match &self.tab().loc { Loc::Dir(p) => Some(p.clone()), Loc::Trash => None } }
+    pub fn dir(&self) -> Option<PathBuf> { match &self.tab().loc { Loc::Dir(p) => Some(p.clone()), _ => None } }
 
     // Navigation
 
@@ -218,7 +245,7 @@ impl App {
         self.next += 1;
         Tab {
             id: self.next, loc, back: vec![], forward: vec![], entries: vec![], shown: vec![], selected: HashSet::new(), anchor: None, cursor: None,
-            loading: false, error: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, rest: None, stale: false, asked: None, reveal: vec![],
+            loading: false, error: None, free: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, rest: None, stale: false, asked: None, reveal: vec![],
         }
     }
 
@@ -286,10 +313,11 @@ impl App {
         if fresh {
             let old = self.tab_mut().watch.take();
             self.unwatch(old);
-            let wd = match &self.tab().loc { Loc::Dir(p) => self.watcher.add(p), Loc::Trash => self.watcher.add(&mifm_core::data_dir().join("Trash/files")) };
+            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) => None, Loc::Trash => self.watcher.add(&mifm_core::data_dir().join("Trash/files")) };
             let t = self.tab_mut();
             t.watch = wd;
             (t.entries, t.shown, t.search, t.error) = (vec![], vec![], None, None);
+            t.free = None;
             t.selected.clear();
             (t.anchor, t.cursor) = (None, None);
             t.reveal.clear();
@@ -302,8 +330,11 @@ impl App {
         (t.serial, t.loading) = (serial, true);
         t.asked = Some(Instant::now());
         let (id, loc) = (t.id, t.loc.clone());
+        if fresh { self.drop_thumb_queue(); }
         self.spawn(move || {
+            let free = if let Loc::Dir(p) = &loc { mifm_core::free_space(p) } else { None };
             let r = match loc {
+                Loc::Net(u) => remote::list(&u).map(|v| (v, vec![])),
                 Loc::Dir(p) => list::list(&p).map(|v| (v, vec![])).map_err(|e| e.to_string()),
                 Loc::Trash => ops::trash_list().map(|items| items.into_iter().filter_map(|i| {
                     let mut e = Entry::read(ops::trash_file(&i)?).ok()?;
@@ -311,13 +342,19 @@ impl App {
                     Some((e, i))
                 }).unzip()),
             };
-            Some(Msg::List(id, serial, r))
+            Some(Msg::List(id, serial, r, free))
         });
         // Most folders are read in a few milliseconds: waiting that long saves an empty frame.
         if fresh {
             let until = Instant::now() + Duration::from_millis(40);
             while self.tab().loading && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); }
         }
+    }
+
+    /// Previews of a folder that was left aren't worth making. They're asked for again on return.
+    fn drop_thumb_queue(&self) {
+        let old = std::mem::take(&mut self.thumb_queue.0.lock().unwrap().0);
+        for (p, ..) in old { self.thumbs.borrow_mut().remove(&p); }
     }
 
     pub fn search(&mut self) {
@@ -346,7 +383,7 @@ impl App {
                 }
                 if found.len() >= 5000 { break; }
             }
-            Some(Msg::List(id, serial, Ok((found, vec![]))))
+            Some(Msg::List(id, serial, Ok((found, vec![])), None))
         });
     }
 
@@ -356,7 +393,7 @@ impl App {
         let t = &mut self.tabs[i];
         // The trash keeps its order, newest first.
         if t.loc != Loc::Trash { list::sort(&mut t.entries, p.sort, p.desc); }
-        let q = if t.loc == Loc::Trash { t.search.as_ref().map(|e| e.text.to_lowercase()) } else { None };
+        let q = if !matches!(t.loc, Loc::Dir(_)) { t.search.as_ref().map(|e| e.text.to_lowercase()) } else { None };
         t.shown = (0..t.entries.len()).filter(|&i| {
             let e = &t.entries[i];
             (p.hidden || t.loc == Loc::Trash || !e.hidden()) && q.as_ref().is_none_or(|q| e.name.to_lowercase().contains(q.as_str()))
@@ -428,7 +465,8 @@ impl App {
     fn check(&mut self, title: &str, r: Result<(), String>) { if let Err(e) = r { self.fail(title, e); } }
 
     pub fn open(&mut self, e: &Entry) {
-        if self.tab().loc == Loc::Trash { self.properties(vec![e.clone()]); }
+        if let Loc::Net(_) = self.tab().loc { self.open_place(&Target::Remote(e.path.to_string_lossy().into_owned()), false); }
+        else if self.tab().loc == Loc::Trash { self.properties(vec![e.clone()]); }
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
         else { self.check("打不开文件", apps::open(std::slice::from_ref(&e.path))); }
     }
@@ -447,16 +485,24 @@ impl App {
         match t.clone() {
             Target::Dir(p) => if new_tab { self.open_tab(Loc::Dir(p)) } else { self.go(Loc::Dir(p)) },
             Target::Trash => if new_tab { self.open_tab(Loc::Trash) } else { self.go(Loc::Trash) },
-            Target::Remote(u) => self.spawn(move || Some(places::mount_remote(&u).map_or_else(|e| Msg::Error("连接不上".into(), e), Msg::Go))),
+            Target::Remote(u) => self.connect(u, None, new_tab),
             Target::Device(d) => self.spawn(move || Some(places::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), Msg::Go))),
         }
+    }
+
+    fn connect(&mut self, uri: String, login: Option<(String, String)>, new_tab: bool) {
+        let (id, _) = self.job("正在连接");
+        self.spawn(move || {
+            let r = remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str())));
+            Some(Msg::Opened(id, uri, r.map(|o| match o { Opened::Dir(p) => Loc::Dir(p), Opened::Listing(u) => Loc::Net(u) }), new_tab))
+        });
     }
 
     pub fn eject(&mut self, device: String, mount: &Path) {
         for i in 0..self.tabs.len() {
             if matches!(&self.tabs[i].loc, Loc::Dir(p) if p.starts_with(mount)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(mifm_core::home())); self.switch(cur); }
         }
-        self.spawn(move || Some(match places::unmount(&device) { Ok(()) => Msg::Devices(places::devices()), Err(e) => Msg::Error("卸载失败".into(), e) }));
+        self.spawn(move || Some(match places::unmount(&device) { Ok(()) => Msg::Plugged, Err(e) => Msg::Error("卸载失败".into(), e) }));
     }
 
     /// From the path bar: a folder, a file, or an address.
@@ -477,7 +523,7 @@ impl App {
 
     pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
         let v = self.chosen_paths();
-        if v.is_empty() || self.tab().loc == Loc::Trash { return; }
+        if v.is_empty() || self.dir().is_none() { return; }
         let uris: Vec<String> = v.iter().map(|p| mifm_core::to_uri(p)).collect();
         let text: Vec<String> = v.iter().map(|p| p.display().to_string()).collect();
         tx.copy_formats(ClipboardOffer::new()
@@ -534,7 +580,7 @@ impl App {
 
     pub fn trash(&mut self) {
         let v = self.chosen_paths();
-        if v.is_empty() { return; }
+        if v.is_empty() || matches!(self.tab().loc, Loc::Net(_)) { return; }
         if self.tab().loc == Loc::Trash { self.dialog = Some(Dialog::Delete(v)); return; }
         let (id, _) = self.job("正在移到回收站");
         self.spawn(move || { let e = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
@@ -548,6 +594,8 @@ impl App {
     }
 
     fn trash_items(&self, v: &[PathBuf]) -> Vec<TrashItem> { self.tab().trash.iter().filter(|i| ops::trash_file(i).is_some_and(|p| v.contains(&p))).cloned().collect() }
+
+    pub fn trash_count(&self) -> usize { self.tab().trash.len() }
 
     pub fn restore(&mut self) {
         let items = self.trash_items(&self.chosen_paths());
@@ -589,7 +637,7 @@ impl App {
 
     pub fn rename_dialog(&mut self) {
         let v = self.chosen();
-        if self.tab().loc == Loc::Trash { return; }
+        if self.dir().is_none() { return; }
         let [e] = &v[..] else {
             if v.is_empty() { return; }
             let mut find = TextEdit::new("");
@@ -642,6 +690,7 @@ impl App {
             Dialog::NewFile(e, t) => self.dir().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.undo.push(Undo::Made(vec![p.clone()]))),
             Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
             Dialog::Delete(v) => { self.delete(v); return; }
+            Dialog::Login { uri, user, password, .. } => { self.connect(uri, Some((user.text.trim().to_owned(), password.text.clone())), false); return; }
             Dialog::EmptyTrash => { self.empty_trash(); return; }
             Dialog::Conflict { kind, sources, dir, .. } => { self.start(kind, sources, dir, Conflict::KeepBoth); return; }
             Dialog::Properties { stop, .. } => { stop.store(true, Relaxed); return; }
@@ -723,14 +772,19 @@ impl App {
 
     /// A preview once there is one. Asking starts making it.
     pub fn thumb(&self, e: &Entry) -> Option<Image> {
-        let video = e.mime.starts_with("video/");
-        if e.is_dir || e.size == 0 || !(video || e.mime.starts_with("image/")) || (!video && e.size > 200 << 20) { return None; }
-        match self.thumbs.borrow().get(&e.path) { Some(Thumb::Some(i)) => return i.is_ready().then(|| i.clone()), Some(_) => return None, None => {} }
-        self.thumbs.borrow_mut().insert(e.path.clone(), Thumb::Wait);
-        let (path, modified) = (e.path.clone(), e.modified);
+        // Every byte of a remote file comes over the wire.
+        let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
+        if e.is_dir || e.size == 0 || e.size > limit || !matches!(self.tab().loc, Loc::Dir(_)) && self.tab().loc != Loc::Trash { return None; }
+        match self.thumbs.borrow().get(&e.path) {
+            Some((m, t)) if *m == e.modified => return if let Thumb::Some(i) = t && i.is_ready() { Some(i.clone()) } else { None },
+            _ => {}
+        }
+        if !e.mime.starts_with("image/") && !thumbs::supported(e.mime) { return None; }
+        self.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::Wait));
+        let (path, modified, mime) = (e.path.clone(), e.modified, e.mime);
         let q = &self.thumb_queue;
         let mut work = q.0.lock().unwrap();
-        work.0.push((path, modified, video));
+        work.0.push((path, modified, mime));
         // Two at a time leave the rest of the machine alone.
         if work.1 < 2 {
             work.1 += 1;
@@ -738,9 +792,9 @@ impl App {
             std::thread::spawn(move || loop {
                 let next = { let mut work = q.0.lock().unwrap(); let n = work.0.pop(); if n.is_none() { work.1 -= 1; } n };
                 // The newest request is what's on screen now.
-                let Some((path, modified, video)) = next else { return };
-                let t = make_thumb(&path, modified, video);
-                tx.send(Msg::Thumb(path, t)).ok();
+                let Some((path, modified, mime)) = next else { return };
+                let t = make_thumb(&path, modified, mime);
+                tx.send(Msg::Thumb(path, modified, t)).ok();
                 wake(&w);
             });
         }
@@ -750,7 +804,7 @@ impl App {
     // Messages
 
     pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
-        let mut any = !self.jobs.is_empty();
+        let mut any = !self.jobs.is_empty() | self.loaded.swap(false, Relaxed);
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
         for i in 0..self.tabs.len() {
@@ -782,10 +836,11 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::List(id, serial, r) => {
+            Msg::List(id, serial, r, free) => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id && t.serial == serial) else { return };
                 let t = &mut self.tabs[i];
                 t.loading = false;
+                t.free = free.or(t.free);
                 match r { Ok((e, items)) => (t.entries, t.trash, t.error) = (e, items, None), Err(e) => (t.entries, t.trash, t.error) = (vec![], vec![], Some(e)) }
                 self.arrange(i);
                 self.apply_reveal(i);
@@ -811,6 +866,22 @@ impl App {
             }
             Msg::Interface => self.reload_theme(),
             Msg::Devices(d) => self.devices = d,
+            Msg::Phones(d) => self.phones = d,
+            Msg::Plugged => self.refresh_devices(),
+            Msg::Opened(id, uri, r, new_tab) => {
+                self.jobs.retain(|j| j.id != id);
+                match r {
+                    Ok(l) => { if new_tab { self.open_tab(l) } else { self.go(l) } self.refresh_devices(); }
+                    Err(Failed::Other(e)) => self.fail("连接失败", format!("{uri}\n{e}")),
+                    Err(Failed::Password(wrong)) => {
+                        let mut user = TextEdit::new(std::env::var("USER").unwrap_or_default().as_str());
+                        let n = user.text.len();
+                        user.set_selection(0, n);
+                        user.focused = true;
+                        self.dialog = Some(Dialog::Login { uri, user, password: TextEdit::new("").secure(), wrong });
+                    }
+                }
+            }
             Msg::Apps(a) => self.apps = Arc::new(a),
             Msg::Go(p) => { self.go(Loc::Dir(p)); self.refresh_devices(); }
             Msg::Error(t, b) => self.fail(&t, b),
@@ -830,7 +901,7 @@ impl App {
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
             Msg::Probe(dir, link, image) => if self.dir() == Some(dir.clone()) && let Some(m) = &mut self.menu { m.add_paste(actions::paste_actions(&dir, link, image)); },
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
-            Msg::Thumb(p, t) => { let v = t.map_or(Thumb::None, |f| Thumb::Some(self.images.file_scaled(f, 256.0, 1.0))); self.thumbs.borrow_mut().insert(p, v); }
+            Msg::Thumb(p, m, t) => { let v = t.map_or(Thumb::None, |f| Thumb::Some(self.images.file_scaled(f, 256.0, 1.0))); self.thumbs.borrow_mut().insert(p, (m, v)); }
         }
     }
 
@@ -855,32 +926,13 @@ pub fn batch_names(paths: &[PathBuf], find: &str, with: &str) -> Vec<String> {
 
 fn tabs_file() -> PathBuf { mifm_core::config_dir().join("mifm/tabs") }
 
-/// The shared thumbnail when it's current, or a file to draw it from.
-fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, video: bool) -> Option<PathBuf> {
-    let uri = mifm_core::to_uri(p);
-    let name = format!("{:x}.png", md5::compute(&uri));
-    let shared = mifm_core::cache_dir().join("thumbnails");
-    let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
-    for size in ["large", "x-large", "xx-large"] {
-        let f = shared.join(size).join(&name);
-        if current(&f) { return Some(f); }
-    }
-    // A small picture is quicker to draw than to convert.
-    if !video && p.metadata().is_ok_and(|m| m.len() < 200 << 10) { return Some(p.to_owned()); }
-    let dir = mifm_core::cache_dir().join("mifm/thumbnails");
-    let f = dir.join(&name);
-    if current(&f) { return Some(f); }
-    std::fs::create_dir_all(&dir).ok()?;
-    // Written aside first, so a half-made preview is never picked up.
-    let part = dir.join(format!("{name}.{}.png", std::process::id()));
-    let ran = |c: &mut std::process::Command| c.output().is_ok_and(|o| o.status.success()) && part.exists();
-    let ok = (!video && ran(std::process::Command::new("glycin-thumbnailer").arg("-i").arg(&uri).arg("-o").arg(&part).args(["-s", "256"])))
-        || ran(std::process::Command::new("ffmpegthumbnailer").arg("-i").arg(p).arg("-o").arg(&part).args(["-s", "256"]));
-    let ok = ok && std::fs::rename(&part, &f).is_ok();
-    if !ok && !video { return Some(p.to_owned()); }
-    ok.then_some(f)
+/// A preview file, or the picture itself when it's small or nothing can make one.
+fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, mime: &str) -> Option<PathBuf> {
+    let image = mime.starts_with("image/");
+    if image && p.metadata().is_ok_and(|m| m.len() < 200 << 10) { return Some(p.to_owned()); }
+    let name = format!("{:x}.png", md5::compute(mifm_core::to_uri(p)));
+    thumbs::get(p, mime, modified, &name).or_else(|| image.then(|| p.to_owned()))
 }
-
 
 #[cfg(test)]
 mod tests {

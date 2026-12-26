@@ -117,9 +117,9 @@ fn parse_devices(s: &str) -> Vec<Place> {
         if !mount.is_empty() && !ours { continue; }
         // An internal partition that isn't mounted stays out, as in Thunar.
         if !removable && !ours { continue; }
-        let label = get("LABEL").filter(|l| !l.is_empty()).map_or_else(|| format!("{} 卷", get("SIZE").unwrap_or("").trim()), |l| l.replace("\\x20", " "));
+        let label = get("LABEL").filter(|l| !l.is_empty()).map_or_else(|| format!("{} 卷", get("SIZE").unwrap_or("").trim()), |l| unescape(l).trim().to_owned());
         let icon = if removable { "drive-removable-media-symbolic" } else { "drive-harddisk-symbolic" };
-        let target = if mount.is_empty() { Target::Device(name.into()) } else { Target::Dir(mount.replace("\\x20", " ").into()) };
+        let target = if mount.is_empty() { Target::Device(name.into()) } else { Target::Dir(unescape(mount).into()) };
         v.push(Place { label, icon, target, eject: (!mount.is_empty()).then(|| name.to_owned()) });
     }
     v
@@ -133,29 +133,58 @@ fn run(cmd: &mut Command) -> Result<String, String> {
 /// Mounts a drive and returns where.
 pub fn mount(device: &str) -> Result<PathBuf, String> {
     run(Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b", device]))?;
-    let out = run(Command::new("lsblk").args(["-no", "MOUNTPOINT", device]))?;
-    out.lines().map(str::trim).find(|l| !l.is_empty()).map(PathBuf::from).ok_or_else(|| "挂载后没有找到位置".into())
+    let out = run(Command::new("lsblk").args(["-Ppno", "MOUNTPOINT", device]))?;
+    out.lines().filter_map(|l| l.trim().strip_prefix("MOUNTPOINT=\"")?.strip_suffix('"')).find(|l| !l.is_empty()).map(|l| unescape(l).into()).ok_or_else(|| "挂载后没有找到位置".into())
 }
 
+/// `device` is a block device or a gvfs address.
 pub fn unmount(device: &str) -> Result<(), String> {
+    if device.contains("://") { return crate::remote::unmount(device); }
     run(Command::new("udisksctl").args(["unmount", "--no-user-interaction", "-b", device])).map(drop)
 }
 
-/// Mounts a gvfs address and returns its folder under /run/user.
-pub fn mount_remote(uri: &str) -> Result<PathBuf, String> {
-    let local = || {
-        let o = run(Command::new("gio").args(["info", "-a", "standard::name", uri])).ok()?;
-        o.lines().find_map(|l| l.trim().strip_prefix("local path: ").map(PathBuf::from))
-    };
-    if let Some(p) = local() { return Ok(p); }
-    // No terminal to ask for a password on, so this fails instead of waiting.
-    run(Command::new("gio").args(["mount", uri]).stdin(std::process::Stdio::null()))?;
-    local().ok_or_else(|| "这个位置没有本机路径，可能没有安装 gvfs-fuse".into())
+/// Undoes lsblk's `\\xHH`, which it writes for each byte it won't print.
+fn unescape(s: &str) -> String {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i..].starts_with(b"\\x") && let Some(h) = s.get(i + 2..i + 4).and_then(|h| u8::from_str_radix(h, 16).ok()) { out.push(h); i += 4; } else { out.push(b[i]); i += 1; }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Calls `changed` when a drive or USB device comes or goes, from the kernel's own notices.
+pub fn watch_devices(changed: impl Fn() + Send + 'static) {
+    use rustix::net::{AddressFamily, RecvFlags, SocketFlags, SocketType, bind, netlink, recv, socket_with};
+    let Ok(fd) = socket_with(AddressFamily::NETLINK, SocketType::DGRAM, SocketFlags::CLOEXEC, Some(netlink::KOBJECT_UEVENT)) else { return };
+    if bind(&fd, &netlink::SocketAddrNetlink::new(0, 1)).is_err() { return; }
+    std::thread::spawn(move || {
+        let mut b = [0u8; 8192];
+        let mut next = |wait| match recv(&fd, &mut b[..], if wait { RecvFlags::empty() } else { RecvFlags::DONTWAIT }) {
+            Ok((n, _)) => Some(b[..n].split(|c| *c == 0).any(|l| l == b"SUBSYSTEM=block" || l == b"SUBSYSTEM=usb")),
+            Err(rustix::io::Errno::INTR | rustix::io::Errno::NOBUFS) => Some(true),
+            Err(_) => None,
+        };
+        while let Some(ours) = next(true) {
+            if !ours { continue; }
+            // udisks and gvfs need a moment, phones a longer one.
+            for wait in [1200, 3000] {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                changed();
+            }
+            while next(false).is_some() {}
+        }
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn labels_come_back_from_lsblk() {
+        assert_eq!(unescape(r"荣\xe2\x80\x80a\x5cx\x2"), "荣\u{2000}a\\x\\x2");
+        let v = parse_devices(r#"NAME="/dev/sr0" LABEL="Suite\xe2\x80\x80\xe2\x80\x80" SIZE="7M" FSTYPE="iso9660" MOUNTPOINT="/run/media/me/Suite\xe2\x80\x80\xe2\x80\x80" RM="1" HOTPLUG="1" TYPE="rom" PARTTYPENAME="""#);
+        assert_eq!((v[0].label.as_str(), &v[0].target), ("Suite", &Target::Dir("/run/media/me/Suite\u{2000}\u{2000}".into())));
+    }
     #[test]
     fn only_drives_worth_showing() {
         let s = r#"NAME="/dev/nvme0n1p1" LABEL="" SIZE="1G" FSTYPE="vfat" MOUNTPOINT="/boot" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="EFI System"

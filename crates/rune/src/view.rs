@@ -6,7 +6,7 @@ use mifm_core::list::{Entry, SortBy};
 use mifm_core::ops::Conflict;
 use mifm_core::places::{Place, Target};
 use mifm_core::theme::Rgba;
-use rune::{Align, Color, Cx, DragItem, El, Family, GrowthSpec, Image, Phase, PointerButton, PointerPress, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input};
+use rune::{Align, Anim, Color, Cx, DragItem, El, Family, GrowthSpec, Image, Phase, PointerButton, PointerPress, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Tx, col, el, row, spacer, text, text_input};
 
 use crate::keys;
 use crate::menu::{self, Item, Menu};
@@ -65,7 +65,7 @@ fn toolbar(s: &App, l: &Look) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
     let path = row().h(38.0).grow(1.0).min_w(0.0).px(12.0).gap(8.0).center_y().radius(12.0).fill(l.field)
-        .child(glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Dir(p) => s.special.iter().find(|d| d.0 == *p).map_or("folder-symbolic", |d| d.2) }, 16.0, l.accent))
+        .child(glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Net(_) => "network-workgroup-symbolic", Loc::Dir(p) => s.special.iter().find(|d| d.0 == *p).map_or("folder-symbolic", |d| d.2) }, 16.0, l.accent))
         .child(text_input(&s.path, l.font).key("path").label("位置").single_line().grow(1.0).color(l.text)
             .on_edit(|s: &mut App| &mut s.path).on_submit(|s: &mut App, _| s.go_text())
             .on_input_key(|s: &mut App, ev, _| { if ev.key == rune::Key::Escape { let i = s.cur; s.switch(i); s.path.focused = false; true } else { false } }));
@@ -93,14 +93,14 @@ fn sidebar(s: &App, l: &Look) -> El {
     for p in &s.places { v = v.child(place(s, l, p)); }
     let root = Place { label: "文件系统".into(), icon: "drive-harddisk-system-symbolic", target: Target::Dir("/".into()), eject: None };
     v = v.child(heading(l, "设备")).child(place(s, l, &root));
-    for p in &s.devices { v = v.child(place(s, l, p)); }
+    for p in s.devices.iter().chain(&s.phones) { v = v.child(place(s, l, p)); }
     let net = Place { label: "浏览网络".into(), icon: "network-workgroup-symbolic", target: Target::Remote("network:///".into()), eject: None };
     v = v.child(heading(l, "网络")).child(place(s, l, &net));
     col().key("side").w(SIDE).h_full().scroll(ScrollSpec::default()).child(v)
 }
 
 fn place(s: &App, l: &Look, p: &Place) -> El {
-    let here = match (&p.target, &s.tab().loc) { (Target::Dir(a), Loc::Dir(b)) => a == b, (Target::Trash, Loc::Trash) => true, _ => false };
+    let here = match (&p.target, &s.tab().loc) { (Target::Dir(a), Loc::Dir(b)) => a == b, (Target::Trash, Loc::Trash) => true, (Target::Remote(a), Loc::Net(b)) => a == b, _ => false };
     let (t, t2, pm) = (p.target.clone(), p.target.clone(), p.clone());
     let mut e = row().key(format!("place-{:?}", p.target)).label(p.label.clone()).h(36.0).w_full().px(8.0).center_y().child(
         row().h(34.0).grow(1.0).min_w(0.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if here { l.accent.alpha(0.2) } else { Color::TRANSPARENT }).hover(if here { l.accent.alpha(0.2) } else { l.hover })
@@ -145,7 +145,7 @@ fn status(s: &App, l: &Look) -> El {
         if files > 0 { p.push(format!("{files} 个文件：{}", mifm_core::human_size(size))); }
         if all.is_empty() { p.push(if t.loading { "正在读取…" } else { "没有文件" }.into()); }
     }
-    if let Loc::Dir(d) = &t.loc && let Some(n) = mifm_core::free_space(d) { p.push(format!("可用空间：{}", mifm_core::human_size(n))); }
+    if let Some(n) = t.free { p.push(format!("可用空间：{}", mifm_core::human_size(n))); }
     let mut r = row().h(30.0).w_full().pl(12.0).pr(12.0).gap(10.0).center_y().child(text(p.join("  |  ")).font(l.small).color(l.text.alpha(0.7)).grow(1.0).truncate());
     for j in &s.jobs {
         let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
@@ -242,14 +242,14 @@ fn files(s: &App, l: &Look, width: f32) -> El {
         .on_drop_hover(|s: &mut App, on, _| s.drop_on = if on { s.dir() } else { None });
     if over { card = card.border(2.0, l.accent.alpha(0.6)); }
     if let Some(e) = &t.error { card = card.child(notice(l, &format!("打不开这个文件夹：{e}"))); }
-    else if t.shown.is_empty() && !t.loading { card = card.child(notice(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else { "文件夹是空的" })); }
+    else if t.shown.is_empty() && !t.loading { card = card.child(notice(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现网络上的电脑。可以在路径栏输入地址，例如 smb://192.168.0.1/" } else { "文件夹是空的" })); }
     row().w_full().grow(1.0).min_h(0.0).pr(8.0).child(card)
 }
 
 fn notice(l: &Look, t: &str) -> El { row().pin(Some(20.0), Some(60.0), Some(20.0), None).justify_center().child(text(t.to_owned()).font(l.font).color(l.dim).wrap()) }
 
 fn drag_item(s: &App, p: &Path) -> Option<DragItem> {
-    if s.tab().loc == Loc::Trash { return None; }
+    if s.dir().is_none() { return None; }
     let v = if s.tab().selected.contains(p) { s.chosen_paths() } else { vec![p.to_owned()] };
     Some(v.into_iter().fold(DragItem::new(), |d, p| d.file(p)).allow_move().within_app())
 }
@@ -326,19 +326,19 @@ fn height(v: &[Item]) -> f32 { v.iter().map(|i| if matches!(i, Item::Line) { LIN
 fn menu_layer(s: &App, l: &Look, m: &Menu, w: f32, h: f32) -> El {
     const W: f32 = 270.0;
     let (x, y) = (m.x.min(w - W - 4.0).max(4.0), m.y.min(h - height(&m.items) - 4.0).max(4.0));
-    let mut e = el().key("menu-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+    let mut e = el().key(format!("menu-layer-{}", m.id)).hover_motion_within(Anim::INSTANT, Anim::INSTANT).pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .on_background_press(|s: &mut App| s.menu = None).on_secondary_press(|s: &mut App, _: PointerPress, _| s.menu = None)
-        .child(panel(s, l, &m.items, x, y, W, h, m.sub, true));
+        .child(panel(s, l, &m.items, x, y, W, h, m.sub, true, format!("menu-{}", m.id)));
     if let Some(i) = m.sub && let Some(Item::Sub { items, .. }) = m.items.get(i) {
         let top = y + height(&m.items[..i]) - 12.0;
         let sx = if x + W * 2.0 - 4.0 < w { x + W - 4.0 } else { (x - W + 4.0).max(4.0) };
-        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false));
+        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false, format!("sub-{}-{i}", m.id)));
     }
     e
 }
 
 #[allow(clippy::too_many_arguments)]
-fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open: Option<usize>, top: bool) -> El {
+fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open: Option<usize>, top: bool, key: String) -> El {
     let mut v = col().w_full().padding(6.0);
     for (i, it) in items.iter().enumerate() {
         let base = |label: &str, icon: &str, on: bool| row().key(format!("item-{top}-{i}")).role("menuitem").label(label.to_owned()).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(8.0)
@@ -348,13 +348,13 @@ fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open
             Item::Do { label, icon, hint, cmd, on } => {
                 let e = base(label, icon, *on).child(text(*hint).font(l.small).color(l.dim)).on_hover(move |s: &mut App| if top && let Some(m) = &mut s.menu { m.sub = None; });
                 let cmd = cmd.clone();
-                if *on { e.hover(l.accent.alpha(0.22)).on_press(move |s: &mut App, tx: &mut Tx| menu::run(s, cmd.clone(), tx)) } else { e.on_background_press(|_: &mut App| {}) }
+                if *on { e.hover(l.text.alpha(0.1)).press(l.accent.alpha(0.35)).press_motion(Anim::INSTANT, Anim::INSTANT).on_press(move |s: &mut App, tx: &mut Tx| menu::run(s, cmd.clone(), tx)) } else { e.on_background_press(|_: &mut App| {}) }
             }
-            Item::Sub { label, icon, .. } => base(label, icon, true).child(glyph(s, "go-next-symbolic", 12.0, l.dim)).fill(if open == Some(i) { l.accent.alpha(0.22) } else { Color::TRANSPARENT }).hover(l.accent.alpha(0.22))
+            Item::Sub { label, icon, .. } => base(label, icon, true).child(glyph(s, "go-next-symbolic", 12.0, l.dim)).fill(if open == Some(i) { l.text.alpha(0.1) } else { Color::TRANSPARENT }).hover(l.text.alpha(0.1))
                 .on_hover(move |s: &mut App| if let Some(m) = &mut s.menu { m.sub = Some(i); }).on_press(move |s: &mut App| if let Some(m) = &mut s.menu { m.sub = Some(i); }),
         });
     }
-    let e = col().key(if top { "menu-panel" } else { "sub-panel" }).role("menu").absolute(x, y).w(w).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {});
+    let e = col().key(key).role("menu").absolute(x, y).w(w).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {});
     if height(items) > h - 8.0 { e.h(h - 8.0).child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(v)) } else { e.child(v) }
 }
 
@@ -368,6 +368,9 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         .on_edit_opt(|s: &mut App| match &mut s.dialog { Some(Dialog::Rename(_, e) | Dialog::NewDir(e) | Dialog::NewFile(e, _) | Dialog::OpenWith { filter: e, .. }) => Some(e), _ => None })
         .on_submit(|s: &mut App, _| if !matches!(s.dialog, Some(Dialog::OpenWith { .. })) { s.confirm(); })
         .on_input_key(|s: &mut App, ev, _| if ev.key == rune::Key::Escape { s.cancel(); true } else { false }));
+    // Red words on a plain button: clearly the dangerous one, without inviting the click.
+    let red = if l.view.luminance() < 0.3 { Color::srgb(0xff8a80) } else { Color::srgb(0xb3261e) };
+    let danger = |label: &str| row().key("ok").label(label.to_owned()).h(36.0).px(18.0).center().radius(10.0).fill(l.field).hover(red.alpha(0.2)).on_press(App::confirm).child(text(label.to_owned()).font(l.font).color(red));
     let cancel = || push("cancel", "取消", false, App::cancel);
     let names = |v: &[PathBuf]| if let [p] = v { format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy()) } else { format!("选中的 {} 项", v.len()) };
     let (title, body, buttons): (String, Vec<El>, Vec<El>) = match d {
@@ -390,13 +393,30 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         }
         Dialog::NewDir(e) => ("新建文件夹".into(), vec![field(e, "")], vec![cancel(), push("ok", "创建", true, App::confirm)]),
         Dialog::NewFile(e, _) => ("新建文件".into(), vec![field(e, "")], vec![cancel(), push("ok", "创建", true, App::confirm)]),
-        Dialog::Delete(v) => ("永久删除？".into(), vec![para(format!("{}会被永久删除，不能恢复。", names(v)))], vec![cancel(), push("ok", "永久删除", true, App::confirm)]),
-        Dialog::EmptyTrash => ("清空回收站？".into(), vec![para("回收站里的所有文件都会被永久删除，不能恢复。".into())], vec![cancel(), push("ok", "清空", true, App::confirm)]),
-        Dialog::Conflict { dir, names, .. } => {
+        Dialog::Delete(v) => (format!("永久删除{}？", names(v)), vec![para("删除后无法恢复。".into())], vec![cancel(), danger("永久删除")]),
+        Dialog::EmptyTrash => ("清空回收站？".into(), vec![para(if s.tab().loc == Loc::Trash { format!("里面的 {} 项会被永久删除，无法恢复。", s.trash_count()) } else { "里面的所有文件会被永久删除，无法恢复。".into() })], vec![cancel(), danger("清空")]),
+        Dialog::Conflict { sources, dir, names, .. } => {
             fn pick(s: &mut App, how: Conflict) { if let Some(Dialog::Conflict { kind, sources, dir, .. }) = s.dialog.take() { s.start(kind, sources, dir, how); } }
-            let more = if names.len() > 5 { format!("\n还有 {} 个", names.len() - 5) } else { String::new() };
-            ("已经有同名的文件".into(), vec![para(format!("“{}”里已经有：", Loc::Dir(dir.clone()).title())), para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n"))), para("替换时，旧文件会移到回收站。".into())],
-                vec![cancel(), push("skip", "跳过", false, |s| pick(s, Conflict::Skip)), push("replace", "替换", false, |s| pick(s, Conflict::Replace)), push("ok", "都保留", true, |s| pick(s, Conflict::KeepBoth))])
+            let place = Loc::Dir(dir.clone()).title();
+            let (title, mut body) = if let [n] = &names[..] { (format!("“{n}”已存在"), vec![para(format!("“{place}”里已有同名的项目。"))]) } else {
+                let more = if names.len() > 5 { format!("\n还有 {} 项", names.len() - 5) } else { String::new() };
+                (format!("{} 项已存在", names.len()), vec![para(format!("“{place}”里已有这些同名的项目：")), para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
+            };
+            body.push(para("替换：原有的移到回收站\n保留两者：新的自动加上编号".into()));
+            let mut b = vec![cancel()];
+            // With a single file, skipping is the same as cancelling.
+            if sources.len() > 1 { b.push(push("skip", "跳过同名的", false, |s| pick(s, Conflict::Skip))); }
+            b.extend([push("both", "保留两者", false, |s| pick(s, Conflict::KeepBoth)), push("replace", "替换", false, |s| pick(s, Conflict::Replace))]);
+            (title, body, b)
+        }
+        Dialog::Login { uri, user, password, wrong } => {
+            let input = |e: &TextEdit, key: &'static str, hint: &'static str, second: bool| {
+                let t = text_input(e, l.font).key(key).label(hint).single_line().grow(1.0).color(l.text).placeholder(hint, l.dim)
+                    .on_edit_opt(move |s: &mut App| match &mut s.dialog { Some(Dialog::Login { user, password, .. }) => Some(if second { password } else { user }), _ => None })
+                    .on_submit(|s: &mut App, _| s.confirm()).on_input_key(|s: &mut App, ev, _| if ev.key == rune::Key::Escape { s.cancel(); true } else { false });
+                row().w_full().h(38.0).px(12.0).center_y().radius(10.0).fill(l.field).child(if second { t.secure() } else { t })
+            };
+            ("需要登录".into(), vec![para(if *wrong { format!("用户名或密码不对：{uri}") } else { uri.clone() }), input(user, "user", "用户名", false), input(password, "password", "密码", true)], vec![cancel(), push("ok", "连接", true, App::confirm)])
         }
         Dialog::OpenWith { mime, filter, default, .. } => {
             let q = filter.text.to_lowercase();

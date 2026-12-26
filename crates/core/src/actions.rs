@@ -71,9 +71,9 @@ pub fn actions(dir: &Path, files: &[Entry]) -> Vec<Action> {
         let foreign = meta.iter().all(Option::is_some) && meta.iter().flatten().any(|u| *u != own);
         let terminal = has("kitty") || has("foot");
         let mut add = |on: bool, label: &str, icon: &'static str, mode: &str| if on { v.push(builtin(label, icon, mode, dir, &paths)); };
-        add(folders && has("code"), "在此处打开 VSCode", "format-text-code-symbolic", "code");
         add(folders && paths.len() == 1 && (terminal || has("xdg-terminal-exec")), "在此处打开终端", "utilities-terminal-symbolic", "terminal");
         add(true, "复制路径", "copy-path-symbolic", "paths");
+        add(folders && has("code"), "在此处打开 VSCode", "format-text-code-symbolic", "code");
         add(png, "图片转 PNG", "image-x-generic-symbolic", "png");
         add(gif && terminal && has("video2gif") && has("ffmpeg"), "视频转 GIF", "video-x-generic-symbolic", "gif");
         add(videos && terminal && has("compressvideos") && has("ffmpeg"), "压缩视频", "view-restore-symbolic", "compress");
