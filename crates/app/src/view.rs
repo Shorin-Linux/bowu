@@ -450,20 +450,22 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         }
         Dialog::Actions => {
             let n = s.custom.len();
-            let body = if n == 0 { para("把自己的命令加进右键菜单。还没有添加。".into()) } else { list("actions", 360.0).gap(2.0).children(s.custom.iter().enumerate().map(|(i, x)| {
+            let body = if n == 0 { col().w_full().h(140.0).center().radius(10.0).fill(a(l.text, 0.04)).child(l.s("无自定义动作")) } else { list("actions", 360.0).gap(2.0).children(s.custom.iter().enumerate().map(|(i, x)| {
                 row().key(format!("action-{i}")).label(x.name.clone()).w_full().h(46.0).pl(10.0).pr(4.0).gap(4.0).center_y().radius(8.0).hover(l.hover).on_press(Act::Action(Some(i)))
                     .child(col().grow(1.0).child(l.t(x.name.clone()).w_full().cut(Cut::End)).child(l.s(x.command.clone()).w_full().cut(Cut::End)))
                     .child(button(s, l, format!("up-{i}"), "go-up-symbolic", "上移", i > 0, Act::MoveAction(i, i.saturating_sub(1))))
                     .child(button(s, l, format!("down-{i}"), "go-down-symbolic", "下移", i + 1 < n, Act::MoveAction(i, i + 1)))
                     .child(button(s, l, format!("remove-{i}"), "edit-delete-symbolic", "删除", true, Act::RemoveAction(i)))
             })) };
-            ("自定义动作".into(), vec![body], vec![push("cancel", "关闭", false, Act::Cancel), push("add", "添加…", true, Act::Action(None))])
+            left = row().grow(1.0).child(push("add", "添加", false, Act::Action(None)));
+            ("自定义动作".into(), vec![body], vec![push("cancel", "关闭", false, Act::Cancel)])
         }
         Dialog::EditAction { at, action, fields, error } => {
-            const HINTS: [(&str, &str); 5] = [("名称", "右键菜单里显示的名称"), ("命令", "例如 gimp %F"), ("文件名", "例如 *.jpg;*.png，* 表示全部"), ("数量", "例如 2-5，留空则不限"), ("子菜单", "留空则直接放在菜单里")];
+            const HINTS: [(&str, &str); 5] = [("名称", ""), ("命令", "gimp %F"), ("文件名", "*.jpg;*.png"), ("数量", "不限，或 2-5"), ("子菜单", "无")];
             let mut v: Vec<El> = (0..5).map(|i| row().w_full().gap(10.0).center_y().child(text(HINTS[i].0, l.size, l.dim).w(52.0)).child(field(&fields[i], i, HINTS[i].1).grow(1.0))).collect();
-            v.insert(2, para("%f 选中的文件，%F 选中的全部文件，%d 所在文件夹，%n 文件名，%u 网址形式。大写表示全部。".into()));
-            v.push(text("在选中这些时显示", l.size, l.dim));
+            // One line, lined up with the fields. Capitals stand for every selected file.
+            v.insert(2, row().w_full().pl(62.0).child(l.s("%f 文件   %d 文件夹   %n 文件名   %u 网址   大写为全部")));
+            v.push(text("适用类型", l.size, l.dim));
             for r in [0..3, 3..6] { v.push(row().w_full().children(r.map(|i| check(s, l, format!("type-{i}"), custom::TYPES[i].1, action.types[i], Act::Type(i)).w(138.0)))); }
             if !error.is_empty() { v.push(text(*error, l.size, red)); }
             (if at.is_some() { "编辑动作" } else { "添加动作" }.into(), v, ok("保存"))
