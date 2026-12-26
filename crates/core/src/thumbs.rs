@@ -41,14 +41,36 @@ pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str) -> Op
         }
         c.stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success()) && part.metadata().is_ok_and(|m| m.len() > 0)
     });
-    if made && std::fs::rename(&part, &f).is_ok() { return Some(f); }
+    if made && std::fs::rename(&part, &f).is_ok() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| prune(&dir, 64 << 20));
+        return Some(f);
+    }
     std::fs::remove_file(&part).ok();
     None
+}
+
+/// Once the previews take more than `most` bytes, deletes the oldest until a quarter of that is free again.
+fn prune(dir: &Path, most: u64) {
+    let mut v: Vec<(SystemTime, u64, PathBuf)> = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| { let m = e.metadata().ok()?; m.is_file().then_some((m.modified().ok()?, m.len(), e.path())) }).collect();
+    let mut sum: u64 = v.iter().map(|f| f.1).sum();
+    if sum <= most { return; }
+    v.sort();
+    for (_, n, p) in v { if sum <= most / 4 * 3 { break; } if std::fs::remove_file(p).is_ok() { sum -= n; } }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn old_previews_make_room() {
+        let d = tempfile::tempdir().unwrap();
+        for i in 0..8u64 { let p = d.path().join(i.to_string()); std::fs::write(&p, [0; 100]).unwrap(); std::fs::File::open(p).unwrap().set_modified(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(i)).unwrap(); }
+        prune(d.path(), 800);
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 8);
+        prune(d.path(), 700);
+        assert!(!d.path().join("2").exists() && d.path().join("3").exists());
+    }
     #[test]
     fn entries_need_their_program() {
         let m = parse("[Thumbnailer Entry]\nTryExec=sh\nExec=sh -s %s %i %o\nMimeType=a/b;inode/directory;c/d;\n").unwrap();

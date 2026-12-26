@@ -295,13 +295,36 @@ fn cell(s: &App, l: &Look, f: &Entry, i: usize, h: f32) -> El {
     col().key(key).label(f.name.clone()).size(g.cell, h).px(4.0).py(1.0).on_press(Act::File(i)).child(e)
 }
 
+/// What follows the pointer while files are dragged. It starts below the pointer, which hides nothing then.
+pub const DRAGGED: (f32, f32) = (240.0, 72.0);
+pub fn dragged(s: &App) -> El {
+    let l = look(s);
+    let v = &s.ui.dragged;
+    let first = v.first().and_then(|p| s.shown().find(|e| e.path == *p));
+    let name = match (&v[..], first) { ([_], Some(e)) => e.name.clone(), _ => format!("{} 项", v.len()) };
+    let mut chip = row().h(44.0).pl(8.0).pr(14.0).gap(8.0).center_y().radius(12.0).fill(l.menu).border(l.border);
+    if let Some(e) = first { chip = chip.child({
+        // The size on screen is there already; another would come too late.
+        let size = s.ui.grid.icon;
+        picture(s.thumb(e, size).or_else(|| s.file_icon(e, size)), 28.0, [255; 4])
+    }); }
+    el().size(DRAGGED.0, DRAGGED.1).child(chip.child(l.t(name).cut(Cut::Middle)).pin(Some(14.0), Some(16.0), None, None))
+}
+
+/// Whether the list has room for the type and the time beside the names.
+fn columns(s: &App) -> (bool, bool) { (s.ui.area[2] >= 640.0, s.ui.area[2] >= 440.0) }
+
 fn header(s: &App, l: &Look) -> El {
     let one = |t: &str, by: SortBy, w: Option<f32>| {
         let mark = if s.prefs.sort == by { if s.prefs.desc { " ▾" } else { " ▴" } } else { "" };
         let e = row().key(format!("sort-{t}")).label(t).h_full().px(8.0).center_y().hover(l.hover).on_press(Act::Sort(by)).child(l.s(format!("{t}{mark}")));
         match w { Some(w) => e.w(w), None => e.grow(1.0) }
     };
-    row().w_full().h(LIST_ROW).pl(30.0).pr(8.0).child(one("名称", SortBy::Name, None)).child(one("大小", SortBy::Size, Some(100.0))).child(one("类型", SortBy::Type, Some(170.0))).child(one("修改时间", SortBy::Modified, Some(150.0)))
+    let (kind, time) = columns(s);
+    let mut r = row().w_full().h(LIST_ROW).pl(30.0).pr(8.0).child(one("名称", SortBy::Name, None)).child(one("大小", SortBy::Size, Some(100.0)));
+    if kind { r = r.child(one("类型", SortBy::Type, Some(170.0))); }
+    if time { r = r.child(one("修改时间", SortBy::Modified, Some(150.0))); }
+    r
 }
 
 fn when(e: &Entry) -> String { e.modified.map(|t| bowu_core::local(t, " ", false)).unwrap_or_default() }
@@ -311,10 +334,13 @@ fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let small = |t: String, w| row().w(w).px(8.0).child(l.s(t).grow(1.0).cut(Cut::End));
     // A search shows where each result is.
     let name = match (&s.tab().search, &s.tab().loc) { (Some(q), Loc::Dir(d)) if !q.text.is_empty() => f.path.strip_prefix(d).unwrap_or(&f.path).display().to_string(), _ => f.name.clone() };
-    let e = row().key(format!("file-{i}")).label(f.name.clone()).h(LIST_ROW).pl(10.0).pr(8.0).center_y().fill(if on { l.selected } else { NONE }).on_press(Act::File(i))
+    let (kind, time) = columns(s);
+    let mut e = row().key(format!("file-{i}")).label(f.name.clone()).h(LIST_ROW).pl(10.0).pr(8.0).center_y().fill(if on { l.selected } else { NONE }).on_press(Act::File(i))
         .child(file_picture(s, f, 20.0, s.cut.contains(&f.path) || f.hidden()))
         .child(row().grow(1.0).px(8.0).child(l.t(name).grow(1.0).cut(Cut::Middle)))
-        .child(small(if f.is_dir { String::new() } else { bowu_core::human_size(f.size) }, 100.0)).child(small(describe(f.mime).into(), 170.0)).child(small(when(f), 150.0));
+        .child(small(if f.is_dir { String::new() } else { bowu_core::human_size(f.size) }, 100.0));
+    if kind { e = e.child(small(describe(f.mime).into(), 170.0)); }
+    if time { e = e.child(small(when(f), 150.0)); }
     if on { e } else { e.hover(l.hover) }
 }
 

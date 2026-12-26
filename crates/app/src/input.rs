@@ -47,7 +47,7 @@ pub struct Ui {
     pub area: [f32; 4],
     pub status: Option<String>,
     /// Whether what's held over the window comes from it.
-    pub over_own: bool, dragged: Vec<PathBuf>,
+    pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
 }
 impl Default for Ui { fn default() -> Self { Ui { tree: el(), hot: String::new(), held: Held::None, at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), area: [0.0; 4], status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
@@ -396,6 +396,14 @@ impl Program for App {
         w.set_ime(tree.find(&|e| e.field.as_ref().is_some_and(|f| f.focused && !f.secret)).and_then(|e| e.field.as_ref()).map(|f| f.caret));
         self.ui.tree = tree;
         self.trim_pictures(12 << 20);
+    }
+
+    fn drag_image(&mut self, p: &mut Painter, k: f32) -> (f32, f32) {
+        let mut e = view::dragged(self);
+        let size = (view::DRAGGED.0, view::DRAGGED.1);
+        e.layout(p, k, [0.0, 0.0, size.0, size.1]);
+        e.paint(p, k, "", false);
+        (size.0 * k, size.1 * k)
     }
 
     fn idle(&mut self) { self.trim_pictures(0); bowu_core::memory::release(); }

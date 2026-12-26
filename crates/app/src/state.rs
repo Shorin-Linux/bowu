@@ -163,7 +163,7 @@ enum Msg {
 pub enum Read { Files(PathBuf), Link(PathBuf), Image(PathBuf, &'static str), /** Into the text field being edited. */ Text }
 
 #[derive(Default)]
-struct Sum { paths: HashSet<PathBuf>, serial: u64, size: Option<(u64, u64)>, stop: Arc<AtomicBool> }
+struct Sum { paths: HashSet<PathBuf>, /** When the folders last changed, and how often a new count was asked for. */ of: (Vec<Option<std::time::SystemTime>>, u64), size: Option<(u64, u64)>, stop: Arc<AtomicBool> }
 
 pub struct App {
     pub tabs: Vec<Tab>,
@@ -206,11 +206,17 @@ pub struct App {
     icons: bowu_core::icons::Icons,
     /// Icons and previews are decoded apart, so a big photo doesn't hold up icons.
     decoders: [Pictures; 2],
-    pics: RefCell<HashMap<(PathBuf, u32, bool), Pic>>,
+    pics: RefCell<HashMap<(PathBuf, u32, bool), Rc<Pic>>>,
     asked: RefCell<HashMap<u32, (PathBuf, u32, bool)>>,
     pub frame: u64,
     thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
+    /// Icons by file type, whether it's a program, and size. Saves most lookups while scrolling.
+    quick: RefCell<HashMap<(&'static str, bool, u32), Rc<Pic>>>,
+    previewed: RefCell<HashMap<&'static str, bool>>,
+    recount: u64,
+    /// Someone is about to look at the desktop's settings.
+    checking: Arc<AtomicBool>,
     typed: (String, Option<Instant>),
     next: u64,
     tx: Sender<Msg>,
@@ -228,7 +234,7 @@ struct ThumbQueue(std::sync::Mutex<(Vec<ThumbJob>, usize)>);
 enum Thumb { Wait, None, File(PathBuf) }
 
 /// A decoded picture, and the last frame it was in. None while it's on its way or can't be had.
-struct Pic { pixels: Option<Rc<Pixels>>, used: Cell<u64>, icon: bool }
+struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool }
 
 impl App {
     pub fn new(theme: Theme, waker: Waker) -> Self {
@@ -245,7 +251,7 @@ impl App {
             places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+            thumb_queue: Arc::default(), quick: RefCell::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         let arg = std::env::args_os().nth(1);
         let dir = match &arg {
@@ -342,6 +348,7 @@ impl App {
         self.cur = i.min(self.tabs.len() - 1);
         // A restored tab that hasn't been read yet.
         if self.tab().serial == 0 { self.load(true); } else { self.show_path(); }
+        self.waker.wake();
     }
 
     fn show_path(&mut self) {
@@ -381,7 +388,10 @@ impl App {
     pub fn load(&mut self, fresh: bool) {
         self.next += 1;
         let serial = self.next;
+        self.tab_mut().stale = false;
         if fresh {
+            // Previews known from folders long left.
+            if self.thumbs.borrow().len() > 5000 { self.thumbs.borrow_mut().clear(); }
             let old = self.tab_mut().watch.take();
             self.unwatch(old);
             let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) | Loc::Recent => None, Loc::Trash => self.watcher.add(&bowu_core::data_dir().join("Trash/files")) };
@@ -735,7 +745,7 @@ impl App {
     }
 
     /// Remembers something to undo. What was undone before can't be redone after it.
-    fn did(&mut self, u: Undo) { self.undo.push(u); self.redo.clear(); }
+    fn did(&mut self, u: Undo) { if self.undo.len() >= 100 { self.undo.remove(0); } self.undo.push(u); self.redo.clear(); }
 
     /// Undoes the last thing, or with `back` false redoes what was undone.
     pub fn undo(&mut self, back: bool) {
@@ -827,6 +837,7 @@ impl App {
 
     /// Reads everything again: the folder, previews that failed, drives and the user's actions.
     pub fn refresh(&mut self) {
+        self.recount += 1;
         self.thumbs.borrow_mut().retain(|_, t| !matches!(t.1, Thumb::None));
         self.places = places::places(&self.special);
         self.custom = custom::load();
@@ -855,10 +866,12 @@ impl App {
     /// Bytes and items in the selected folders, once known. Asking starts counting.
     pub fn folder_size(&self) -> Option<(u64, u64)> {
         let (t, mut sum) = (self.tab(), self.sum.borrow_mut());
-        if sum.paths == t.selected && (sum.serial == t.serial || sum.size.is_none()) { return sum.size; }
+        // A busy folder is read again and again, which says nothing about the ones inside.
+        let of = (self.shown().filter(|e| e.is_dir && t.selected.contains(&e.path)).map(|e| e.modified).collect(), self.recount);
+        if sum.paths == t.selected && (sum.of == of || sum.size.is_none()) { return sum.size; }
         let old = if sum.paths == t.selected { sum.size } else { None };
         sum.stop.store(true, Relaxed);
-        *sum = Sum { paths: t.selected.clone(), serial: t.serial, size: old, stop: Arc::default() };
+        *sum = Sum { paths: t.selected.clone(), of, size: old, stop: Arc::default() };
         let (dirs, stop) = (self.shown().filter(|e| e.is_dir && t.selected.contains(&e.path)).map(|e| e.path.clone()).collect::<Vec<_>>(), sum.stop.clone());
         self.spawn(move || {
             // Someone moving through folders with the arrow keys doesn't stop at each.
@@ -1003,17 +1016,17 @@ impl App {
     /// A picture once it's decoded. Asking starts that.
     fn pic(&self, file: PathBuf, px: u32, mask: bool, icon: bool) -> Option<Rc<Pixels>> {
         let key = (file, px, mask);
-        if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.clone(); }
+        if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.borrow().clone(); }
         let id = self.ui.next_id();
         self.decoders[!icon as usize].ask(Want { id, file: key.0.clone(), px, mask });
         self.asked.borrow_mut().insert(id, key.clone());
-        self.pics.borrow_mut().insert(key, Pic { pixels: None, used: Cell::new(self.frame), icon });
+        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon }));
         None
     }
     /// Forgets pictures that aren't on screen, once they take this much.
     pub fn trim_pictures(&self, most: usize) {
         let mut v = self.pics.borrow_mut();
-        if v.values().filter_map(|p| p.pixels.as_ref()).map(|p| p.data.len()).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.is_none()); v.shrink_to_fit(); }
+        if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none()); v.shrink_to_fit(); self.quick.borrow_mut().clear(); }
     }
     /// Waits a moment for icons on their way, so the first frame has them.
     pub fn await_icons(&mut self, most: Duration) {
@@ -1036,8 +1049,13 @@ impl App {
             let own = self.special.iter().find(|d| d.0 == e.path).map(|d| d.1);
             return self.icon(&own.into_iter().chain(["folder", "inode-directory"]).collect::<Vec<_>>(), size);
         }
-        let names = bowu_core::mime::icons(e.mime, e.mode & 0o111 != 0);
-        self.icon(&names.iter().map(String::as_str).collect::<Vec<_>>(), size)
+        let key = (e.mime, e.mode & 0o111 != 0, (size * self.scale.get()).round() as u32);
+        if let Some(p) = self.quick.borrow().get(&key) { p.used.set(self.frame); return p.pixels.borrow().clone(); }
+        let names = bowu_core::mime::icons(key.0, key.1);
+        let f = names.iter().find_map(|n| self.icons.find(&[n], size, key.2))?;
+        let p = self.pic(f.clone(), key.2, false, true);
+        if p.is_some() && let Some(q) = self.pics.borrow().get(&(f, key.2, false)) { self.quick.borrow_mut().insert(key, q.clone()); }
+        p
     }
 
     /// A preview once there is one. Asking starts making it.
@@ -1045,11 +1063,11 @@ impl App {
         // Every byte of a remote file comes over the wire.
         let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
+        if !e.mime.starts_with("image/") && !*self.previewed.borrow_mut().entry(e.mime).or_insert_with(|| thumbs::supported(e.mime)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
             Some((m, t)) if *m == e.modified => return if let Thumb::File(f) = t { self.pic(f.clone(), (size * self.scale.get()).round() as u32, false, false) } else { None },
             _ => {}
         }
-        if !e.mime.starts_with("image/") && !thumbs::supported(e.mime) { return None; }
         self.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::Wait));
         let (path, modified, mime) = (e.path.clone(), e.modified, e.mime);
         let q = &self.thumb_queue;
@@ -1079,7 +1097,8 @@ impl App {
         let (cur, now) = (self.cur, Instant::now());
         if let Some((_, until)) = self.said { if until > now { tx.wake_after(until - now); } else { self.said = None; any = true; } }
         for i in 0..self.tabs.len() {
-            if !self.tabs[i].stale || self.tabs[i].loading { continue; }
+            // Others are read when they're shown.
+            if i != cur || tx.is_hidden() || !self.tabs[i].stale || self.tabs[i].loading { continue; }
             if let Some(wait) = self.tabs[i].rest.and_then(|r| r.checked_duration_since(now)).filter(|w| !w.is_zero()) { tx.wake_after(wait); continue; }
             self.tabs[i].stale = false;
             if self.tabs[i].search.is_none() { self.cur = i; self.load(false); any = true; }
@@ -1090,9 +1109,9 @@ impl App {
     }
 
     fn reload_all(&mut self) {
-        let cur = self.cur;
-        for i in 0..self.tabs.len() { if self.tabs[i].search.is_none() && self.tabs[i].serial != 0 { self.cur = i; self.load(false); } }
-        self.cur = cur;
+        self.recount += 1;
+        for t in &mut self.tabs { if t.search.is_none() && t.serial != 0 { t.stale = true; } }
+        if self.tab().stale { self.load(false); }
     }
 
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
@@ -1125,16 +1144,15 @@ impl App {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
                     self.reload_theme();
-                    self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
+                    // Every program's settings are in there, and asking for ours takes three processes.
+                    let c = self.checking.clone();
+                    if !c.swap(true, Relaxed) { self.spawn(move || { std::thread::sleep(Duration::from_millis(500)); c.store(false, Relaxed); theme::refresh_interface().then_some(Msg::Interface) }); }
                 }
-                let cur = self.cur;
+                // `poll` reads it, now or once that makes sense.
                 for i in 0..self.tabs.len() {
                     if self.tabs[i].watch != Some(wd) || self.tabs[i].search.is_some() { continue; }
-                    if self.tabs[i].loading || self.tabs[i].rest.is_some_and(|r| r > Instant::now()) { self.tabs[i].stale = true; continue; }
-                    self.cur = i;
-                    self.load(false);
+                    self.tabs[i].stale = true;
                 }
-                self.cur = cur;
             }
             Msg::Interface => self.reload_theme(),
             Msg::Devices(d) => self.devices = d,
@@ -1200,7 +1218,7 @@ impl App {
             }
             Msg::Pixels(g) => {
                 let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
-                if let Some(p) = self.pics.borrow_mut().get_mut(&k) && !g.data.is_empty() { p.pixels = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data })); }
+                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() { *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data })); }
             }
         }
     }
@@ -1217,7 +1235,7 @@ impl App {
 
     fn reload_theme(&mut self) {
         let t = theme::load();
-        if t != self.theme { self.icons = bowu_core::icons::Icons::new(&t.icon_theme); self.theme = t; self.pics.borrow_mut().clear(); }
+        if t != self.theme { self.icons = bowu_core::icons::Icons::new(&t.icon_theme); self.theme = t; self.pics.borrow_mut().clear(); self.quick.borrow_mut().clear(); }
     }
 }
 
