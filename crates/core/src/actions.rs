@@ -45,7 +45,15 @@ fn terminal() -> Option<PathBuf> {
     // xdg-terminal-exec follows the terminal chosen for the desktop.
     std::iter::once("xdg-terminal-exec").chain(own.as_deref()).chain(["kitty", "foot", "ghostty", "alacritty", "wezterm", "konsole", "gnome-terminal", "xfce4-terminal", "xterm"]).find_map(find_program)
 }
-pub fn open_terminal(dir: &Path) -> Result<(), String> { crate::apps::spawn(Command::new(terminal().ok_or("没有找到终端程序")?).current_dir(dir)) }
+pub fn open_terminal(dir: &Path) -> Result<(), String> {
+    let t = terminal().ok_or("没有找到终端程序")?;
+    let mut c = Command::new(&t);
+    c.current_dir(dir);
+    // A terminal that's already running may ignore the folder it's started from, so name it.
+    let mut arg = std::ffi::OsString::from(match t.file_name().and_then(|n| n.to_str()) { Some("xdg-terminal-exec") => "--dir=", Some("ghostty" | "gnome-terminal" | "xfce4-terminal") => "--working-directory=", _ => "" });
+    if !arg.is_empty() { arg.push(dir); c.arg(arg); }
+    crate::apps::spawn(&mut c)
+}
 
 // Pictures and video
 
@@ -105,14 +113,16 @@ fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, f64, u64) -
     r
 }
 
-/// Up to 720 wide and 25 frames a second, the fastest rate below 50 that GIF timing hits exactly.
-pub fn to_gif(files: &[PathBuf], p: &Progress) -> Report {
+/// Name, width, frames a second and colours. GIF barely compresses, so these decide its size.
+pub const GIFS: [(&str, u32, u32, u32); 3] = [("小", 360, 10, 128), ("标准", 480, 15, 128), ("清晰", 720, 25, 256)];
+
+pub fn to_gif(files: &[PathBuf], (_, width, fps, colours): (&str, u32, u32, u32), p: &Progress) -> Report {
     each(files, p, |f, tmp, seconds, base| {
-        const SCALE: &str = "fps=min(25\\,source_fps),scale=min(720\\,iw):-1:flags=lanczos";
+        let scale = format!("fps=min({fps}\\,source_fps),scale=min({width}\\,iw):-1:flags=lanczos");
         let (palette, out) = (tmp.join("palette.png"), tmp.join("out.gif"));
         // Finding the colours first and drawing in a second run needs little memory however long the video is.
-        encode(ffmpeg().arg("-i").arg(f).args(["-vf", &format!("{SCALE},palettegen=stats_mode=diff"), "-frames:v", "1", "-update", "1"]).arg(&palette), seconds, base, 0.0, 400.0, p)?;
-        encode(ffmpeg().arg("-i").arg(f).arg("-i").arg(&palette).args(["-lavfi", &format!("{SCALE}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")]).arg(&out), seconds, base, 400.0, 1000.0, p)?;
+        encode(ffmpeg().arg("-i").arg(f).args(["-vf", &format!("{scale},palettegen=max_colors={colours}:stats_mode=diff"), "-frames:v", "1", "-update", "1"]).arg(&palette), seconds, base, 0.0, 400.0, p)?;
+        encode(ffmpeg().arg("-i").arg(f).arg("-i").arg(&palette).args(["-lavfi", &format!("{scale}[v];[v][1:v]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle")]).arg(&out), seconds, base, 400.0, 1000.0, p)?;
         Ok((out, format!("{}.gif", stem(f))))
     })
 }
@@ -262,7 +272,7 @@ mod tests {
         let v = t.path().join("a 'b.mkv");
         assert!(Command::new("ffmpeg").args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=641x361:r=30:d=1", "-c:v", "libx264", "-crf", "1", "-pix_fmt", "yuv444p"]).arg(&v).status().unwrap().success());
         let p = Progress::default();
-        let g = to_gif(&[v.clone()], &p);
+        let g = to_gif(&[v.clone()], GIFS[1], &p);
         assert!(g.errors.is_empty(), "{:?}", g.errors);
         assert_eq!(g.made[0].1, t.path().join("a 'b.gif"));
         let c = compress(&[v.clone()], 35, &p);

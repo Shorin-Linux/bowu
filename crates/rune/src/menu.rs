@@ -16,7 +16,7 @@ use crate::state::{App, Dialog, Loc};
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
     NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, ListView, Sort(SortBy), Reverse, Zoom(isize),
-    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow,
+    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow,
 }
 
 #[derive(Clone, Debug)]
@@ -31,7 +31,7 @@ fn tick(label: &str, on: bool, cmd: Cmd) -> Item { item(label, if on { "object-s
 /// The built-in tools, then the user's own actions.
 fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
     for (t, label, icon) in actions::offers(files) {
-        m.push(if t == Tool::Compress { Item::Sub { label: label.into(), icon: icon.into(), items: actions::LEVELS.iter().map(|(l, q)| item(l, icon, "", Cmd::Compress(*q))).collect() } } else { item(label, icon, "", Cmd::Tool(t)) });
+        m.push(if t == Tool::Gif { Item::Sub { label: label.into(), icon: icon.into(), items: actions::GIFS.iter().enumerate().map(|(i, g)| item(&format!("{}（{} 宽，{} 帧）", g.0, g.1, g.2), icon, "", Cmd::Gif(i))).collect() } } else if t == Tool::Compress { Item::Sub { label: label.into(), icon: icon.into(), items: actions::LEVELS.iter().map(|(l, q)| item(l, icon, "", Cmd::Compress(*q))).collect() } } else { item(label, icon, "", Cmd::Tool(t)) });
     }
     let folder: Vec<Entry> = if files.is_empty() { s.dir().and_then(|d| Entry::read(d).ok()).into_iter().collect() } else { vec![] };
     let files = if files.is_empty() { &folder } else { files };
@@ -129,7 +129,7 @@ pub fn files(s: &App) -> Vec<Item> {
         m.push(item(&if one { format!("解压到“{}”", archive::stem(&first.name)) } else { "各自解压到文件夹".into() }, "folder-new-symbolic", if archive::is_archive(first.mime) { "Enter" } else { "" }, Cmd::Extract(false)));
         m.push(item("解压到此处", "package-x-generic-symbolic", "", Cmd::Extract(true)));
     }
-    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("压缩…", "package-x-generic-symbolic", "", Cmd::Archive)); }
+    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("打成压缩包…", "package-x-generic-symbolic", "", Cmd::Archive)); }
     tools(s, &v, &mut m);
     m.extend([Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)]);
     m
@@ -235,6 +235,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
             s.note("已复制路径");
         }
         Cmd::Tool(t) => s.tool(t),
+        Cmd::Gif(i) => s.convert("正在转换 GIF", move |v, p| actions::to_gif(v, actions::GIFS[i], p)),
         Cmd::Compress(q) => s.convert("正在压缩视频", move |v, p| actions::compress(v, q, p)),
         Cmd::Custom(a) => {
             let v = s.chosen_paths();

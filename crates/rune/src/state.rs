@@ -777,10 +777,9 @@ impl App {
                 self.report(r);
             }
             Tool::Png => self.convert("正在转换图片", actions::to_png),
-            Tool::Gif => self.convert("正在转换 GIF", actions::to_gif),
             Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读不出多媒体信息".into(), e) })); },
             Tool::Own => { let (id, _) = self.job("正在更改所有者"); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
-            Tool::CopyPath | Tool::Compress => {}
+            Tool::CopyPath | Tool::Compress | Tool::Gif => {}
         }
     }
 

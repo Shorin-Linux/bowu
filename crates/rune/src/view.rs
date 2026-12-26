@@ -69,7 +69,11 @@ fn toolbar(s: &App, l: &Look) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
     let path = row().h(38.0).grow(1.0).min_w(0.0).px(12.0).gap(8.0).center_y().radius(12.0).fill(l.field)
-        .child(glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Recent => "document-open-recent-symbolic", Loc::Net(_) => "network-workgroup-symbolic", Loc::Dir(p) => s.special.iter().find(|d| d.0 == *p).map_or("folder-symbolic", |d| d.2) }, 16.0, l.accent))
+        .child(if let Loc::Dir(p) = &t.loc {
+            // The folder's own icon in colour, as in Thunar.
+            let own = s.special.iter().find(|d| d.0 == *p).map(|d| d.1);
+            picture(&s.icon(&own.into_iter().chain(["folder"]).collect::<Vec<_>>(), 16.0), 16.0)
+        } else { glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Recent => "document-open-recent-symbolic", Loc::Net(_) => "network-workgroup-symbolic", Loc::Dir(_) => "folder-symbolic" }, 16.0, l.accent) })
         .child(text_input(&s.path, l.font).key("path").label("位置").single_line().grow(1.0).color(l.text)
             .on_edit(|s: &mut App| &mut s.path).on_submit(|s: &mut App, _| s.go_text())
             .on_input_key(|s: &mut App, ev, _| { if ev.key == rune::Key::Escape { let i = s.cur; s.switch(i); s.path.focused = false; true } else { false } }));
@@ -363,7 +367,7 @@ fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open
                 .on_hover(move |s: &mut App| if let Some(m) = &mut s.menu { m.sub = Some(i); }).on_press(move |s: &mut App| if let Some(m) = &mut s.menu { m.sub = Some(i); }),
         });
     }
-    let e = col().key(key).transition(Transition::none()).mount_whole().role("menu").absolute(x, y).w(w).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {});
+    let e = col().key(key).transition(Transition::none()).mount_whole().instant_changes().role("menu").absolute(x, y).w(w).radius(12.0).fill(l.menu).border(1.0, l.border).shadow(6.0, 24.0, Color::BLACK.alpha(0.4)).on_background_press(|_: &mut App| {});
     if height(items) > h - 8.0 { e.h(h - 8.0).child(col().grow(1.0).min_h(0.0).w_full().scroll(ScrollSpec::default()).child(v)) } else { e.child(v) }
 }
 
@@ -419,7 +423,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             }
             let mut v = vec![input(l, name, "archive-name", "名称", |d| if let Dialog::Archive { name, .. } = d { Some(name) } else { None }), chips, para(archive::FORMATS[*format].1.into())];
             if archive::FORMATS[*format].2 { v.push(input(l, password, "archive-password", "密码（可以不填）", |d| if let Dialog::Archive { password, .. } = d { Some(password) } else { None })); }
-            (format!("压缩{}", names(paths)), v, vec![cancel(), push("ok", "压缩", true, App::confirm)])
+            (format!("把{}打成压缩包", names(paths)), v, vec![cancel(), push("ok", "创建", true, App::confirm)])
         }
         Dialog::Actions => {
             let mut v = col().w_full().gap(2.0);
