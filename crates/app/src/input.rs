@@ -30,6 +30,7 @@ pub enum Act {
     /** Swallows the press. */ Nothing,
     MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(String, PathBuf), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
     Area, File(usize), Bar, Sort(SortBy), CloseMenu, Item(bool, usize),
+    OpenUrl(&'static str),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
     /** For another program: the main button. */ Accept, Leave, NewDir, View, Filters, /** Opens a question's options. */ Options(usize), /** Turns a yes or no question over. */ Flip(usize),
 }
@@ -154,6 +155,7 @@ impl App {
             Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
             Act::Sort(b) => self.sort_by(b),
             Act::CloseMenu => self.menu = None,
+            Act::OpenUrl(url) => { let _ = std::process::Command::new("xdg-open").arg(url).spawn(); }
             Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => self.set_prefs(|p| p.list = !p.list),
             Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_over("filters", v); },
             Act::Options(i) => if let Some(q) = self.choose.as_ref().and_then(|c| c.request.choices.get(i)) { let v = q.options.iter().enumerate().map(|(n, o)| menu::tick(&o.1, o.0 == q.value, menu::Cmd::Option(i, n))).collect(); self.menu_over(&format!("choice-{i}"), v); },

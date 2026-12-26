@@ -70,6 +70,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Backspace => s.up(),
         Key::Delete if m.shift => run(s, Cmd::Delete, tx),
         Key::Delete => s.trash(),
+        Key::Function(1) => { s.dialog = Some(Dialog::Shortcuts); }
         Key::Function(2) => s.rename_dialog(),
         Key::Function(5) => run(s, Cmd::Reload, tx),
         Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else if s.choose.is_some() { s.leave() } else { s.tab_mut().selected.clear() } }

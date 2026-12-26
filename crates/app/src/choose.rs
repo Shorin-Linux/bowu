@@ -69,7 +69,7 @@ impl App {
     pub fn allows(&self, c: &Cmd) -> bool {
         let Some(k) = &self.choose else { return true };
         match c {
-            Cmd::Open | Cmd::ShowIn | Cmd::Rename | Cmd::NewDir | Cmd::Properties | Cmd::DirProperties | Cmd::Reload | Cmd::Hidden | Cmd::ListView | Cmd::Sort(_) | Cmd::Reverse | Cmd::Zoom(_)
+            Cmd::Open | Cmd::ShowIn | Cmd::Rename | Cmd::NewDir | Cmd::Properties | Cmd::DirProperties | Cmd::Reload | Cmd::Hidden | Cmd::ListView | Cmd::Shortcuts | Cmd::About | Cmd::Sort(_) | Cmd::Reverse | Cmd::Zoom(_)
                 | Cmd::Bookmark(_) | Cmd::Unbookmark(_) | Cmd::MoveBookmark(..) | Cmd::NameBookmark(..) | Cmd::Place(_, false) | Cmd::Eject(..) | Cmd::Tool(bowu_core::actions::Tool::CopyPath) | Cmd::Filter(_) | Cmd::Option(..) => true,
             Cmd::SelectAll | Cmd::Invert | Cmd::SelectBy => k.multiple(),
             _ => false,

@@ -51,6 +51,9 @@ fn glyph(s: &App, name: &str, size: f32, tint: Color) -> El {
     if name.is_empty() { return el().size(size, size); }
     picture(s.icon(&[name, name.strip_suffix("-symbolic").unwrap_or(name)], size), size, tint)
 }
+fn glyph_any(s: &App, names: &[&str], size: f32, tint: Color) -> El {
+    picture(s.icon(names, size), size, tint)
+}
 
 /// An app's icon, or the one for programs when the theme hasn't got it.
 fn app_icon(s: &App, l: &Look, name: &str) -> El {
@@ -598,8 +601,83 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             } else { v.extend([line("选中", format!("{} 项", entries.len())), line("大小", total)]); }
             ("属性".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
         }
+        Dialog::Shortcuts => {
+            let cap = |k: &str| row().h(24.0).px(7.0).center().radius(6.0).fill(l.field).border(a(l.border, 0.7)).child(text(k, l.small * 0.92, l.text));
+            let keys = |parts: &[&str]| row().gap(4.0).center_y().children(parts.iter().map(|k| cap(k)));
+            let item = |desc: &str, parts: &[&str]| row().w_full().h(28.0).gap(10.0).center_y()
+                .child(text(desc, l.small, a(l.text, 0.88)).grow(1.0).cut(Cut::End))
+                .child(keys(parts));
+            let group = |title: &str, rows: Vec<El>| col().w_full().gap(4.0)
+                .child(row().w_full().pb(2.0).child(l.t(title).bold()))
+                .children(rows);
+
+            let left_col = col().grow(1.0).gap(16.0)
+                .child(group("视图与导航", vec![
+                    item("图标视图", &["Ctrl", "1"]),
+                    item("列表视图", &["Ctrl", "2"]),
+                    item("显示隐藏文件", &["Ctrl", "H"]),
+                    item("放大 / 缩小 / 重置", &["Ctrl", "+/-/0"]),
+                    item("后退 / 前进", &["Alt", "←/→"]),
+                    item("上级目录", &["Backspace"]),
+                    item("主目录", &["Alt", "Home"]),
+                    item("聚焦地址栏 / 搜索", &["Ctrl", "L/F"]),
+                    item("刷新", &["F5"]),
+                    item("快捷键教程", &["F1"]),
+                ]))
+                .child(group("标签页与窗口", vec![
+                    item("新建标签页", &["Ctrl", "T"]),
+                    item("关闭标签页", &["Ctrl", "W"]),
+                    item("切换标签页", &["Ctrl", "PgUp/Dn"]),
+                    item("新建窗口", &["Ctrl", "N"]),
+                    item("添加书签", &["Ctrl", "D"]),
+                    item("退出并记住标签页", &["Ctrl", "Q"]),
+                ]));
+
+            let right_col = col().grow(1.0).gap(16.0)
+                .child(group("文件与编辑", vec![
+                    item("打开 / 进入", &["Enter"]),
+                    item("全选", &["Ctrl", "A"]),
+                    item("反选", &["Ctrl", "Shift", "I"]),
+                    item("按名称选择", &["Ctrl", "S"]),
+                    item("复制 / 剪切 / 粘贴", &["Ctrl", "C/X/V"]),
+                    item("粘贴为链接", &["Ctrl", "Shift", "V"]),
+                    item("粘贴剪贴板图片", &["Ctrl", "Alt", "V"]),
+                    item("新建文件夹", &["Ctrl", "Shift", "N"]),
+                    item("重命名 / 批量改名", &["F2"]),
+                    item("移入回收站", &["Del"]),
+                    item("永久删除", &["Shift", "Del"]),
+                    item("撤销 / 重做", &["Ctrl", "Z"]),
+                    item("属性", &["Alt", "Enter"]),
+                    item("在此打开终端", &["Alt", "T"]),
+                ]));
+
+            let grid = row().w_full().gap(28.0)
+                .child(left_col)
+                .child(el().w(1.0).h_full().fill(a(l.border, 0.45)))
+                .child(right_col);
+            let sc = list("shortcuts", 480.0).child(grid);
+            ("快捷键".into(), vec![sc], vec![push("ok", "关闭", true, Act::Cancel)])
+        }
+        Dialog::About => {
+            const REPO: &str = "https://github.com/Shorin-Linux/bowu";
+            let icon = picture(s.icon(&["bowu", "system-file-manager", "folder"], 64.0), 64.0, [255; 4]);
+            let v = vec![
+                col().w_full().py(6.0).gap(8.0).center_x()
+                    .child(icon)
+                    .child(text("博物", l.size * 1.2, l.text).bold())
+                    .child(row().px(10.0).py(2.0).radius(999.0).fill(l.field).child(l.s(format!("v{}", env!("CARGO_PKG_VERSION")))))
+                    .child(text("由 Rust 原生编写的极速文件管理器。", l.size, a(l.text, 0.78)).text_center().pt(4.0)),
+            ];
+            left = row().grow(1.0).child(
+                row().key("about-github").label("GitHub").h(36.0).px(14.0).gap(6.0).center().radius(10.0).fill(l.field).hover(l.hover).on_press(Act::OpenUrl(REPO))
+                    .child(glyph_any(s, &["web-browser-symbolic", "globe-symbolic", "external-link-symbolic", "go-jump-symbolic"], 15.0, l.text))
+                    .child(text("GitHub", l.size, l.text))
+            );
+            ("关于博物".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
+        }
     };
-    col().key("dialog").label(title.clone()).w(460.0).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
+    let dw = match d { Dialog::Shortcuts => 680.0, Dialog::About => 360.0, _ => 460.0 };
+    col().key("dialog").label(title.clone()).w(dw).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
         .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).center_y().child(left).children(buttons))
 }
 

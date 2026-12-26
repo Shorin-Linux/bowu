@@ -15,7 +15,7 @@ use crate::state::{App, Dialog, Loc};
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
-    NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, ListView, Sort(SortBy), Reverse, Zoom(isize),
+    NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, ListView, Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
     Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
@@ -171,6 +171,9 @@ pub fn main(s: &App) -> Vec<Item> {
         item("全选", "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll), item("反选", "edit-select-symbolic", "Ctrl+Shift+I", Cmd::Invert), item("按名称选择…", "edit-find-symbolic", "Ctrl+S", Cmd::SelectBy), Item::Line,
         off(item("撤销", "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()), off(item("重做", "edit-redo-symbolic", "Ctrl+Shift+Z", Cmd::Redo), !s.redo.is_empty()), item("刷新", "view-refresh-symbolic", "F5", Cmd::Reload), Item::Line,
         item("自定义动作…", "system-run-symbolic", "", Cmd::Actions),
+        Item::Line,
+        item("快捷键教程…", "input-keyboard-symbolic", "F1", Cmd::Shortcuts),
+        item("关于博物…", "help-about-symbolic", "", Cmd::About),
     ]
 }
 
@@ -226,6 +229,8 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Reload => s.refresh(),
         Cmd::Hidden => s.set_prefs(|p| p.hidden = !p.hidden),
         Cmd::ListView => s.set_prefs(|p| p.list = !p.list),
+        Cmd::Shortcuts => s.dialog = Some(Dialog::Shortcuts),
+        Cmd::About => s.dialog = Some(Dialog::About),
         Cmd::Sort(b) => s.set_prefs(|p| p.sort = b),
         Cmd::Reverse => s.set_prefs(|p| p.desc = !p.desc),
         Cmd::Zoom(z) => s.zoom(z),

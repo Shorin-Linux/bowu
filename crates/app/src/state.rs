@@ -136,6 +136,8 @@ pub enum Dialog {
     Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
     Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, stop: Arc<AtomicBool> },
+    Shortcuts,
+    About,
 }
 
 enum Msg {
