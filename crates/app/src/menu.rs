@@ -31,6 +31,8 @@ fn tick(label: &str, on: bool, cmd: Cmd) -> Item { item(label, if on { "object-s
 /// The built-in tools, then the user's own actions.
 fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
     for (t, label, icon) in actions::offers(files) {
+        // With files selected it's beside "复制".
+        if t == Tool::CopyPath && !files.is_empty() { continue; }
         m.push(if t == Tool::Gif { Item::Sub { label: label.into(), icon: icon.into(), items: actions::GIFS.iter().enumerate().map(|(i, g)| item(&format!("{}（{} 宽，{} 帧）", g.0, g.1, g.2), icon, "", Cmd::Gif(i))).collect() } } else if t == Tool::Compress { Item::Sub { label: label.into(), icon: icon.into(), items: actions::LEVELS.iter().map(|(l, q)| item(l, icon, "", Cmd::Compress(*q))).collect() } } else { item(label, icon, "", Cmd::Tool(t)) });
     }
     let folder: Vec<Entry> = if files.is_empty() { s.dir().and_then(|d| Entry::read(d).ok()).into_iter().collect() } else { vec![] };
@@ -118,7 +120,7 @@ pub fn files(s: &App) -> Vec<Item> {
         w.push(item("其他程序…", "application-x-executable-symbolic", "", Cmd::OtherApp));
         m.push(Item::Sub { label: "打开方式".into(), icon: "view-app-grid-symbolic".into(), items: w });
     }
-    m.extend([Item::Line, item("剪切", "edit-cut-symbolic", "Ctrl+X", Cmd::Cut), item("复制", "edit-copy-symbolic", "Ctrl+C", Cmd::Copy)]);
+    m.extend([Item::Line, item("剪切", "edit-cut-symbolic", "Ctrl+X", Cmd::Cut), item("复制", "edit-copy-symbolic", "Ctrl+C", Cmd::Copy), item("复制路径", "copy-path-symbolic", "", Cmd::Tool(Tool::CopyPath))]);
     if one && dirs { m.push(item("粘贴到文件夹里", "edit-paste-symbolic", "", Cmd::Paste(first.path.clone()))); }
     m.extend([Item::Line, item("移到回收站", "user-trash-symbolic", "Delete", Cmd::Trash)]);
     m.push(item(if one { "重命名…" } else { "批量重命名…" }, "document-edit-symbolic", "F2", Cmd::Rename));
