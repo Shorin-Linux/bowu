@@ -5,9 +5,10 @@ pkgrel=1
 pkgdesc='Fast, Thunar-like file manager that follows your GTK theme'
 arch=('x86_64')
 license=('LicenseRef-unknown')
-depends=('glibc' 'libgcc' 'glib2' 'fontconfig' 'wayland' 'libxkbcommon' 'hicolor-icon-theme'
-         'util-linux' 'coreutils' '7zip' 'libarchive')
-makedepends=('cargo' 'git')
+depends=('glibc' 'libgcc' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'librsvg' 'cairo' 'gdk-pixbuf2'
+         'glib2' 'hicolor-icon-theme' 'util-linux' 'coreutils' '7zip' 'libarchive')
+# The smallest build also needs a nightly Rust with its source: rustup component add rust-src
+makedepends=('cargo' 'git' 'lld')
 optdepends=('vulkan-driver: draw with the GPU'
             'gvfs: network places'
             'gvfs-smb: Windows shares'
@@ -35,7 +36,15 @@ prepare() {
 build() {
   cd "$pkgname"
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --release
+  local target="$CARCH-unknown-linux-gnu" std="$(rustc --print sysroot)/lib/rustlib/src/rust/library/Cargo.lock"
+  export RUSTFLAGS="-Clink-arg=-fuse-ld=lld -Clink-arg=-Wl,-z,relro,-z,now,-z,pack-relative-relocs,--icf=all"
+  if [[ $(rustc --version) == *nightly* && -f $std ]]; then
+    # Builds the standard library too, for size and without the text of panics. About 0.8 MB instead of 1.5.
+    RUSTFLAGS+=" -Zunstable-options -Cpanic=immediate-abort -Cforce-unwind-tables=no" CARGO_PROFILE_RELEASE_PANIC=immediate-abort \
+      cargo build --locked --release --target "$target" -Z panic-immediate-abort -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
+  else
+    cargo build --frozen --release --target "$target"
+  fi
 }
 
 check() {
@@ -46,6 +55,6 @@ check() {
 
 package() {
   cd "$pkgname"
-  install -Dm755 target/release/bowu -t "$pkgdir/usr/bin"
+  install -Dm755 "target/$CARCH-unknown-linux-gnu/release/bowu" -t "$pkgdir/usr/bin"
   install -Dm644 data/bowu.desktop -t "$pkgdir/usr/share/applications"
 }
