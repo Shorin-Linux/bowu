@@ -295,20 +295,29 @@ fn cell(s: &App, l: &Look, f: &Entry, i: usize, h: f32) -> El {
     col().key(key).label(f.name.clone()).size(g.cell, h).px(4.0).py(1.0).on_press(Act::File(i)).child(e)
 }
 
-/// What follows the pointer while files are dragged. It starts below the pointer, which hides nothing then.
-pub const DRAGGED: (f32, f32) = (240.0, 72.0);
-pub fn dragged(s: &App) -> El {
-    let l = look(s);
-    let v = &s.ui.dragged;
-    let first = v.first().and_then(|p| s.shown().find(|e| e.path == *p));
-    let name = match (&v[..], first) { ([_], Some(e)) => e.name.clone(), _ => format!("{} 项", v.len()) };
-    let mut chip = row().h(44.0).pl(8.0).pr(14.0).gap(8.0).center_y().radius(12.0).fill(l.menu).border(l.border);
-    if let Some(e) = first { chip = chip.child({
-        // The size on screen is there already; another would come too late.
-        let size = s.ui.grid.icon;
-        picture(s.thumb(e, size).or_else(|| s.file_icon(e, size)), 28.0, [255; 4])
-    }); }
-    el().size(DRAGGED.0, DRAGGED.1).child(chip.child(l.t(name).cut(Cut::Middle)).pin(Some(14.0), Some(16.0), None, None))
+/// What follows the pointer while files are dragged, its size, and where that starts from the pointer:
+/// the files as they look in the folder, below the pointer so that it hides no target.
+pub fn dragged(s: &App) -> (El, [f32; 4]) {
+    const W: f32 = 150.0;
+    const STEP: f32 = 6.0;
+    let (l, v) = (look(s), &s.ui.dragged);
+    let files: Vec<&Entry> = v.iter().take(3).filter_map(|p| s.shown().find(|e| e.path == *p)).collect();
+    let name = match (&v[..], files.first()) { ([_], Some(e)) => e.name.clone(), _ => format!("{} 项", v.len()) };
+    let size = s.ui.grid.icon.clamp(48.0, 96.0);
+    let up = STEP * files.len().saturating_sub(1) as f32;
+    let left = (W - size) / 2.0;
+    let icons = files.iter().enumerate().rev().map(|(i, f)| {
+        // Until this size is ready, the one in the folder does.
+        let own = s.ui.grid.icon;
+        let pic = s.thumb(f, size).or_else(|| s.file_icon(f, size)).or_else(|| s.thumb(f, own)).or_else(|| s.file_icon(f, own));
+        let d = STEP * i as f32;
+        picture(pic, size, [255; 4]).pin(Some(left + d), Some(up - d), None, None)
+    });
+    // On a ground of its own, to be readable over any window.
+    let label = el().radius(7.0).fill(l.view).child(el().radius(7.0).fill(l.selected).px(7.0).py(2.0).child(l.t(name).text_center().cut(Cut::Wrap(2)).line(s.ui.grid.line)));
+    let h = up + size + 5.0 + s.ui.grid.line * 2.0 + 6.0;
+    let e = el().size(W, h).children(icons).child(col().center_x().child(label).pin(Some(0.0), Some(up + size + 5.0), Some(0.0), None));
+    (e, [W, h, 10.0 - left, 10.0 - up])
 }
 
 /// Whether the list has room for the type and the time beside the names.

@@ -248,9 +248,11 @@ impl App {
                 self.ui.held = Held::None;
                 if !self.tab().loc.real() { return; }
                 if let Some(p) = self.path_of(i) && !self.tab().selected.contains(&p) { self.click(&p, false, false); }
-                let v = self.chosen_paths();
+                let mut v = self.chosen_paths();
                 let uris: String = v.iter().map(|p| bowu_core::to_uri(p) + "\r\n").collect();
                 let text = v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                // The one under the pointer is on top.
+                if let Some(n) = self.path_of(i).and_then(|p| v.iter().position(|q| *q == p)) { v.swap(0, n); }
                 self.ui.dragged = v;
                 w.drag(vec![("text/uri-list".into(), uris.into_bytes()), ("text/plain;charset=utf-8".into(), text.into_bytes())]);
                 w.redraw();
@@ -398,12 +400,11 @@ impl Program for App {
         self.trim_pictures(12 << 20);
     }
 
-    fn drag_image(&mut self, p: &mut Painter, k: f32) -> (f32, f32) {
-        let mut e = view::dragged(self);
-        let size = (view::DRAGGED.0, view::DRAGGED.1);
-        e.layout(p, k, [0.0, 0.0, size.0, size.1]);
+    fn drag_image(&mut self, p: &mut Painter, k: f32) -> [f32; 4] {
+        let (mut e, r) = view::dragged(self);
+        e.layout(p, k, [0.0, 0.0, r[0], r[1]]);
         e.paint(p, k, "", false);
-        (size.0 * k, size.1 * k)
+        r
     }
 
     fn idle(&mut self) { self.trim_pictures(0); bowu_core::memory::release(); }
