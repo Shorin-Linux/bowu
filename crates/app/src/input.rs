@@ -380,7 +380,12 @@ impl Program for App {
         if self.glide() { w.redraw(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);
-        if self.frame == 1 { self.await_icons(Duration::from_millis(40)); tree = view::view(self, p, pw, ph); }
+        if self.frame == 1 {
+            self.await_icons(Duration::from_millis(40));
+            tree = view::view(self, p, pw, ph);
+            // Asking about devices runs other programs, which would only slow this frame down.
+            self.setup();
+        }
         tree.layout(p, k, [0.0, 0.0, pw, ph]);
         fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
         self.ui.scrolls.clear();
