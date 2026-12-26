@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=bowu
+Name[zh_CN]=选择文件
+Exec=bowu
+Icon=bowu
+NoDisplay=true

@@ -13,9 +13,9 @@ use crate::ops::{self, Progress, Report};
 use crate::process::{self, TempDir};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { Terminal, CopyPath, Code, Png, Gif, Compress, Info, Own }
+pub enum Tool { Terminal, CopyPath, Code, Winc, Png, Gif, Compress, Info, Own }
 
-fn writable(d: &Path) -> bool { rustix::fs::access(d, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK).is_ok() }
+pub fn writable(d: &Path) -> bool { rustix::fs::access(d, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK).is_ok() }
 
 /// What applies to the selected `files`, or to the open folder when there are none.
 pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
@@ -29,6 +29,7 @@ pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
     add(folders && files.len() <= 1 && terminal().is_some(), Tool::Terminal, "在此处打开终端", "utilities-terminal-symbolic");
     add(true, Tool::CopyPath, "复制路径", "copy-path-symbolic");
     add(folders && has("code"), Tool::Code, "在此处打开 VSCode", "format-text-code-symbolic");
+    add(folders && has("winc"), Tool::Winc, "在此处打开 Winc", "winc-symbolic");
     add(png && place && has("magick"), Tool::Png, "图片转 PNG", "image-x-generic-symbolic");
     let video = is("video/");
     add(video && place && has("ffmpeg"), Tool::Gif, "视频转 GIF", "video-x-generic-symbolic");

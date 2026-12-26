@@ -6,6 +6,7 @@ use crate::state::{App, Dialog, Loc};
 pub fn start_search(s: &mut App) {
     let mut e = TextEdit::new("");
     e.focused = true;
+    if let Some(c) = &mut s.choose { c.name.focused = false; }
     s.tab_mut().search = Some(e);
 }
 pub fn stop_search(s: &mut App) { if s.tab_mut().search.take().is_some() { s.load(false); } }
@@ -15,13 +16,13 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         match key {
             Key::Escape => s.cancel(),
             // Choosing for the user would be wrong where the buttons differ this much.
-            Key::Enter if !matches!(s.dialog, Some(Dialog::Conflict { .. } | Dialog::OpenWith { .. } | Dialog::Actions)) => s.confirm(),
+            Key::Enter if !matches!(s.dialog, Some(Dialog::Conflict { .. } | Dialog::Overwrite(_) | Dialog::OpenWith { .. } | Dialog::Actions)) => s.confirm(),
             _ => return false,
         }
         return true;
     }
     if s.menu.is_some() {
-        if *key == Key::Escape { s.menu = None; return true; }
+        if *key == Key::Escape { s.close_menu(); return true; }
         return false;
     }
     let (m, cols) = (tx.mods(), if s.prefs.list { 1 } else { s.cols.get().max(1) as isize });
@@ -38,6 +39,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
                 ('1', _) => { s.set_prefs(|p| p.list = false); return true; }
                 ('2', _) => { s.set_prefs(|p| p.list = true); return true; }
                 ('w', false) => { let i = s.cur; s.close_tab(i, tx); return true; }
+                ('q', false) if s.choose.is_some() => { s.leave(); return true; }
                 ('q', false) => { s.save_tabs(); tx.close(); return true; }
                 ('f', false) => { start_search(s); return true; }
                 ('l', false) => { focus_path(s); return true; }
@@ -63,13 +65,14 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::PageDown => s.move_cursor(cols * 6, m.shift, tx),
         Key::Home => s.move_cursor(isize::MIN / 2, m.shift, tx),
         Key::End => s.move_cursor(isize::MAX / 2, m.shift, tx),
+        Key::Enter if m.ctrl && s.choose.is_some() => s.accept(),
         Key::Enter => s.open_chosen(false),
         Key::Backspace => s.up(),
         Key::Delete if m.shift => run(s, Cmd::Delete, tx),
         Key::Delete => s.trash(),
         Key::Function(2) => s.rename_dialog(),
         Key::Function(5) => run(s, Cmd::Reload, tx),
-        Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else { s.tab_mut().selected.clear() } }
+        Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else if s.choose.is_some() { s.leave() } else { s.tab_mut().selected.clear() } }
         Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() { s.tab_mut().selected.clear(); run(s, Cmd::Tool(bowu_core::actions::Tool::Terminal), tx); },
         Key::Text(t) if m.ctrl && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
         Key::Text(t) if !m.alt && !m.ctrl && !t.trim().is_empty() => s.type_ahead(t),
@@ -83,4 +86,5 @@ pub fn focus_path(s: &mut App) {
     let n = s.path.text.len();
     s.path.set_selection(0, n);
     s.path.focused = true;
+    if let Some(c) = &mut s.choose { c.name.focused = false; }
 }

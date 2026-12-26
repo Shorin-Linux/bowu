@@ -19,7 +19,7 @@ use bowu_ui::paint::Painter;
 use bowu_ui::window::{Button, Cursor, Event, Program, Window};
 
 use crate::keys;
-use crate::menu::{self, Item, Menu};
+use crate::menu::{self, Item};
 use crate::state::{App, Dialog, Loc};
 use crate::view::{self, Grid};
 
@@ -30,9 +30,10 @@ pub enum Act {
     MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(String, PathBuf), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
     Area, File(usize), Bar, Sort(SortBy), CloseMenu, Item(bool, usize),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
+    /** For another program: the main button. */ Accept, Leave, NewDir, View, Filters, /** Opens a question's options. */ Options(usize), /** Turns a yes or no question over. */ Flip(usize),
 }
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Field { Path, Search, /** In the dialog, by its place there. */ Dialog(usize) }
+pub enum Field { Path, Search, /** What a file is saved as. */ Name, /** In the dialog, by its place there. */ Dialog(usize) }
 
 #[derive(Default)]
 enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** A file, which may be dragged off. Bool: select it when let go. */ File(usize, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(f32), Text(Field) }
@@ -69,15 +70,16 @@ fn fields(d: &mut Dialog) -> Vec<&mut TextEdit> {
 
 impl App {
     fn edit(&mut self, f: Field) -> Option<&mut TextEdit> {
-        match f { Field::Path => Some(&mut self.path), Field::Search => self.tab_mut().search.as_mut(), Field::Dialog(i) => fields(self.dialog.as_mut()?).into_iter().nth(i) }
+        match f { Field::Path => Some(&mut self.path), Field::Search => self.tab_mut().search.as_mut(), Field::Name => self.choose.as_mut().map(|c| &mut c.name), Field::Dialog(i) => fields(self.dialog.as_mut()?).into_iter().nth(i) }
     }
     /// The field being typed in. A dialog's come first.
     fn focused(&mut self) -> Option<Field> {
         if let Some(d) = &mut self.dialog { return fields(d).iter().position(|e| e.focused).map(Field::Dialog); }
-        if self.path.focused { Some(Field::Path) } else { self.tab().search.as_ref().is_some_and(|e| e.focused).then_some(Field::Search) }
+        if self.path.focused { Some(Field::Path) } else if self.tab().search.as_ref().is_some_and(|e| e.focused) { Some(Field::Search) } else { self.choose.as_ref().is_some_and(|c| c.name.focused).then_some(Field::Name) }
     }
     fn focus(&mut self, f: Option<Field>) {
         self.path.focused = false;
+        if let Some(c) = &mut self.choose { c.name.focused = false; }
         if let Some(e) = &mut self.tab_mut().search { e.focused = false; }
         if let Some(d) = &mut self.dialog { for e in fields(d) { e.focused = false; } }
         if let Some(e) = f.and_then(|f| self.edit(f)) { e.focused = true; }
@@ -88,11 +90,12 @@ impl App {
     fn edit_key(&mut self, f: Field, k: &Key, w: &mut Window) -> bool {
         let m = w.mods();
         match k {
-            Key::Escape => { match f { Field::Path => { let i = self.cur; self.switch(i); self.path.focused = false; } Field::Search => keys::stop_search(self), Field::Dialog(_) => self.cancel() } return true; }
+            Key::Escape => { match f { Field::Path => { let i = self.cur; self.switch(i); self.path.focused = false; } Field::Search => keys::stop_search(self), Field::Name => self.leave(), Field::Dialog(_) => self.cancel() } return true; }
             Key::Enter => {
                 match f {
                     Field::Path => self.go_text(),
-                    Field::Search => if self.tab().shown.len() == 1 { self.select_all(); self.open_chosen(false); },
+                    Field::Name => self.accept(),
+                    Field::Search => if self.tab().shown.len() == 1 { let p = self.shown().next().map(|e| e.path.clone()); if let Some(p) = p { self.click(&p, false, false); self.open_chosen(false); } },
                     Field::Dialog(_) => if !matches!(self.dialog, Some(Dialog::OpenWith { .. })) { self.confirm(); },
                 }
                 return true;
@@ -103,7 +106,7 @@ impl App {
                     let to = Field::Dialog((i + if m.shift { n - 1 } else { 1 }) % n);
                     self.focus(Some(to));
                     if let Some(e) = self.edit(to) { let n = e.text.len(); e.set_selection(0, n); }
-                } else if f == Field::Search || f == Field::Path { self.focus(None); }
+                } else { self.focus(None); }
                 return true;
             }
             Key::Command('v') => { self.paste_text(w); return true; }
@@ -135,7 +138,7 @@ impl App {
     fn act(&mut self, a: Act, w: &mut Window) {
         match a {
             Act::Nothing | Act::Area | Act::Side | Act::File(_) | Act::Bar | Act::Field(_) => {}
-            Act::MainMenu => self.menu = Some(Menu::new(8.0, 48.0, menu::main(self))),
+            Act::MainMenu => { let v = menu::main(self); self.open_menu(8.0, 48.0, v); }
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
             Act::Place(p) => self.open_place(&p.target, false),
@@ -144,7 +147,11 @@ impl App {
             Act::Jobs => self.jobs_open = !self.jobs_open,
             Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
             Act::Sort(b) => self.sort_by(b),
-            Act::CloseMenu => self.menu = None,
+            Act::CloseMenu => self.close_menu(),
+            Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => self.set_prefs(|p| p.list = !p.list),
+            Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_over("filters", v); },
+            Act::Options(i) => if let Some(q) = self.choose.as_ref().and_then(|c| c.request.choices.get(i)) { let v = q.options.iter().enumerate().map(|(n, o)| menu::tick(&o.1, o.0 == q.value, menu::Cmd::Option(i, n))).collect(); self.menu_over(&format!("choice-{i}"), v); },
+            Act::Flip(i) => if let Some(q) = self.choose.as_mut().and_then(|c| c.request.choices.get_mut(i)) { q.value = if q.value == "true" { "false" } else { "true" }.into(); },
             Act::Item(top, i) => {
                 let Some(m) = &mut self.menu else { return };
                 let v = if top { &m.items } else if let Some(Item::Sub { items, .. }) = m.sub.and_then(|s| m.items.get(s)) { items } else { return };
@@ -166,6 +173,12 @@ impl App {
             // Whoever may read it may then run it.
             Act::Exec => self.set_mode(|m| if m & 0o111 != 0 { m & !0o111 } else { m | ((m & 0o444) >> 2) }),
         }
+    }
+
+    /// A menu that opens upwards from a button.
+    fn menu_over(&mut self, key: &str, v: Vec<Item>) {
+        let Some(r) = self.ui.tree.find(&|e| e.key == key).map(|e| e.rect) else { return };
+        self.open_menu(r[0], r[1] - view::height(&v) - 4.0, v);
     }
 
     fn path_of(&self, i: usize) -> Option<PathBuf> { self.shown().nth(i).map(|e| e.path.clone()) }
@@ -196,6 +209,7 @@ impl App {
             }
             (Button::Left, Act::Area) => {
                 self.focus(None);
+                if self.choose.as_ref().is_some_and(|c| !c.multiple()) { self.tab_mut().selected.clear(); return w.redraw(); }
                 self.band_base = if m.ctrl || m.shift { self.tab().selected.clone() } else { Default::default() };
                 self.tab_mut().selected = self.band_base.clone();
                 let c = self.in_files(x, y);
@@ -211,12 +225,14 @@ impl App {
                 let Some(p) = self.path_of(*i) else { return };
                 self.focus(None);
                 if !self.tab().selected.contains(&p) { self.click(&p, false, false); }
-                self.menu = Some(Menu::new(x, y, menu::files(self)));
+                if self.tab().selected.is_empty() { return self.background_menu(x, y, w); }
+                let v = menu::files(self);
+                self.open_menu(x, y, v);
             }
             (Button::Right, Act::Area) => { self.focus(None); self.background_menu(x, y, w); }
-            (Button::Right, Act::Side) => self.menu = Some(Menu::new(x, y, menu::sidebar(self))),
-            (Button::Right, Act::Place(p)) => { let v = menu::place(p); self.menu = Some(Menu::new(x, y, v)); }
-            (Button::Right, Act::CloseMenu) => self.menu = None,
+            (Button::Right, Act::Side) => { let v = menu::sidebar(self); self.open_menu(x, y, v); }
+            (Button::Right, Act::Place(p)) => { let v = menu::place(p); self.open_menu(x, y, v); }
+            (Button::Right, Act::CloseMenu) => self.close_menu(),
             _ => {}
         }
     }
@@ -246,7 +262,7 @@ impl App {
         match self.ui.held {
             Held::File(i, a, b, _) if (x - a).hypot(y - b) > 6.0 => {
                 self.ui.held = Held::None;
-                if !self.tab().loc.real() { return; }
+                if !self.tab().loc.real() || self.choose.is_some() { return; }
                 if let Some(p) = self.path_of(i) && !self.tab().selected.contains(&p) { self.click(&p, false, false); }
                 let mut v = self.chosen_paths();
                 let uris: String = v.iter().map(|p| bowu_core::to_uri(p) + "\r\n").collect();
@@ -264,6 +280,7 @@ impl App {
                 let mut sel = self.band_base.clone();
                 sel.extend(self.shown().enumerate().filter(|(i, _)| self.ui.grid.touches(*i, b)).map(|(_, e)| e.path.clone()));
                 self.tab_mut().selected = sel;
+                self.keep_usable();
                 self.ui.status = None;
                 w.redraw();
             }
@@ -365,10 +382,17 @@ impl Program for App {
                 if let Some(d) = self.drop_on.take() && !v.is_empty() && !v.contains(&d) { self.dropped(&v, d, w); }
             }
             Event::DragEnd => {}
+            Event::Close if self.choose.is_some() => self.leave(),
             Event::Close => {
                 if self.jobs.is_empty() { self.save_tabs(); w.close(); return; }
                 self.dialog = Some(Dialog::Message("还有文件操作没完成".into(), "现在关闭会中断它。请等它完成，或者先在状态栏取消。".into()));
             }
+        }
+        if let Some(a) = self.choose.as_mut().and_then(|c| c.answer.take()) {
+            use std::io::Write;
+            let mut out = std::io::stdout().lock();
+            out.write_all(a.write().as_bytes()).and_then(|()| out.flush()).ok();
+            return w.close();
         }
         // Whatever was started may already be done, or want a timer.
         self.poll(w);
@@ -381,6 +405,7 @@ impl Program for App {
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
         if self.glide() { w.redraw(); }
         if self.menu.as_mut().is_some_and(|m| m.appear()) { w.redraw_briefly(); }
+        if let Some(g) = &self.gone { if g.shown().is_some() { w.redraw_briefly(); } else { self.gone = None; } }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);
         if std::mem::take(&mut self.new_icons) {

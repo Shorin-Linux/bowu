@@ -19,7 +19,8 @@ use bowu_ui::{edit::TextEdit, paint::Pixels, window::{Waker, Window as Tx}};
 
 use crate::pictures::{Got, Pictures, Want};
 
-use crate::menu::Menu;
+use crate::choose::Choose;
+use crate::menu::{Gone, Menu};
 use crate::prefs::{Prefs, ZOOM};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,6 +121,8 @@ pub enum Dialog {
     NewFile(TextEdit, Option<PathBuf>),
     Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String> },
     Delete(Vec<PathBuf>),
+    /// The program asking for a name would write over this.
+    Overwrite(PathBuf),
     Archive { paths: Vec<PathBuf>, name: TextEdit, format: usize, password: TextEdit },
     Unlock { paths: Vec<PathBuf>, here: bool, password: TextEdit, wrong: bool },
     Info(String, Vec<(&'static str, String)>),
@@ -186,6 +189,10 @@ pub struct App {
     sum: RefCell<Sum>,
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
+    /// The menu that was just closed, until it has faded.
+    pub gone: Option<Gone>,
+    /// Set when the window is there to choose files for another program.
+    pub choose: Option<Choose>,
     pub dialog: Option<Dialog>,
     pub jobs: Vec<Job>,
     /// Whether the list of running jobs is open.
@@ -239,7 +246,7 @@ enum Thumb { Wait, None, File(PathBuf) }
 struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool }
 
 impl App {
-    pub fn new(theme: Theme, waker: Waker) -> Self {
+    pub fn new(theme: Theme, waker: Waker, choose: Option<Choose>) -> Self {
         let (tx, rx) = channel();
         let (w, t) = (waker.clone(), tx.clone());
         let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
@@ -249,12 +256,17 @@ impl App {
         decoders[0].prepare();
         let special = places::special_dirs();
         let mut s = App {
-            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: Prefs::load(),
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, jobs: vec![], jobs_open: false,
+            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, gone: None, choose, dialog: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), quick: RefCell::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
+        if let Some(c) = &s.choose {
+            let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
+            s.open_tab(Loc::Dir(dir));
+            return s;
+        }
         let arg = std::env::args_os().nth(1);
         let dir = match &arg {
             Some(a) if a.to_str().is_some_and(|a| a.starts_with("trash:")) => None,
@@ -291,6 +303,7 @@ impl App {
     }
 
     pub fn save_tabs(&self) {
+        if self.choose.is_some() { return; }
         let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => bowu_core::to_uri(p), l => l.text() })).collect();
         std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
     }
@@ -299,7 +312,7 @@ impl App {
         self.refresh_devices();
         let (tx, w) = (self.tx.clone(), self.waker.clone());
         places::watch_devices(move || { tx.send(Msg::Plugged).ok(); w.wake(); });
-        self.spawn(|| Some(Msg::Apps(apps::installed())));
+        if self.choose.is_none() { self.spawn(|| Some(Msg::Apps(apps::installed()))); }
         self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
     }
 
@@ -329,6 +342,7 @@ impl App {
     }
 
     pub fn open_tab(&mut self, loc: Loc) {
+        if self.choose.is_some() && !self.tabs.is_empty() { return self.go(loc); }
         let at = (self.cur + 1).min(self.tabs.len());
         let t = self.new_tab(loc);
         self.tabs.insert(at, t);
@@ -337,6 +351,7 @@ impl App {
     }
 
     pub fn close_tab(&mut self, i: usize, tx: &mut Tx) {
+        if self.choose.is_some() { return self.leave(); }
         if self.tabs.len() == 1 { self.save_tabs(); tx.close(); return; }
         let t = self.tabs.remove(i);
         t.stop.store(true, Relaxed);
@@ -357,8 +372,10 @@ impl App {
         self.path = TextEdit::new(&self.tab().loc.text());
         self.path_focus = false;
         self.band = None;
-        self.menu = None;
+        self.close_menu();
     }
+
+    pub fn close_menu(&mut self) { if let Some(m) = self.menu.take() { self.gone = Some(Gone::new(m, self.ui.hot.clone())); } }
 
     /// Two tabs on the same folder share one watch.
     fn unwatch(&self, wd: Option<i32>) {
@@ -482,7 +499,7 @@ impl App {
         let q = if !matches!(t.loc, Loc::Dir(_)) { t.search.as_ref().map(|e| e.text.to_lowercase()) } else { None };
         t.shown = (0..t.entries.len()).filter(|&i| {
             let e = &t.entries[i];
-            (p.hidden || matches!(t.loc, Loc::Trash | Loc::Recent) || !e.hidden()) && q.as_ref().is_none_or(|q| e.name.to_lowercase().contains(q.as_str()))
+            self.choose.as_ref().is_none_or(|c| c.shows(e) && (c.usable(e) || t.search.is_none())) && (p.hidden || matches!(t.loc, Loc::Trash | Loc::Recent) || !e.hidden()) && q.as_ref().is_none_or(|q| e.name.to_lowercase().contains(q.as_str()))
         }).collect();
         let there: HashSet<&PathBuf> = t.shown.iter().map(|&i| &t.entries[i].path).collect();
         t.selected.retain(|p| there.contains(p));
@@ -507,14 +524,27 @@ impl App {
     pub fn chosen_paths(&self) -> Vec<PathBuf> { self.chosen().into_iter().map(|e| e.path).collect() }
 
     pub fn click(&mut self, p: &Path, ctrl: bool, shift: bool) {
+        let (mut ctrl, mut shift) = (ctrl, shift);
+        if let Some(c) = &self.choose {
+            if !c.multiple() { (ctrl, shift) = (false, false); }
+            let Some(e) = self.shown().find(|e| e.path == p) else { return };
+            // The arrow keys still get past it.
+            if !c.usable(e) { let t = self.tab_mut(); t.selected.clear(); (t.cursor, t.anchor) = (Some(p.into()), None); return; }
+            // Saving over a file takes its name.
+            if c.saves() && !e.is_dir { let n = e.name.clone(); self.choose.as_mut().unwrap().name = TextEdit::new(&n); }
+        }
         let order: Vec<PathBuf> = if shift { self.shown().map(|e| e.path.clone()).collect() } else { vec![] };
         let t = self.tab_mut();
         if shift && let Some(a) = &t.anchor && let (Some(a), Some(b)) = (order.iter().position(|x| x == a), order.iter().position(|x| x == p)) {
             if !ctrl { t.selected.clear(); }
             t.selected.extend(order[a.min(b)..=a.max(b)].iter().cloned());
+            self.keep_usable();
+            self.tab_mut().cursor = Some(p.into());
+            return;
         } else if ctrl {
             if !t.selected.remove(p) { t.selected.insert(p.into()); }
-            t.anchor = Some(p.into());
+            (t.anchor, t.cursor) = (Some(p.into()), Some(p.into()));
+            return self.keep_usable();
         } else {
             t.selected = HashSet::from([p.to_owned()]);
             t.anchor = Some(p.into());
@@ -533,8 +563,17 @@ impl App {
         tx.redraw();
     }
 
-    pub fn select_all(&mut self) { let all = self.shown().map(|e| e.path.clone()).collect(); self.tab_mut().selected = all; }
-    pub fn invert(&mut self) { let v = self.shown().filter(|e| !self.tab().selected.contains(&e.path)).map(|e| e.path.clone()).collect(); self.tab_mut().selected = v; }
+    pub fn select_all(&mut self) { if self.choose.as_ref().is_some_and(|c| !c.multiple()) { return; } let all = self.shown().map(|e| e.path.clone()).collect(); self.tab_mut().selected = all; self.keep_usable(); }
+    /// Drops what the program asking can't have.
+    pub fn keep_usable(&mut self) {
+        let Some(c) = &self.choose else { return };
+        let t = self.tab();
+        // Folders beside files wouldn't be handed over, so they don't look as if they were.
+        let files = !c.folders() && self.shown().any(|e| !e.is_dir && t.selected.contains(&e.path));
+        let not: Vec<PathBuf> = self.shown().filter(|e| !c.usable(e) || files && e.is_dir).map(|e| e.path.clone()).collect();
+        for p in not { self.tab_mut().selected.remove(&p); }
+    }
+    pub fn invert(&mut self) { let v = self.shown().filter(|e| !self.tab().selected.contains(&e.path)).map(|e| e.path.clone()).collect(); self.tab_mut().selected = v; self.keep_usable(); }
 
     pub fn type_ahead(&mut self, s: &str) {
         if self.typed.1.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.typed.0.clear(); }
@@ -554,6 +593,7 @@ impl App {
         if let Loc::Net(_) = self.tab().loc { self.open_place(&Target::Remote(e.path.to_string_lossy().into_owned()), false); }
         else if self.tab().loc == Loc::Trash { self.properties(vec![e.clone()]); }
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
+        else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
         else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
         else if actions::program(e) { let r = actions::start(&e.path); self.report(r); }
         else if archive::is_archive(e.mime) && !self.apps.is_empty() && apps::for_mime(&self.apps, e.mime).is_empty() {
@@ -567,6 +607,7 @@ impl App {
     pub fn open_chosen(&mut self, launch: bool) {
         let v = self.chosen();
         if let [one] = &v[..] { self.open(one, launch); return; }
+        if self.choose.is_some() { return self.accept(); }
         if self.tab().loc == Loc::Trash { return; }
         let (dirs, files): (Vec<_>, Vec<_>) = v.into_iter().partition(|e| e.is_dir);
         for d in dirs { self.open_tab(Loc::Dir(d.path)); }
@@ -604,7 +645,7 @@ impl App {
     /// From the path bar: a folder, a file, or an address.
     pub fn go_text(&mut self) {
         let s = self.path.text.trim().to_owned();
-        if s.starts_with("trash:") { self.go(Loc::Trash); return; }
+        if s.starts_with("trash:") && self.choose.is_none() { self.go(Loc::Trash); return; }
         if s.starts_with("recent:") { self.go(Loc::Recent); return; }
         let p = bowu_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
             Some(r) if r.is_empty() || r.starts_with('/') => bowu_core::home().join(r.trim_start_matches('/')),
@@ -614,7 +655,8 @@ impl App {
         else if p.is_dir() {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
-        } else if p.is_file() { self.check("打不开文件", apps::open(&[p])); self.show_path(); }
+        } else if p.is_file() && self.choose.is_some() { self.point_at(&[p]); }
+        else if p.is_file() { self.check("打不开文件", apps::open(&[p])); self.show_path(); }
         else { self.fail("找不到这个位置", s); }
     }
 
@@ -672,7 +714,8 @@ impl App {
     /// Opens the folder menu once it's known what can be pasted, so it never changes on screen.
     pub fn background_menu(&mut self, x: f32, y: f32, tx: &mut Tx) {
         self.tab_mut().selected.clear();
-        self.menu = Some(Menu::new(x, y, crate::menu::background(self, &tx.formats())));
+        let v = crate::menu::background(self, &tx.formats());
+        self.open_menu(x, y, v);
     }
 
     fn paste_uris(&mut self, s: &str, dir: PathBuf) {
@@ -683,6 +726,7 @@ impl App {
     }
 
     pub fn dropped(&mut self, files: &[PathBuf], dir: PathBuf, tx: &mut Tx) {
+        if self.choose.is_some() { return self.point_at(files); }
         let (own, m) = (std::mem::take(&mut self.ui.over_own), tx.mods());
         self.drop_on = None;
         // Let go where the drag began.
@@ -717,6 +761,7 @@ impl App {
     }
 
     pub fn trash(&mut self) {
+        if self.choose.is_some() { return; }
         let v = self.chosen_paths();
         if v.is_empty() || matches!(self.tab().loc, Loc::Net(_)) { return; }
         if self.tab().loc == Loc::Trash { self.dialog = Some(Dialog::Delete(v)); return; }
@@ -807,9 +852,9 @@ impl App {
         let v = self.chosen_paths();
         match t {
             Tool::Terminal => if let Some(d) = v.first().cloned().or_else(|| self.dir()) { let r = actions::open_terminal(&d); self.report(r); },
-            Tool::Code => {
+            Tool::Code | Tool::Winc => {
                 let v = if v.is_empty() { self.dir().into_iter().collect() } else { v };
-                let r = apps::spawn(std::process::Command::new("code").arg("--").args(v));
+                let r = apps::spawn(if t == Tool::Code { let mut c = std::process::Command::new("code"); c.arg("--"); c } else { std::process::Command::new("winc") }.args(v));
                 self.report(r);
             }
             Tool::Png => self.convert("正在转换图片", actions::to_png),
@@ -825,10 +870,11 @@ impl App {
     pub fn sections(&self) -> [(&'static str, &'static str, Vec<Place>); 3] {
         let one = |label: &str, icon, target| Place { label: label.into(), icon, target, eject: None };
         let mut devices = vec![one("文件系统", "drive-harddisk-system-symbolic", Target::Dir("/".into()))];
+        let places = self.places.iter().filter(|p| self.choose.is_none() || p.target != Target::Trash).cloned().collect();
         devices.extend(self.devices.iter().chain(&self.phones).cloned());
         let mut net = vec![one("浏览网络", "network-workgroup-symbolic", Target::Remote("network:///".into()))];
         net.extend(self.shares.iter().cloned());
-        [("位置", "folder-symbolic", self.places.clone()), ("设备", "drive-harddisk-symbolic", devices), ("网络", "network-workgroup-symbolic", net)]
+        [("位置", "folder-symbolic", places), ("设备", "drive-harddisk-symbolic", devices), ("网络", "network-workgroup-symbolic", net)]
     }
 
     pub fn show_place(&mut self, key: &str) {
@@ -859,6 +905,7 @@ impl App {
     }
 
     pub fn select_dialog(&mut self) {
+        if !self.allows(&crate::menu::Cmd::SelectBy) { return; }
         let mut e = TextEdit::new("*");
         e.focused = true;
         e.set_selection(0, 1);
@@ -939,6 +986,7 @@ impl App {
             Dialog::NewFile(e, t) => self.dir().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
             Dialog::Delete(v) => { self.delete(v); return; }
+            Dialog::Overwrite(p) => { if let Some(d) = p.parent().map(Path::to_owned) { self.settle(vec![p], &d); } return; }
             Dialog::Archive { paths, name, format, password } => {
                 let Some(dir) = self.dir() else { return };
                 let n = name.text.trim().to_owned();
@@ -1039,8 +1087,8 @@ impl App {
     /// A themed icon; the first name that exists wins. Symbolic ones come as a shape to colour.
     pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> {
         let px = (size * self.scale.get()).round() as u32;
-        // The two the Thunar extension draws itself.
-        if ["format-text-code-symbolic", "copy-path-symbolic"].contains(&names[0]) { return self.pic(format!("own:{}", names[0]).into(), px, true, true); }
+        // Drawn here, since themes don't have them.
+        if ["format-text-code-symbolic", "winc-symbolic", "copy-path-symbolic"].contains(&names[0]) { return self.pic(format!("own:{}", names[0]).into(), px, true, true); }
         let f = self.icons.find(names, size, px)?;
         let mask = f.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-symbolic"));
         self.pic(f, px, mask, true)

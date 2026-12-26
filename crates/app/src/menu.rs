@@ -17,7 +17,7 @@ use crate::state::{App, Dialog, Loc};
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
     NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, ListView, Sort(SortBy), Reverse, Zoom(isize),
-    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow,
+    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -27,7 +27,7 @@ pub struct Menu { /** Tells one opening from the next, so a new menu never slide
 
 fn item(label: &str, icon: &str, hint: &'static str, cmd: Cmd) -> Item { Item::Do { label: label.into(), icon: icon.into(), hint, cmd, on: true } }
 fn off(i: Item, on: bool) -> Item { match i { Item::Do { label, icon, hint, cmd, .. } => Item::Do { label, icon, hint, cmd, on }, i => i } }
-fn tick(label: &str, on: bool, cmd: Cmd) -> Item { item(label, if on { "object-select-symbolic" } else { "" }, "", cmd) }
+pub fn tick(label: &str, on: bool, cmd: Cmd) -> Item { item(label, if on { "object-select-symbolic" } else { "" }, "", cmd) }
 
 /// The built-in tools, then the user's own actions.
 fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
@@ -68,6 +68,17 @@ impl Menu {
         // The first frame already shows a little, one screen refresh in.
         let one = |t: Option<Instant>| t.map_or(1.0, |t| 1.0 - (1.0 - ((t.elapsed().as_secs_f32() + 0.008) / 0.13).min(1.0)).powi(3));
         (one(self.since), one(self.sub_since.map(|s| s.1)))
+    }
+}
+
+/// A closed menu on its way out: how visible it was, what was lit in it, and since when.
+pub struct Gone { pub menu: Menu, pub hot: String, from: (f32, f32), since: Instant }
+impl Gone {
+    pub fn new(menu: Menu, hot: String) -> Self { Gone { from: menu.shown(), menu, hot, since: Instant::now() } }
+    /// How visible the menu and its submenu still are, or None when they're not.
+    pub fn shown(&self) -> Option<(f32, f32)> {
+        let left = 1.0 - self.since.elapsed().as_secs_f32() / 0.11;
+        (left > 0.0).then(|| (self.from.0 * left * left, self.from.1 * left * left))
     }
 }
 
@@ -132,7 +143,7 @@ pub fn files(s: &App) -> Vec<Item> {
     if v.iter().all(|e| e.mime == first.mime) {
         let mut w: Vec<Item> = apps::for_mime(&s.apps, first.mime).into_iter().take(12).map(|a| Item::Do { label: a.name.clone(), icon: a.icon.clone(), hint: "", cmd: Cmd::OpenWith(a.clone()), on: true }).collect();
         if !w.is_empty() { w.push(Item::Line); }
-        w.push(item("其他程序…", "application-x-executable-symbolic", "", Cmd::OtherApp));
+        w.push(item("其他选项…", "application-x-executable-symbolic", "", Cmd::OtherApp));
         m.push(Item::Sub { label: "打开方式".into(), icon: "view-app-grid-symbolic".into(), items: w });
     }
     m.extend([Item::Line, item("剪切", "edit-cut-symbolic", "Ctrl+X", Cmd::Cut), item("复制", "edit-copy-symbolic", "Ctrl+C", Cmd::Copy), item("复制路径", "copy-path-symbolic", "", Cmd::Tool(Tool::CopyPath))]);
@@ -190,6 +201,7 @@ pub fn main(s: &App) -> Vec<Item> {
 }
 
 pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
+    if !s.allows(&c) { return; }
     if let Cmd::Show(k) = c {
         s.show_place(&k);
         // Stays open, to tick several.
@@ -197,7 +209,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         s.menu = s.menu.take().filter(|m| m.sub.is_some()).map(|m| Menu { items: v, ..m });
         return;
     }
-    s.menu = None;
+    s.close_menu();
     match c {
         Cmd::Show(_) => {}
         Cmd::Delete | Cmd::Properties | Cmd::OpenTabs if matches!(s.tab().loc, Loc::Net(_)) => {}
@@ -268,6 +280,8 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }
         Cmd::Place(t, tab) => s.open_place(&t, tab),
         Cmd::Eject(d, m) => s.eject(d, &m),
+        Cmd::Filter(i) => { if let Some(k) = &mut s.choose { k.request.filter = i; } let c = s.cur; s.arrange(c); s.ui.scroll = 0.0; }
+        Cmd::Option(i, n) => if let Some(q) = s.choose.as_mut().and_then(|k| k.request.choices.get_mut(i)) && let Some(o) = q.options.get(n) { q.value = o.0.clone(); },
         Cmd::NewTab => { let l = s.tab().loc.clone(); s.open_tab(l); }
         Cmd::NewWindow => { let d = s.dir(); window(s, d); }
     }

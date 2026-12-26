@@ -1,0 +1,9 @@
+[Unit]
+Description=File chooser portal (bowu)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.impl.portal.desktop.bowu
+ExecStart=/usr/bin/bowu --portal
