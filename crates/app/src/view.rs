@@ -561,8 +561,14 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         Dialog::OpenWith { mime, filter, default, .. } => {
             let q = filter.text.to_lowercase();
             // Half a row at the end shows there's more.
-            let rows: Vec<El> = s.apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)).map(|(i, x)|
-                row().key(format!("app-{i}")).label(x.name.clone()).h(38.0).w_full().px(10.0).gap(10.0).center_y().radius(8.0).hover(l.hover).on_press(Act::App(i)).child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End))).collect();
+            let found: Vec<_> = s.apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)).collect();
+            // Finding icons and measuring names takes a while for all of them, so only rows in sight get theirs.
+            let top = s.ui.scrolls.get("apps").copied().unwrap_or(0.0).clamp(0.0, (found.len() as f32 * 38.0 - 323.0).max(0.0));
+            let rows: Vec<El> = found.into_iter().enumerate().map(|(n, (i, x))| {
+                let e = row().key(format!("app-{i}")).label(x.name.clone()).h(38.0).w_full().px(10.0).gap(10.0).center_y().radius(8.0).hover(l.hover).on_press(Act::App(i));
+                let y = n as f32 * 38.0 - top;
+                if y > -38.0 && y < 323.0 { e.child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End)) } else { e }
+            }).collect();
             let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s("没有找到程序")) } else { list("apps", 323.0).h(323.0).children(rows) };
             left = check(s, l, "default".into(), &format!("以后都用它打开{}{}", if describe(mime).starts_with(|c: char| c.is_ascii()) { " " } else { "" }, describe(mime)), *default, Act::Default).grow(1.0);
             ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
