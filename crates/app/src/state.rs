@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bowu_core::apps::{self, App as Program};
@@ -15,7 +15,9 @@ use bowu_core::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
 use bowu_core::{archive, custom, thumbs, watch::Watcher};
-use rune::{ClipboardOffer, Image, ImageCache, TextEdit, Tx, Waker};
+use bowu_ui::{edit::TextEdit, paint::Pixels, window::{Waker, Window as Tx}};
+
+use crate::pictures::{Got, Pictures, Want};
 
 use crate::menu::Menu;
 use crate::prefs::{Prefs, ZOOM};
@@ -122,7 +124,11 @@ enum Msg {
     Refresh(u64, Vec<String>),
     Size((u64, u64), Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
+    Pixels(Got),
 }
+
+/// What the clipboard is being read for.
+pub enum Read { Files(PathBuf), Link(PathBuf), Image(PathBuf, &'static str), /** Into the text field being edited. */ Text }
 
 #[derive(Default)]
 struct Sum { paths: HashSet<PathBuf>, serial: u64, size: Option<(u64, u64)>, stop: Arc<AtomicBool> }
@@ -147,8 +153,6 @@ pub struct App {
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
-    /// None when BOWU_KEEP is set, to compare.
-    idle: Option<bowu_core::memory::Idle>,
     pub jobs: Vec<Job>,
     /// Whether the list of running jobs is open.
     pub jobs_open: bool,
@@ -156,25 +160,30 @@ pub struct App {
     pub undo: Vec<Undo>,
     pub redo: Vec<Undo>,
     pub drop_on: Option<PathBuf>,
-    pub dragging: bool,
     /// Rubber band in content points: x0, y0, x1, y1.
     pub band: Option<[f32; 4]>,
     pub band_base: HashSet<PathBuf>,
-    pub scroll: Rc<Cell<f32>>,
-    /// Columns and rows on screen, for the arrow keys.
     pub cols: Cell<usize>,
     pub scale: Cell<f32>,
-    pub images: ImageCache,
-    /// Set when a picture has finished loading, so the next poll draws it.
-    loaded: Arc<AtomicBool>,
-    icons: RefCell<HashMap<(String, u32), Image>>,
+    /// Counts new arrangements, so what's worked out from one can be kept.
+    pub arranged: u64,
+    /// A row to bring into view.
+    pub want_row: Option<usize>,
+    pub ui: crate::input::Ui,
+    pub reads: Vec<(u64, Read)>,
+    icons: bowu_core::icons::Icons,
+    /// Icons and previews are decoded apart, so a big photo doesn't hold up icons.
+    decoders: [Pictures; 2],
+    pics: RefCell<HashMap<(PathBuf, u32, bool), Pic>>,
+    asked: RefCell<HashMap<u32, (PathBuf, u32, bool)>>,
+    pub frame: u64,
     thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
     typed: (String, Option<Instant>),
     next: u64,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
-    waker: Arc<OnceLock<Waker>>,
+    waker: Waker,
     watcher: Watcher,
     theme_watch: [Option<i32>; 2],
 }
@@ -184,28 +193,25 @@ type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
 #[derive(Default)]
 struct ThumbQueue(std::sync::Mutex<(Vec<ThumbJob>, usize)>);
 
-enum Thumb { Wait, None, Some(Image) }
+enum Thumb { Wait, None, File(PathBuf) }
 
-fn wake(w: &OnceLock<Waker>) { if let Some(w) = w.get() { w(); } }
+/// A decoded picture, and the last frame it was in. None while it's on its way or can't be had.
+struct Pic { pixels: Option<Rc<Pixels>>, used: Cell<u64>, icon: bool }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(theme: Theme, waker: Waker) -> Self {
         let (tx, rx) = channel();
-        let waker: Arc<OnceLock<Waker>> = Arc::default();
         let (w, t) = (waker.clone(), tx.clone());
-        let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); wake(&w); });
+        let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
         let config = bowu_core::config_dir();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
-        let w = waker.clone();
-        let loaded = Arc::<AtomicBool>::default();
-        let l = loaded.clone();
+        let decoders = [(); 2].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         let special = places::special_dirs();
         let mut s = App {
-            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, theme: theme::load(), prefs: Prefs::load(),
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, idle: std::env::var_os("BOWU_KEEP").is_none().then(|| bowu_core::memory::Idle::start(Duration::from_secs(2))), jobs: vec![], jobs_open: false,
-            cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
-            scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
-            images: ImageCache::new(Arc::new(move || { l.store(true, Relaxed); wake(&w); })), loaded, icons: RefCell::default(), thumbs: RefCell::default(),
+            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, prefs: Prefs::load(),
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, jobs: vec![], jobs_open: false,
+            cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
+            cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         let arg = std::env::args_os().nth(1);
@@ -248,18 +254,17 @@ impl App {
         std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
     }
 
-    pub fn setup(&mut self, waker: Waker) {
-        self.waker.set(waker).ok();
+    pub fn setup(&mut self) {
         self.refresh_devices();
         let (tx, w) = (self.tx.clone(), self.waker.clone());
-        places::watch_devices(move || { tx.send(Msg::Plugged).ok(); wake(&w); });
+        places::watch_devices(move || { tx.send(Msg::Plugged).ok(); w.wake(); });
         self.spawn(|| Some(Msg::Apps(apps::installed())));
         self.spawn(|| theme::refresh_interface().then_some(Msg::Interface));
     }
 
     fn spawn(&self, f: impl FnOnce() -> Option<Msg> + Send + 'static) {
         let (tx, w) = (self.tx.clone(), self.waker.clone());
-        std::thread::spawn(move || if let Some(m) = f() { tx.send(m).ok(); wake(&w); });
+        std::thread::spawn(move || if let Some(m) = f() { tx.send(m).ok(); w.wake(); });
     }
 
     pub fn refresh_devices(&self) {
@@ -291,7 +296,7 @@ impl App {
     }
 
     pub fn close_tab(&mut self, i: usize, tx: &mut Tx) {
-        if self.tabs.len() == 1 { self.save_tabs(); tx.close_window(); return; }
+        if self.tabs.len() == 1 { self.save_tabs(); tx.close(); return; }
         let t = self.tabs.remove(i);
         t.stop.store(true, Relaxed);
         self.unwatch(t.watch);
@@ -307,7 +312,7 @@ impl App {
     }
 
     fn show_path(&mut self) {
-        self.path = TextEdit::new(self.tab().loc.text());
+        self.path = TextEdit::new(&self.tab().loc.text());
         self.path_focus = false;
         self.band = None;
         self.menu = None;
@@ -354,7 +359,8 @@ impl App {
             t.selected.clear();
             (t.anchor, t.cursor) = (None, None);
             t.reveal.clear();
-            self.scroll.set(0.0);
+            self.ui.scroll = 0.0;
+            self.ui.stop();
             self.show_path();
         }
         let t = self.tab_mut();
@@ -424,6 +430,7 @@ impl App {
     /// Sorts and filters a tab's entries again.
     pub fn arrange(&mut self, i: usize) {
         let p = self.prefs.clone();
+        self.arranged += 1;
         let t = &mut self.tabs[i];
         // These keep their order, newest first.
         if !matches!(t.loc, Loc::Trash | Loc::Recent) { list::sort(&mut t.entries, p.sort, p.desc); }
@@ -477,20 +484,19 @@ impl App {
         let to = at.map_or(if by == isize::MAX / 2 || (by < 0 && by != isize::MIN / 2) { n - 1 } else { 0 }, |a| a.saturating_add_signed(by).min(n - 1));
         let p = self.shown().nth(to).unwrap().path.clone();
         self.click(&p, false, shift);
-        self.show_row(to, tx);
+        self.want_row = Some(to);
+        tx.redraw();
     }
-
-    pub fn show_row(&self, i: usize, tx: &mut Tx) { tx.scroll_into_view(format!("row-{}", if self.prefs.list { i } else { i / self.cols.get().max(1) })); }
 
     pub fn select_all(&mut self) { let all = self.shown().map(|e| e.path.clone()).collect(); self.tab_mut().selected = all; }
     pub fn invert(&mut self) { let v = self.shown().filter(|e| !self.tab().selected.contains(&e.path)).map(|e| e.path.clone()).collect(); self.tab_mut().selected = v; }
 
-    pub fn type_ahead(&mut self, s: &str, tx: &mut Tx) {
+    pub fn type_ahead(&mut self, s: &str) {
         if self.typed.1.is_none_or(|t| t.elapsed() > Duration::from_millis(900)) { self.typed.0.clear(); }
         self.typed.0.push_str(&s.to_lowercase());
         self.typed.1 = Some(Instant::now());
         let hit = self.shown().enumerate().find(|(_, e)| e.name.to_lowercase().starts_with(&self.typed.0)).map(|(i, e)| (i, e.path.clone()));
-        if let Some((i, p)) = hit { self.click(&p, false, false); self.show_row(i, tx); }
+        if let Some((i, p)) = hit { self.click(&p, false, false); self.want_row = Some(i); }
     }
 
     // Files
@@ -572,52 +578,56 @@ impl App {
         if v.is_empty() || !self.tab().loc.real() { return; }
         let uris: Vec<String> = v.iter().map(|p| bowu_core::to_uri(p)).collect();
         let text: Vec<String> = v.iter().map(|p| p.display().to_string()).collect();
-        tx.copy_formats(ClipboardOffer::new()
-            .mime("x-special/gnome-copied-files", format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n")).into_bytes())
-            .mime("text/uri-list", format!("{}\r\n", uris.join("\r\n")).into_bytes())
-            .text(text.join("\n")));
+        let mut f = vec![("x-special/gnome-copied-files".to_owned(), format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n")).into_bytes()), ("text/uri-list".to_owned(), format!("{}\r\n", uris.join("\r\n")).into_bytes())];
+        f.extend(["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"].map(|m| (m.to_owned(), text.join("\n").into_bytes())));
+        tx.copy(f);
         self.cut = if cut { v.into_iter().collect() } else { HashSet::new() };
     }
 
-    pub fn paste(&mut self, dir: PathBuf, tx: &mut Tx) {
-        tx.read_clipboard_format("x-special/gnome-copied-files", move |s: &mut App, data, tx| match data {
-            Some(d) => s.paste_uris(&String::from_utf8_lossy(&d), dir),
-            None => tx.read_clipboard_format("text/uri-list", move |s: &mut App, data, tx| match data {
-                Some(d) => s.paste_uris(&String::from_utf8_lossy(&d), dir),
-                None => s.paste_image(dir, tx),
-            }),
-        });
+    /// Reads the first of these the clipboard has.
+    fn read(&mut self, kinds: &[&str], what: Read, tx: &mut Tx) -> bool {
+        let all = tx.formats();
+        let Some(m) = kinds.iter().find(|k| all.iter().any(|a| a == *k)) else { return false };
+        let id = tx.read(m);
+        self.reads.push((id, what));
+        true
     }
+    pub fn paste(&mut self, dir: PathBuf, tx: &mut Tx) { if !self.read(&["x-special/gnome-copied-files", "text/uri-list"], Read::Files(dir.clone()), tx) { self.paste_image(dir, tx); } }
+    pub fn paste_link(&mut self, dir: PathBuf, tx: &mut Tx) { self.read(&["text/uri-list", "x-special/gnome-copied-files"], Read::Link(dir), tx); }
+    pub fn paste_text(&mut self, tx: &mut Tx) { self.read(&["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"], Read::Text, tx); }
 
-    pub fn paste_link(&mut self, dir: PathBuf, tx: &mut Tx) {
-        tx.read_clipboard_format("text/uri-list", move |s: &mut App, data, tx| match data {
-            Some(d) => s.link_uris(&String::from_utf8_lossy(&d), dir),
-            None => tx.read_clipboard_format("x-special/gnome-copied-files", move |s: &mut App, data, _| if let Some(d) = data { s.link_uris(&String::from_utf8_lossy(&d), dir); }),
-        });
+    /// The clipboard's answer. Returns text meant for a text field.
+    pub fn pasted(&mut self, id: u64, data: Option<Vec<u8>>) -> Option<String> {
+        let what = self.reads.swap_remove(self.reads.iter().position(|r| r.0 == id)?).1;
+        let text = |d: Option<Vec<u8>>| String::from_utf8_lossy(&d.unwrap_or_default()).into_owned();
+        match what {
+            Read::Files(dir) => self.paste_uris(&text(data), dir),
+            Read::Link(dir) => self.link_uris(&text(data), dir),
+            Read::Text => return Some(text(data)),
+            Read::Image(dir, ending) => {
+                let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "剪贴板里的图片读不出来，请重新复制一次。"); return None };
+                let name = format!("图片_{}.{ending}", local(std::time::SystemTime::now(), true));
+                match ops::save_new(&dir, &name, &d) {
+                    Ok(p) => { self.did(Undo::Made(vec![p.clone()])); self.tab_mut().reveal = vec![p]; self.load(false); }
+                    Err(e) => self.fail("粘贴失败", e.to_string()),
+                }
+            }
+        }
+        None
     }
     fn link_uris(&mut self, s: &str, dir: PathBuf) { self.transfer(Kind::Link, s.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect(), dir); }
 
     /// Saves a copied picture as a file.
     pub fn paste_image(&mut self, dir: PathBuf, tx: &mut Tx) {
-        tx.clipboard_formats(move |_: &mut App, all, tx| {
-            const KINDS: [(&str, &str); 8] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif"), ("image/svg+xml", "svg"), ("image/avif", "avif"), ("image/tiff", "tif"), ("image/bmp", "bmp")];
-            let Some((mime, ending)) = KINDS.into_iter().find(|k| all.iter().any(|a| a == k.0)) else { return };
-            tx.read_clipboard_format(mime, move |s: &mut App, data, _| {
-                let Some(d) = data.filter(|d| !d.is_empty()) else { return s.fail("粘贴失败", "剪贴板里的图片读不出来，请重新复制一次。") };
-                let name = format!("图片_{}.{ending}", jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system()).strftime("%Y-%m-%d_%H-%M-%S"));
-                match ops::save_new(&dir, &name, &d) {
-                    Ok(p) => { s.did(Undo::Made(vec![p.clone()])); s.tab_mut().reveal = vec![p]; s.load(false); }
-                    Err(e) => s.fail("粘贴失败", e.to_string()),
-                }
-            });
-        });
+        const KINDS: [(&str, &str); 8] = [("image/png", "png"), ("image/jpeg", "jpg"), ("image/webp", "webp"), ("image/gif", "gif"), ("image/svg+xml", "svg"), ("image/avif", "avif"), ("image/tiff", "tif"), ("image/bmp", "bmp")];
+        let all = tx.formats();
+        if let Some((mime, ending)) = KINDS.into_iter().find(|k| all.iter().any(|a| a == k.0)) { self.read(&[mime], Read::Image(dir, ending), tx); }
     }
 
     /// Opens the folder menu once it's known what can be pasted, so it never changes on screen.
     pub fn background_menu(&mut self, x: f32, y: f32, tx: &mut Tx) {
         self.tab_mut().selected.clear();
-        self.menu = None;
-        tx.clipboard_formats(move |s: &mut App, all, _| if s.dialog.is_none() { s.menu = Some(Menu::new(x, y, crate::menu::background(s, &all))); });
+        self.menu = Some(Menu::new(x, y, crate::menu::background(self, &tx.formats())));
     }
 
     fn paste_uris(&mut self, s: &str, dir: PathBuf) {
@@ -628,14 +638,11 @@ impl App {
     }
 
     pub fn dropped(&mut self, files: &[PathBuf], dir: PathBuf, tx: &mut Tx) {
-        use std::os::unix::fs::MetadataExt;
-        let (own, ctrl) = (self.dragging, tx.mods().ctrl);
+        let (own, m) = (std::mem::take(&mut self.ui.over_own), tx.mods());
         self.drop_on = None;
         // Let go where the drag began.
-        if own && !ctrl && files.iter().all(|f| f.parent() == Some(&dir) || *f == dir) { return; }
-        let dev = |p: &Path| p.symlink_metadata().ok().map(|m| m.dev());
-        let same = dev(&dir).is_some() && files.iter().all(|f| dev(f) == dev(&dir));
-        let kind = if tx.mods().alt { Kind::Link } else if !ctrl && same && (own || tx.drop_operation() == Some(rune::DragOperation::Move)) { Kind::Move } else { Kind::Copy };
+        if own && !m.ctrl && files.iter().all(|f| f.parent() == Some(&dir) || *f == dir) { return; }
+        let kind = if m.alt { Kind::Link } else if own && !m.ctrl && same_disk(files, &dir) { Kind::Move } else { Kind::Copy };
         self.transfer(kind, files.to_vec(), dir);
     }
 
@@ -761,7 +768,7 @@ impl App {
         let v = self.chosen();
         let (Some(first), Some(dir)) = (v.first(), self.dir()) else { return };
         let name = if v.len() > 1 { Loc::Dir(dir).title() } else if first.is_dir { first.name.clone() } else { first.path.file_stem().unwrap_or_default().to_string_lossy().into_owned() };
-        let mut e = TextEdit::new(name.as_str());
+        let mut e = TextEdit::new(&name);
         e.focused = true;
         e.set_selection(0, name.len());
         let can = archive::formats();
@@ -892,7 +899,7 @@ impl App {
     pub fn new_dialog(&mut self, template: Option<PathBuf>, dir: bool) {
         if self.dir().is_none() { return; }
         let name = template.as_ref().and_then(|t| t.file_name()).map_or_else(|| if dir { "新建文件夹" } else { "新文件" }.to_owned(), |n| n.to_string_lossy().into_owned());
-        let mut e = TextEdit::new(name.as_str());
+        let mut e = TextEdit::new(&name);
         e.focused = true;
         e.set_selection(0, if dir { name.len() } else { name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()) });
         self.dialog = Some(if dir { Dialog::NewDir(e) } else { Dialog::NewFile(e, template) });
@@ -967,7 +974,7 @@ impl App {
     pub fn save_actions(&mut self) { if let Err(e) = custom::save(&self.custom) { self.fail("自定义动作没有保存", e.to_string()); } }
     pub fn edit_action(&mut self, at: Option<usize>) {
         let a = at.and_then(|i| self.custom.get(i).cloned()).unwrap_or_else(|| custom::Action { patterns: "*".into(), types: [true; 6], ..Default::default() });
-        let mut fields = [&a.name, &a.command, &a.patterns, &a.range, &a.submenu].map(|s| TextEdit::new(s.as_str()));
+        let mut fields = [&a.name, &a.command, &a.patterns, &a.range, &a.submenu].map(|s| TextEdit::new(&s));
         fields[0].focused = true;
         self.dialog = Some(Dialog::EditAction { at, action: a, fields, error: "" });
     }
@@ -986,27 +993,38 @@ impl App {
 
     // Pictures
 
-    /// A themed icon; the first name that exists wins.
-    pub fn icon(&self, names: &[&str], size: f32) -> Image {
-        let scale = self.scale.get();
-        self.icons.borrow_mut().entry((names.join(","), (size * scale) as u32)).or_insert_with(|| {
-            // The two the Thunar extension draws itself.
-            let own = match names[0] {
-                "format-text-code-symbolic" => Some(("1.6", "M4 5 1 8l3 3M12 5l3 3-3 3M9.5 2.5l-3 11")),
-                "copy-path-symbolic" => Some(("1.5", "M1.5 13.5v-11H6l2 2h6.5v9zM9 7l-2 4")),
-                _ => None,
-            };
-            if let Some((width, d)) = own {
-                return self.images.svg(format!("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><path d='{d}' fill='none' stroke='#fff' stroke-width='{width}' stroke-linecap='round' stroke-linejoin='round'/></svg>").into_bytes(), size, scale);
-            }
-            // Papirus pads its 24 px symbols, and at a fractional scale the lookup would pick those.
-            let small = names[0].ends_with("-symbolic").then(|| std::iter::once(bowu_core::data_dir()).chain(bowu_core::data_dirs())
-                .map(|d| d.join("icons").join(&self.theme.icon_theme).join("symbolic/16").join(names[0]).with_added_extension("svg")).find(|f| f.exists())).flatten();
-            match small { Some(f) => self.images.file_scaled(f, size, scale), None => self.images.themed_icon(names, Some(&self.theme.icon_theme), size, scale) }
-        }).clone()
+    /// A picture once it's decoded. Asking starts that.
+    fn pic(&self, file: PathBuf, px: u32, mask: bool, icon: bool) -> Option<Rc<Pixels>> {
+        let key = (file, px, mask);
+        if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.clone(); }
+        let id = self.ui.next_id();
+        self.decoders[!icon as usize].ask(Want { id, file: key.0.clone(), px, mask });
+        self.asked.borrow_mut().insert(id, key.clone());
+        self.pics.borrow_mut().insert(key, Pic { pixels: None, used: Cell::new(self.frame), icon });
+        None
+    }
+    /// Forgets pictures that aren't on screen, once they take this much.
+    pub fn trim_pictures(&self, most: usize) {
+        let mut v = self.pics.borrow_mut();
+        if v.values().filter_map(|p| p.pixels.as_ref()).map(|p| p.data.len()).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.is_none()); v.shrink_to_fit(); }
+    }
+    /// Waits a moment for icons on their way, so the first frame has them.
+    pub fn await_icons(&mut self, most: Duration) {
+        let until = Instant::now() + most;
+        while self.asked.borrow().values().any(|k| self.pics.borrow().get(k).is_some_and(|p| p.icon)) && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); }
     }
 
-    pub fn file_icon(&self, e: &Entry, size: f32) -> Image {
+    /// A themed icon; the first name that exists wins. Symbolic ones come as a shape to colour.
+    pub fn icon(&self, names: &[&str], size: f32) -> Option<Rc<Pixels>> {
+        let px = (size * self.scale.get()).round() as u32;
+        // The two the Thunar extension draws itself.
+        if ["format-text-code-symbolic", "copy-path-symbolic"].contains(&names[0]) { return self.pic(format!("own:{}", names[0]).into(), px, true, true); }
+        let f = self.icons.find(names, size, px)?;
+        let mask = f.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-symbolic"));
+        self.pic(f, px, mask, true)
+    }
+
+    pub fn file_icon(&self, e: &Entry, size: f32) -> Option<Rc<Pixels>> {
         if e.is_dir {
             let own = self.special.iter().find(|d| d.0 == e.path).map(|d| d.1);
             return self.icon(&own.into_iter().chain(["folder", "inode-directory"]).collect::<Vec<_>>(), size);
@@ -1016,12 +1034,12 @@ impl App {
     }
 
     /// A preview once there is one. Asking starts making it.
-    pub fn thumb(&self, e: &Entry) -> Option<Image> {
+    pub fn thumb(&self, e: &Entry, size: f32) -> Option<Rc<Pixels>> {
         // Every byte of a remote file comes over the wire.
         let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
-            Some((m, t)) if *m == e.modified => return if let Thumb::Some(i) = t && i.is_ready() { Some(i.clone()) } else { None },
+            Some((m, t)) if *m == e.modified => return if let Thumb::File(f) = t { self.pic(f.clone(), (size * self.scale.get()).round() as u32, false, false) } else { None },
             _ => {}
         }
         if !e.mime.starts_with("image/") && !thumbs::supported(e.mime) { return None; }
@@ -1040,7 +1058,7 @@ impl App {
                 let Some((path, modified, mime)) = next else { return };
                 let t = make_thumb(&path, modified, mime);
                 tx.send(Msg::Thumb(path, modified, t)).ok();
-                wake(&w);
+                w.wake();
             });
         }
         None
@@ -1048,9 +1066,8 @@ impl App {
 
     // Messages
 
-    pub fn poll(&mut self, _now: f64, tx: &mut Tx) -> bool {
-        if let Some(i) = &self.idle { i.busy(); }
-        let mut any = !self.jobs.is_empty() | self.loaded.swap(false, Relaxed);
+    pub fn poll(&mut self, tx: &mut Tx) -> bool {
+        let mut any = !self.jobs.is_empty();
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
         if let Some((_, until)) = self.said { if until > now { tx.wake_after(until - now); } else { self.said = None; any = true; } }
@@ -1169,7 +1186,14 @@ impl App {
             }
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
-            Msg::Thumb(p, m, t) => { let v = t.map_or(Thumb::None, |f| Thumb::Some(self.images.file_scaled(f, 256.0, 1.0))); self.thumbs.borrow_mut().insert(p, (m, v)); }
+            Msg::Thumb(p, m, t) => {
+                if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); }
+                self.thumbs.borrow_mut().insert(p, (m, t.map_or(Thumb::None, Thumb::File)));
+            }
+            Msg::Pixels(g) => {
+                let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
+                if let Some(p) = self.pics.borrow_mut().get_mut(&k) && !g.data.is_empty() { p.pixels = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data })); }
+            }
         }
     }
 
@@ -1185,8 +1209,23 @@ impl App {
 
     fn reload_theme(&mut self) {
         let t = theme::load();
-        if t != self.theme { self.theme = t; self.icons.borrow_mut().clear(); }
+        if t != self.theme { self.icons = bowu_core::icons::Icons::new(&t.icon_theme); self.theme = t; self.pics.borrow_mut().clear(); }
     }
+}
+
+/// A time as the user's clock shows it. `file` makes it fit for a file name.
+pub fn local(t: std::time::SystemTime, file: bool) -> String {
+    let s = t.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()) as libc::time_t;
+    // SAFETY: both point to live values, and all zeros is a valid `tm`.
+    let m = unsafe { let mut m = std::mem::zeroed(); libc::localtime_r(&s, &mut m); m };
+    let day = format!("{}-{:02}-{:02}", m.tm_year + 1900, m.tm_mon + 1, m.tm_mday);
+    if file { format!("{day}_{:02}-{:02}-{:02}", m.tm_hour, m.tm_min, m.tm_sec) } else { format!("{day} {:02}:{:02}", m.tm_hour, m.tm_min) }
+}
+
+pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let dev = |p: &Path| p.symlink_metadata().ok().map(|m| m.dev());
+    dev(dir).is_some() && files.iter().all(|f| dev(f) == dev(dir))
 }
 
 /// New names for a batch rename. `{n}` counts, padded so the names sort.

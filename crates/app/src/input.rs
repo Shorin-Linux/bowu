@@ -1,0 +1,396 @@
+//! What the pointer, keyboard and clipboard do, and drawing a frame.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, Instant};
+
+use bowu_core::actions;
+use bowu_core::apps;
+use bowu_core::list::SortBy;
+use bowu_core::ops::Conflict;
+use bowu_core::places::{Place, Target};
+use bowu_ui::el::{El, el};
+use bowu_ui::edit::TextEdit;
+use bowu_ui::font::Fonts;
+use bowu_ui::keys::Key;
+use bowu_ui::paint::Painter;
+use bowu_ui::window::{Button, Cursor, Event, Program, Window};
+
+use crate::keys;
+use crate::menu::{self, Item, Menu};
+use crate::state::{App, Dialog, Loc};
+use crate::view::{self, Grid};
+
+/// What pressing something does.
+#[derive(Clone)]
+pub enum Act {
+    /** Swallows the press. */ Nothing,
+    MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(String, PathBuf), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
+    Area, File(usize), Bar, Sort(SortBy), CloseMenu, Item(bool, usize),
+    Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Field { Path, Search, /** In the dialog, by its place there. */ Dialog(usize) }
+
+#[derive(Default)]
+enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** A file, which may be dragged off. Bool: select it when let go. */ File(usize, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(f32), Text(Field) }
+
+pub struct Ui {
+    pub tree: El<Act>, pub hot: String, held: Held, at: Option<(f32, f32)>,
+    /// How far the files are scrolled, in points, and where the wheel wants them.
+    pub scroll: f32, target: Option<f32>, speed: f32, moved: Option<Instant>, tick: Option<Instant>,
+    /// Other things that scroll, by key.
+    pub scrolls: HashMap<String, f32>,
+    pub grid: Grid, /** What the grid was worked out for. */ pub grid_of: (u64, u64, [u32; 3], usize, bool),
+    pub area: [f32; 4],
+    pub status: Option<String>,
+    /// Whether what's held over the window comes from it.
+    pub over_own: bool, dragged: Vec<PathBuf>,
+    ids: Cell<u32>, family: String,
+}
+impl Default for Ui { fn default() -> Self { Ui { tree: el(), hot: String::new(), held: Held::None, at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), area: [0.0; 4], status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Ui {
+    pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
+    pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
+    fn most(&self) -> f32 { (self.grid.total() - self.area[3]).max(0.0) }
+    fn hit(&self, x: f32, y: f32) -> Option<&El<Act>> { self.tree.hit(x, y, &|e| e.action.is_some()) }
+}
+
+fn fields(d: &mut Dialog) -> Vec<&mut TextEdit> {
+    match d {
+        Dialog::Rename(_, e) | Dialog::NewDir(e) | Dialog::NewFile(e, _) | Dialog::Select(e) | Dialog::NameBookmark(_, e) | Dialog::OpenWith { filter: e, .. } | Dialog::Unlock { password: e, .. } => vec![e],
+        Dialog::Batch { find: a, with: b, .. } | Dialog::Archive { name: a, password: b, .. } | Dialog::Login { user: a, password: b, .. } => vec![a, b],
+        Dialog::EditAction { fields, .. } => fields.iter_mut().collect(),
+        _ => vec![],
+    }
+}
+
+impl App {
+    fn edit(&mut self, f: Field) -> Option<&mut TextEdit> {
+        match f { Field::Path => Some(&mut self.path), Field::Search => self.tab_mut().search.as_mut(), Field::Dialog(i) => fields(self.dialog.as_mut()?).into_iter().nth(i) }
+    }
+    /// The field being typed in. A dialog's come first.
+    fn focused(&mut self) -> Option<Field> {
+        if let Some(d) = &mut self.dialog { return fields(d).iter().position(|e| e.focused).map(Field::Dialog); }
+        if self.path.focused { Some(Field::Path) } else { self.tab().search.as_ref().is_some_and(|e| e.focused).then_some(Field::Search) }
+    }
+    fn focus(&mut self, f: Option<Field>) {
+        self.path.focused = false;
+        if let Some(e) = &mut self.tab_mut().search { e.focused = false; }
+        if let Some(d) = &mut self.dialog { for e in fields(d) { e.focused = false; } }
+        if let Some(e) = f.and_then(|f| self.edit(f)) { e.focused = true; }
+    }
+    fn typed_in(&mut self, f: Field) { if f == Field::Search { self.search(); } }
+
+    /// A key in a text field. Those it has no use for go on to the window's shortcuts.
+    fn edit_key(&mut self, f: Field, k: &Key, w: &mut Window) -> bool {
+        let m = w.mods();
+        match k {
+            Key::Escape => { match f { Field::Path => { let i = self.cur; self.switch(i); self.path.focused = false; } Field::Search => keys::stop_search(self), Field::Dialog(_) => self.cancel() } return true; }
+            Key::Enter => {
+                match f {
+                    Field::Path => self.go_text(),
+                    Field::Search => if self.tab().shown.len() == 1 { self.select_all(); self.open_chosen(false); },
+                    Field::Dialog(_) => if !matches!(self.dialog, Some(Dialog::OpenWith { .. })) { self.confirm(); },
+                }
+                return true;
+            }
+            Key::Tab => {
+                if let Field::Dialog(i) = f && let Some(d) = &mut self.dialog {
+                    let n = fields(d).len();
+                    let to = Field::Dialog((i + if m.shift { n - 1 } else { 1 }) % n);
+                    self.focus(Some(to));
+                    if let Some(e) = self.edit(to) { let n = e.text.len(); e.set_selection(0, n); }
+                } else if f == Field::Search || f == Field::Path { self.focus(None); }
+                return true;
+            }
+            Key::Command('v') => { self.paste_text(w); return true; }
+            Key::Down if f == Field::Search => { self.focus(None); return false; }
+            _ => {}
+        }
+        let Some(e) = self.edit(f) else { return false };
+        let old = e.text.len();
+        match k {
+            Key::Text(t) if !m.alt && !m.logo => e.insert(t),
+            Key::Left | Key::Right if !m.alt => {
+                let right = *k == Key::Right;
+                let to = if !m.shift && !e.range().is_empty() { if right { e.range().end } else { e.range().start } } else { e.step(right, m.ctrl) };
+                e.go(to, m.shift);
+                return true;
+            }
+            Key::Home | Key::End if !m.alt => { let to = if *k == Key::End { e.text.len() } else { 0 }; e.go(to, m.shift); return true; }
+            Key::Backspace | Key::Delete => e.erase(*k == Key::Delete, m.ctrl),
+            Key::Command('a') => { let n = e.text.len(); e.set_selection(0, n); return true; }
+            Key::Command(c @ ('c' | 'x')) => { if !e.selected().is_empty() { w.copy_text(e.selected()); if *c == 'x' { e.insert(""); } } }
+            Key::Command('z') => e.undo(!m.shift),
+            Key::Command('y') => e.undo(false),
+            _ => return false,
+        }
+        if e.text.len() != old || matches!(k, Key::Text(_)) { self.typed_in(f); }
+        true
+    }
+
+    fn act(&mut self, a: Act, w: &mut Window) {
+        match a {
+            Act::Nothing | Act::Area | Act::Side | Act::File(_) | Act::Bar | Act::Field(_) => {}
+            Act::MainMenu => self.menu = Some(Menu::new(8.0, 48.0, menu::main(self))),
+            Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
+            Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
+            Act::Place(p) => self.open_place(&p.target, false),
+            Act::Eject(d, m) => self.eject(d, &m),
+            Act::Tab(i) => self.switch(i), Act::CloseTab(i) => self.close_tab(i, w),
+            Act::Jobs => self.jobs_open = !self.jobs_open,
+            Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
+            Act::Sort(b) => self.sort_by(b),
+            Act::CloseMenu => self.menu = None,
+            Act::Item(top, i) => {
+                let Some(m) = &mut self.menu else { return };
+                let v = if top { &m.items } else if let Some(Item::Sub { items, .. }) = m.sub.and_then(|s| m.items.get(s)) { items } else { return };
+                match v.get(i) { Some(Item::Do { cmd, .. }) => { let c = cmd.clone(); menu::run(self, c, w); } Some(Item::Sub { .. }) if top => m.sub = Some(i), _ => {} }
+            }
+            Act::Ok => self.confirm(), Act::Cancel => self.cancel(),
+            Act::Pick(how) => if let Some(Dialog::Conflict { kind, sources, dir, .. }) = self.dialog.take() { self.start(kind, sources, dir, how); },
+            Act::Format(i) => if let Some(Dialog::Archive { format, .. }) = &mut self.dialog { *format = i; },
+            Act::Action(i) => self.edit_action(i),
+            Act::MoveAction(a, b) => { self.custom.swap(a, b); self.save_actions(); }
+            Act::RemoveAction(i) => { self.custom.remove(i); self.save_actions(); }
+            Act::Type(i) => if let Some(Dialog::EditAction { action, .. }) = &mut self.dialog { action.types[i] = !action.types[i]; },
+            Act::Default => if let Some(Dialog::OpenWith { default, .. }) = &mut self.dialog { *default = !*default; },
+            Act::App(i) => if let Some(Dialog::OpenWith { paths, mime, default, .. }) = self.dialog.take() && let Some(a) = self.apps.get(i).cloned() {
+                let r = apps::open_with(&a, &paths).and_then(|()| if default { apps::set_default(&a, mime) } else { Ok(()) });
+                self.report(r);
+            },
+            Act::Mode(shift, i) => { let dir = matches!(&self.dialog, Some(Dialog::Properties { entries, .. }) if entries[0].is_dir); self.set_mode(|m| actions::access(m, shift, i, dir)); }
+            // Whoever may read it may then run it.
+            Act::Exec => self.set_mode(|m| if m & 0o111 != 0 { m & !0o111 } else { m | ((m & 0o444) >> 2) }),
+        }
+    }
+
+    fn path_of(&self, i: usize) -> Option<PathBuf> { self.shown().nth(i).map(|e| e.path.clone()) }
+
+    fn down(&mut self, b: Button, x: f32, y: f32, clicks: u32, w: &mut Window) {
+        if self.dialog.is_none() && b == Button::Back { return self.back(); }
+        if self.dialog.is_none() && b == Button::Forward { return self.forward(); }
+        let Some((key, a)) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.action.clone().unwrap())) else { return };
+        let m = w.mods();
+        self.ui.stop();
+        match (b, &a) {
+            (Button::Left, Act::Field(f)) => {
+                let f = *f;
+                self.focus(Some(f));
+                let to = self.byte_under(f, x);
+                if let Some(e) = self.edit(f) {
+                    if clicks == 2 { e.go(to, false); let a = if to == 0 { 0 } else { e.step(false, true) }; let z = e.step(true, true); e.set_selection(a, z); } else if clicks > 2 { let n = e.text.len(); e.set_selection(0, n); } else { e.go(to, m.shift); }
+                }
+                self.ui.held = Held::Text(f);
+            }
+            (Button::Left, Act::File(i)) => {
+                self.focus(None);
+                let Some(p) = self.path_of(*i) else { return };
+                // Pressing one of several keeps them all, in case they're dragged.
+                let wait = self.tab().selected.contains(&p);
+                if !wait { self.click(&p, m.ctrl, m.shift); }
+                self.ui.held = Held::File(*i, x, y, wait);
+            }
+            (Button::Left, Act::Area) => {
+                self.focus(None);
+                self.band_base = if m.ctrl || m.shift { self.tab().selected.clone() } else { Default::default() };
+                self.tab_mut().selected = self.band_base.clone();
+                let c = self.in_files(x, y);
+                self.band = Some([c.0, c.1, c.0, c.1]);
+                self.ui.held = Held::Band;
+            }
+            (Button::Left, Act::Bar) => { let (top, h) = view::bar_place(&self.ui); let y = y - self.ui.area[1]; let grab = if y >= top && y <= top + h { y - top } else { h / 2.0 }; self.ui.held = Held::Bar(grab); self.motion(x, y + self.ui.area[1], w); }
+            (Button::Left, _) => self.ui.held = Held::On(key),
+            (Button::Middle, Act::Place(p)) => { let t = p.target.clone(); self.open_place(&t, true); }
+            (Button::Middle, Act::Tab(i)) => { let i = *i; self.close_tab(i, w); }
+            (Button::Middle, Act::File(i)) => { let e = self.shown().nth(*i).cloned(); if let Some(e) = e && e.is_dir && matches!(self.tab().loc, Loc::Dir(_)) { let c = self.cur; self.open_tab(Loc::Dir(e.path)); self.switch(c); } }
+            (Button::Right, Act::File(i)) => {
+                let Some(p) = self.path_of(*i) else { return };
+                self.focus(None);
+                if !self.tab().selected.contains(&p) { self.click(&p, false, false); }
+                self.menu = Some(Menu::new(x, y, menu::files(self)));
+            }
+            (Button::Right, Act::Area) => { self.focus(None); self.background_menu(x, y, w); }
+            (Button::Right, Act::Side) => self.menu = Some(Menu::new(x, y, menu::sidebar(self))),
+            (Button::Right, Act::Place(p)) => { let v = menu::place(p); self.menu = Some(Menu::new(x, y, v)); }
+            (Button::Right, Act::CloseMenu) => self.menu = None,
+            _ => {}
+        }
+    }
+
+    fn up_at(&mut self, x: f32, y: f32, w: &mut Window, clicks: u32) {
+        match std::mem::take(&mut self.ui.held) {
+            Held::On(k) => if let Some(a) = self.ui.hit(x, y).filter(|e| e.key == k).and_then(|e| e.action.clone()) { self.act(a, w); },
+            Held::File(i, _, _, wait) => {
+                let (m, Some(e)) = (w.mods(), self.shown().nth(i).cloned()) else { return };
+                if clicks == 2 && !m.ctrl && !m.shift { self.open(&e, false); } else if wait { self.click(&e.path, m.ctrl, m.shift); }
+            }
+            Held::Band => self.band = None,
+            _ => {}
+        }
+    }
+
+    fn byte_under(&mut self, f: Field, x: f32) -> usize {
+        let tree = std::mem::replace(&mut self.ui.tree, el());
+        let r = self.edit(f).and_then(|e| tree.find(&|t| t.field.is_some() && matches!(t.action, Some(Act::Field(g)) if g == f)).map(|t| t.byte_at(e, x))).unwrap_or(0);
+        self.ui.tree = tree;
+        r
+    }
+    fn in_files(&self, x: f32, y: f32) -> (f32, f32) { (x - self.ui.area[0], y - self.ui.area[1] + self.ui.scroll) }
+
+    fn motion(&mut self, x: f32, y: f32, w: &mut Window) {
+        self.ui.at = Some((x, y));
+        match self.ui.held {
+            Held::File(i, a, b, _) if (x - a).hypot(y - b) > 6.0 => {
+                self.ui.held = Held::None;
+                if !self.tab().loc.real() { return; }
+                if let Some(p) = self.path_of(i) && !self.tab().selected.contains(&p) { self.click(&p, false, false); }
+                let v = self.chosen_paths();
+                let uris: String = v.iter().map(|p| bowu_core::to_uri(p) + "\r\n").collect();
+                let text = v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+                self.ui.dragged = v;
+                w.drag(vec![("text/uri-list".into(), uris.into_bytes()), ("text/plain;charset=utf-8".into(), text.into_bytes())]);
+                w.redraw();
+            }
+            Held::Band => {
+                let c = self.in_files(x, y);
+                if let Some(b) = &mut self.band { (b[2], b[3]) = c; }
+                let Some(b) = self.band else { return };
+                let mut sel = self.band_base.clone();
+                sel.extend(self.shown().enumerate().filter(|(i, _)| self.ui.grid.touches(*i, b)).map(|(_, e)| e.path.clone()));
+                self.tab_mut().selected = sel;
+                self.ui.status = None;
+                w.redraw();
+            }
+            Held::Bar(grab) => {
+                let (_, h) = view::bar_place(&self.ui);
+                self.ui.scroll = ((y - self.ui.area[1] - grab) / (self.ui.area[3] - h).max(1.0)).clamp(0.0, 1.0) * self.ui.most();
+                w.redraw();
+            }
+            Held::Text(f) => { let to = self.byte_under(f, x); if let Some(e) = self.edit(f) { e.go(to, true); } w.redraw(); }
+            _ => {
+                let (key, act) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.action.clone())).unwrap_or_default();
+                w.set_cursor(if matches!(act, Some(Act::Field(_))) { Cursor::Text } else { Cursor::Default });
+                if key == self.ui.hot { return; }
+                self.ui.hot = key;
+                if let Some(Act::Item(true, i)) = act && let Some(m) = &mut self.menu { m.sub = matches!(m.items.get(i), Some(Item::Sub { .. })).then_some(i); }
+                w.redraw();
+            }
+        }
+    }
+
+    fn wheel(&mut self, dy: f32, wheel: bool, end: bool, w: &mut Window) {
+        let Some((x, y)) = self.ui.at else { return };
+        let modal = self.menu.is_some() || self.dialog.is_some();
+        let on = self.ui.tree.hit(x, y, &|e| e.scroll.is_some() || (!modal && e.key == "files")).map(|e| (e.key.clone(), e.scroll));
+        let Some((key, at)) = on else { return };
+        if w.mods().ctrl && !modal { if wheel && dy != 0.0 { self.zoom(if dy < 0.0 { 1 } else { -1 }); w.redraw(); } return; }
+        if let Some(at) = at { self.ui.scrolls.insert(key, at + dy * if wheel { 4.0 } else { 1.0 }); return w.redraw(); }
+        let (now, most) = (Instant::now(), self.ui.most());
+        if wheel { let from = self.ui.target.unwrap_or(self.ui.scroll); self.ui.speed = 0.0; self.ui.target = Some((from + dy * 6.0).clamp(0.0, most)); }
+        else if end { if self.ui.speed.abs() < 80.0 || self.ui.moved.is_none_or(|t| t.elapsed() > Duration::from_millis(60)) { self.ui.speed = 0.0; } }
+        else {
+            let dt = self.ui.moved.map_or(1.0, |t| (now - t).as_secs_f32()).clamp(0.002, 1.0);
+            self.ui.target = None;
+            self.ui.tick = None;
+            self.ui.speed = self.ui.speed * 0.6 + dy / dt * 0.4;
+            self.ui.scroll = (self.ui.scroll + dy).clamp(0.0, most);
+            self.ui.moved = Some(now);
+            return w.redraw();
+        }
+        self.ui.moved = None;
+        if self.ui.tick.is_none() { self.ui.tick = Some(now); }
+        w.redraw();
+    }
+
+    /// Moves the files along. True while there's more to do.
+    fn glide(&mut self) -> bool {
+        let (Some(t), most) = (self.ui.tick, self.ui.most()) else { return false };
+        // The first step comes after any pause, and shouldn't jump.
+        let dt = t.elapsed().as_secs_f32().clamp(0.003, 0.02);
+        self.ui.tick = Some(Instant::now());
+        let u = &mut self.ui;
+        let more = if let Some(to) = u.target { let to = to.min(most); u.scroll += (to - u.scroll) * (1.0 - (-dt * 18.0).exp()); if (to - u.scroll).abs() < 0.4 { u.scroll = to; false } else { true } }
+            else { u.scroll += u.speed * dt; u.speed *= (-dt * 3.5).exp(); u.speed.abs() > 25.0 && u.scroll > 0.0 && u.scroll < most };
+        u.scroll = u.scroll.clamp(0.0, most);
+        if !more { u.stop(); }
+        more
+    }
+
+    fn over(&mut self, x: f32, y: f32, w: &mut Window) {
+        self.ui.over_own = w.is_dragging();
+        let on = match self.ui.hit(x, y).and_then(|e| e.action.clone()) {
+            Some(Act::File(i)) => match self.shown().nth(i) { Some(e) if e.is_dir && !(self.ui.over_own && self.ui.dragged.contains(&e.path)) => Some(e.path.clone()), _ => self.dir() },
+            Some(Act::Area) => self.dir(),
+            Some(Act::Place(Place { target: Target::Dir(d), .. })) => Some(d),
+            _ => None,
+        };
+        let on = on.filter(|_| self.dialog.is_none() && self.menu.is_none());
+        if on == self.drop_on { return; }
+        w.set_drop_move(self.ui.over_own && !w.mods().ctrl && on.as_ref().is_some_and(|d| crate::state::same_disk(&self.ui.dragged, d)));
+        self.drop_on = on;
+        w.redraw();
+    }
+}
+
+impl Program for App {
+    fn event(&mut self, e: Event, w: &mut Window) {
+        if !matches!(e, Event::Motion(..) | Event::Scroll { .. } | Event::DragOver(..)) { self.ui.status = None; }
+        match e {
+            Event::Wake | Event::Timer => { if self.poll(w) { w.redraw(); } return; }
+            Event::Motion(x, y) => return self.motion(x, y, w),
+            Event::Scroll { dy, wheel, end, .. } => return self.wheel(dy, wheel, end, w),
+            Event::DragOver(x, y) => return self.over(x, y, w),
+            Event::Leave => { self.ui.at = None; self.ui.hot.clear(); w.set_cursor(Cursor::Default); }
+            Event::Mods(m) => self.shift = m.shift,
+            Event::Focus(_) => {}
+            Event::Down { button, x, y, clicks } => { self.ui.at = Some((x, y)); self.down(button, x, y, clicks, w); }
+            Event::Up { button: Button::Left, x, y } => { let n = w.clicks(); self.up_at(x, y, w, n); }
+            Event::Up { .. } => return,
+            Event::Key(k) => { if self.focused().is_none_or(|f| !self.edit_key(f, &k, w)) { keys::on_key(self, &k, w); } }
+            Event::Preedit(t) => if let Some(e) = self.focused().and_then(|f| self.edit(f)) { if e.preedit == t { return; } e.preedit = t; },
+            Event::Commit(t) => match self.focused() { Some(f) => { if let Some(e) = self.edit(f) { e.insert(&t); } self.typed_in(f); } None => if self.dialog.is_none() && self.menu.is_none() { self.type_ahead(&t); } },
+            Event::Erase(a, b) => if let Some(f) = self.focused() { if let Some(e) = self.edit(f) { let c = e.sel.1; e.set_selection(c.saturating_sub(a), c + b); e.insert(""); } self.typed_in(f); },
+            Event::Data(id, d) => if let Some(t) = self.pasted(id, d) && let Some(f) = self.focused() { if let Some(e) = self.edit(f) { e.insert(t.trim_end_matches('\n')); } self.typed_in(f); },
+            Event::DragLeave => self.drop_on = None,
+            Event::Dropped { uris, .. } => {
+                let v: Vec<PathBuf> = uris.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect();
+                // It goes to what was lit last.
+                if let Some(d) = self.drop_on.take() && !v.is_empty() && !v.contains(&d) { self.dropped(&v, d, w); }
+            }
+            Event::DragEnd => {}
+            Event::Close => {
+                if self.jobs.is_empty() { self.save_tabs(); w.close(); return; }
+                self.dialog = Some(Dialog::Message("还有文件操作没完成".into(), "现在关闭会中断它。请等它完成，或者先在状态栏取消。".into()));
+            }
+        }
+        // Whatever was started may already be done, or want a timer.
+        self.poll(w);
+        w.redraw();
+    }
+
+    fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
+        self.scale.set(k);
+        self.frame += 1;
+        if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
+        if self.glide() { w.redraw(); }
+        let (pw, ph) = (size.0 / k, size.1 / k);
+        let mut tree = view::view(self, p, pw, ph);
+        if self.frame == 1 { self.await_icons(Duration::from_millis(40)); tree = view::view(self, p, pw, ph); }
+        tree.layout(p, k, [0.0, 0.0, pw, ph]);
+        fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
+        self.ui.scrolls.clear();
+        keep(&tree, &mut self.ui.scrolls);
+        // Things may have moved under a pointer that didn't.
+        if let Some((x, y)) = self.ui.at && matches!(self.ui.held, Held::None) { self.ui.hot = tree.hit(x, y, &|e| e.action.is_some()).map(|e| e.key.clone()).unwrap_or_default(); }
+        tree.paint(p, k, &self.ui.hot, matches!(self.ui.held, Held::On(_)));
+        w.set_ime(tree.find(&|e| e.field.as_ref().is_some_and(|f| f.focused && !f.secret)).and_then(|e| e.field.as_ref()).map(|f| f.caret));
+        self.ui.tree = tree;
+        self.trim_pictures(12 << 20);
+    }
+
+    fn idle(&mut self) { self.trim_pictures(0); bowu_core::memory::release(); }
+}

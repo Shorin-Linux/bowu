@@ -8,7 +8,7 @@ use bowu_core::list::{Entry, SortBy};
 use bowu_core::ops::Kind;
 use bowu_core::places::{self, Place, Target};
 use bowu_core::{archive, custom};
-use rune::{TextEdit, Tx};
+use bowu_ui::{edit::TextEdit, window::Window as Tx};
 
 use crate::state::{App, Dialog, Loc};
 
@@ -231,7 +231,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Tool(Tool::CopyPath) => {
             let v = s.chosen_paths();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
-            tx.copy(v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
+            tx.copy_text(&v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
             s.note("已复制路径");
         }
         Cmd::Tool(t) => s.tool(t),
@@ -246,7 +246,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         }
         Cmd::Actions => s.dialog = Some(Dialog::Actions),
         Cmd::MoveBookmark(u, down) => { let r = places::move_bookmark(&u, down).map_err(|e| e.to_string()); s.report(r); }
-        Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(label.as_str()); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }
+        Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(&label); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }
         Cmd::Bookmark(p) => { let r = places::add_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }
         Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }
         Cmd::Place(t, tab) => s.open_place(&t, tab),

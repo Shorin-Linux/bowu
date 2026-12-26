@@ -1,4 +1,4 @@
-use rune::{Key, KeyEvent, TextEdit, Tx};
+use bowu_ui::{edit::TextEdit, keys::Key, window::Window as Tx};
 
 use crate::menu::{Cmd, run};
 use crate::state::{App, Dialog, Loc};
@@ -10,9 +10,9 @@ pub fn start_search(s: &mut App) {
 }
 pub fn stop_search(s: &mut App) { if s.tab_mut().search.take().is_some() { s.load(false); } }
 
-pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
     if s.dialog.is_some() {
-        match ev.key {
+        match key {
             Key::Escape => s.cancel(),
             // Choosing for the user would be wrong where the buttons differ this much.
             Key::Enter if !matches!(s.dialog, Some(Dialog::Conflict { .. } | Dialog::OpenWith { .. } | Dialog::Actions)) => s.confirm(),
@@ -21,11 +21,11 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if s.menu.is_some() {
-        if ev.key == Key::Escape { s.menu = None; return true; }
+        if *key == Key::Escape { s.menu = None; return true; }
         return false;
     }
-    let (m, cols) = (ev.mods, if s.prefs.list { 1 } else { s.cols.get().max(1) as isize });
-    match &ev.key {
+    let (m, cols) = (tx.mods(), if s.prefs.list { 1 } else { s.cols.get().max(1) as isize });
+    match key {
         Key::Command(c) => {
             let cmd = match (c, m.shift) {
                 ('c', false) => Cmd::Copy, ('x', false) => Cmd::Cut, ('a', false) => Cmd::SelectAll, ('i', true) => Cmd::Invert,
@@ -38,7 +38,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 ('1', _) => { s.set_prefs(|p| p.list = false); return true; }
                 ('2', _) => { s.set_prefs(|p| p.list = true); return true; }
                 ('w', false) => { let i = s.cur; s.close_tab(i, tx); return true; }
-                ('q', false) => { s.save_tabs(); tx.close_window(); return true; }
+                ('q', false) => { s.save_tabs(); tx.close(); return true; }
                 ('f', false) => { start_search(s); return true; }
                 ('l', false) => { focus_path(s); return true; }
                 _ => return false,
@@ -51,8 +51,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Home if m.alt => s.go(Loc::Dir(bowu_core::home())),
         Key::Enter if m.alt => run(s, Cmd::Properties, tx),
         Key::Down if m.alt => s.open_chosen(false),
-        Key::BrowserBack => s.back(),
-        Key::BrowserForward => s.forward(),
+        Key::Back => s.back(),
+        Key::Forward => s.forward(),
         Key::Left if !s.prefs.list => s.move_cursor(-1, m.shift, tx),
         Key::Right if !s.prefs.list => s.move_cursor(1, m.shift, tx),
         Key::Up => s.move_cursor(-cols, m.shift, tx),
@@ -71,15 +71,15 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Function(5) => run(s, Cmd::Reload, tx),
         Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else { s.tab_mut().selected.clear() } }
         Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() { s.tab_mut().selected.clear(); run(s, Cmd::Tool(bowu_core::actions::Tool::Terminal), tx); },
-        Key::Text(t) if m.cmd && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
-        Key::Text(t) if !m.alt && !m.cmd && !t.trim().is_empty() => s.type_ahead(t, tx),
+        Key::Text(t) if m.ctrl && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
+        Key::Text(t) if !m.alt && !m.ctrl && !t.trim().is_empty() => s.type_ahead(t),
         _ => return false,
     }
     true
 }
 
 pub fn focus_path(s: &mut App) {
-    s.path = TextEdit::new(s.tab().loc.text());
+    s.path = TextEdit::new(&s.tab().loc.text());
     let n = s.path.text.len();
     s.path.set_selection(0, n);
     s.path.focused = true;
