@@ -1,7 +1,7 @@
-"""Compares mifm and Thunar on launch, big folders and memory. Opens windows in the normal session.
+"""Compares bowu and Thunar on launch, big folders and memory. Opens windows in the normal session.
 "settled" is when the process last used CPU, watched until 0.6 s pass without any."""
 import subprocess as s, json, time, threading, os, statistics as st
-if s.run(["pgrep","-xi","thunar|mifm"],capture_output=True).returncode==0: raise SystemExit("a file manager is already running")
+if s.run(["pgrep","-xi","thunar|bowu"],capture_output=True).returncode==0: raise SystemExit("a file manager is already running")
 seen={}
 p=s.Popen(["niri","msg","-j","event-stream"],stdout=s.PIPE,text=True)
 def rd():
@@ -9,18 +9,18 @@ def rd():
         n=time.time(); w=json.loads(l).get("WindowOpenedOrChanged")
         if w: seen.setdefault(w["window"]["pid"],n)
 threading.Thread(target=rd,daemon=True).start(); time.sleep(.5)
-exe=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+"/target/release/mifm"
+exe=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+"/target/release/bowu"
 def cpu(pid):
     # The whole process, threads that have ended too. Counts in 10 ms steps.
     f=open(f"/proc/{pid}/stat").read().rsplit(")",1)[1].split()
     return (int(f[11])+int(f[12]))*1000/os.sysconf("SC_CLK_TCK")
 def pss(pid): return next(int(l.split()[1]) for l in open(f"/proc/{pid}/smaps_rollup") if l.startswith("Pss:"))/1024
-b=os.path.expanduser("~/.cache/mifm-bench/")
+b=os.path.expanduser("~/.cache/bowu-bench/")
 for d,runs in (("/usr/share",7),(b+"d1000",4),(b+"d10000",4),(b+"d50000",3)):
     res={}
     for i in range(runs):
-        for k,c in (("thunar","thunar"),("mifm",exe)):
-            env=dict(os.environ, **({"XDG_CONFIG_HOME":"/tmp/bcfg"} if k=="mifm" else {}))
+        for k,c in (("thunar","thunar"),("bowu",exe)):
+            env=dict(os.environ, **({"XDG_CONFIG_HOME":"/tmp/bcfg"} if k=="bowu" else {}))
             t=time.time(); q=s.Popen([c,d],stdout=s.DEVNULL,stderr=s.DEVNULL,env=env)
             last,at=0,t
             while time.time()-t<60:

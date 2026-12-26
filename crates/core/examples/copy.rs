@@ -1,5 +1,5 @@
 //! Times a copy, for comparing with cp: `copy FROM TO_DIR`.
-use mifm_core::ops::{Conflict, Kind, Progress, transfer};
+use bowu_core::ops::{Conflict, Kind, Progress, transfer};
 fn main() {
     let a: Vec<std::path::PathBuf> = std::env::args_os().skip(1).map(Into::into).collect();
     let t = std::time::Instant::now();

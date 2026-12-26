@@ -23,7 +23,7 @@ pub struct Action {
 
 pub const TYPES: [(&str, &str); 6] = [("directories", "文件夹"), ("audio-files", "音频"), ("image-files", "图片"), ("text-files", "文本"), ("video-files", "视频"), ("other-files", "其他文件")];
 
-fn file() -> PathBuf { crate::config_dir().join("mifm/actions.xml") }
+fn file() -> PathBuf { crate::config_dir().join("bowu/actions.xml") }
 
 /// Ours, or Thunar's until something is changed here.
 pub fn load() -> Vec<Action> {

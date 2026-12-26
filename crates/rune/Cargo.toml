@@ -1,10 +1,10 @@
 [package]
-name = "mifm"
+name = "bowu"
 version.workspace = true
 edition.workspace = true
 
 [dependencies]
 jiff = "1.1.1"
 md5 = "0.8.1"
-mifm-core = { path = "../core" }
+bowu-core = { path = "../core" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "fe9b5cfd5409a32d66958d3ecad4645197ae2c75" }

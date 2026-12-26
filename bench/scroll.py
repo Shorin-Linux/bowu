@@ -1,7 +1,7 @@
-"""Scrolls a folder for 5 s through niri's agent seat and reports frames, CPU and GPU, for mifm and Thunar.
+"""Scrolls a folder for 5 s through niri's agent seat and reports frames, CPU and GPU, for bowu and Thunar.
 Frames are the main surface's wl_surface.commit calls, from WAYLAND_DEBUG. The seat pauses between scrolls, so gaps over 150 ms are left out."""
 import subprocess as s, os, sys, re, time, json, glob, threading, collections
-exe=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+"/target/release/mifm"
+exe=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+"/target/release/bowu"
 SECS=5
 def gpu(pid):
     r={}
@@ -14,7 +14,7 @@ def cpu(pid): return sum(map(int,open(f"/proc/{pid}/stat").read().rsplit(")",1)[
 def pss(pid): return next(int(l.split()[1]) for l in open(f"/proc/{pid}/smaps_rollup") if l.startswith("Pss:"))/1024
 def run(name,cmd,d):
     log=f"/tmp/wl-{name}.log"
-    s.run(["niri","msg","agent","launch","--","sh","-c",f"echo $$ >/tmp/bench.pid; WAYLAND_DEBUG=1 XDG_CONFIG_HOME={'/tmp/bcfg' if name=='mifm' else os.path.expanduser('~/.config')} exec {cmd} '{d}' 2>{log}"],stdout=s.DEVNULL)
+    s.run(["niri","msg","agent","launch","--","sh","-c",f"echo $$ >/tmp/bench.pid; WAYLAND_DEBUG=1 XDG_CONFIG_HOME={'/tmp/bcfg' if name=='bowu' else os.path.expanduser('~/.config')} exec {cmd} '{d}' 2>{log}"],stdout=s.DEVNULL)
     pid=int(open("/tmp/bench.pid").read()); time.sleep(4)
     wid=str(max(w["id"] for w in json.loads(s.check_output(["niri","msg","-j","windows"])) if w["pid"]==pid))
     size=os.path.getsize(log); c,g,t=cpu(pid),gpu(pid),time.time()
@@ -32,4 +32,4 @@ def run(name,cmd,d):
     print(f"{os.path.basename(d):7} {name:7} {len(v):5} frames  frame ms p50 {q(.5):5.1f} p95 {q(.95):5.1f} p99 {q(.99):5.1f} max {gap[-1]:6.1f}  cpu {(c2-c)/dt/10:4.0f}%  gpu {(g2.get('engine-gfx',0)-g.get('engine-gfx',0))/dt/1e7:4.1f}%  vram {g2.get('resident-vram',0)/1024:3.0f} MiB  pss {m:4.0f} MiB",flush=True)
     os.kill(pid,15); time.sleep(.5)
 for d in sys.argv[1:]:
-    for n,c in (("thunar","thunar"),("mifm",exe)): run(n,c,os.path.expanduser(d))
+    for n,c in (("thunar","thunar"),("bowu",exe)): run(n,c,os.path.expanduser(d))

@@ -7,14 +7,14 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use mifm_core::apps::{self, App as Program};
-use mifm_core::list::{self, Entry, SortBy};
-use mifm_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
-use mifm_core::places::{self, Place, Target};
-use mifm_core::theme::{self, Theme};
-use mifm_core::remote::{self, Failed, Opened};
-use mifm_core::actions::{self, Tool};
-use mifm_core::{archive, custom, thumbs, watch::Watcher};
+use bowu_core::apps::{self, App as Program};
+use bowu_core::list::{self, Entry, SortBy};
+use bowu_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
+use bowu_core::places::{self, Place, Target};
+use bowu_core::theme::{self, Theme};
+use bowu_core::remote::{self, Failed, Opened};
+use bowu_core::actions::{self, Tool};
+use bowu_core::{archive, custom, thumbs, watch::Watcher};
 use rune::{ClipboardOffer, Image, ImageCache, TextEdit, Tx, Waker};
 
 use crate::menu::Menu;
@@ -147,8 +147,8 @@ pub struct App {
     pub apps: Arc<Vec<Program>>,
     pub menu: Option<Menu>,
     pub dialog: Option<Dialog>,
-    /// None when MIFM_KEEP is set, to compare.
-    idle: Option<mifm_core::memory::Idle>,
+    /// None when BOWU_KEEP is set, to compare.
+    idle: Option<bowu_core::memory::Idle>,
     pub jobs: Vec<Job>,
     /// Whether the list of running jobs is open.
     pub jobs_open: bool,
@@ -194,7 +194,7 @@ impl App {
         let waker: Arc<OnceLock<Waker>> = Arc::default();
         let (w, t) = (waker.clone(), tx.clone());
         let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); wake(&w); });
-        let config = mifm_core::config_dir();
+        let config = bowu_core::config_dir();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let w = waker.clone();
         let loaded = Arc::<AtomicBool>::default();
@@ -202,7 +202,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, theme: theme::load(), prefs: Prefs::load(),
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, idle: std::env::var_os("MIFM_KEEP").is_none().then(|| mifm_core::memory::Idle::start(Duration::from_secs(2))), jobs: vec![], jobs_open: false,
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, dialog: None, idle: std::env::var_os("BOWU_KEEP").is_none().then(|| bowu_core::memory::Idle::start(Duration::from_secs(2))), jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, dragging: false, band: None, band_base: HashSet::new(),
             scroll: Rc::default(), cols: Cell::new(1), scale: Cell::new(1.0),
             images: ImageCache::new(Arc::new(move || { l.store(true, Relaxed); wake(&w); })), loaded, icons: RefCell::default(), thumbs: RefCell::default(),
@@ -212,8 +212,8 @@ impl App {
         let dir = match &arg {
             Some(a) if a.to_str().is_some_and(|a| a.starts_with("trash:")) => None,
             Some(a) if a.to_str().is_some_and(|a| a.starts_with("recent:")) => { s.open_tab(Loc::Recent); return s; }
-            Some(a) => Some(a.to_str().and_then(mifm_core::from_uri).unwrap_or_else(|| a.into())),
-            None => Some(mifm_core::home()),
+            Some(a) => Some(a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| a.into())),
+            None => Some(bowu_core::home()),
         };
         let mut reveal = vec![];
         let loc = dir.map_or(Loc::Trash, |d| {
@@ -233,7 +233,7 @@ impl App {
         let mut front = 0;
         for l in text.lines() {
             let (on, u) = l.strip_prefix('*').map_or((false, l), |u| (true, u));
-            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match mifm_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") => Loc::Net(u.into()), _ => continue } };
+            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match bowu_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") => Loc::Net(u.into()), _ => continue } };
             if on { front = self.tabs.len(); }
             let t = self.new_tab(loc);
             self.tabs.push(t);
@@ -244,7 +244,7 @@ impl App {
     }
 
     pub fn save_tabs(&self) {
-        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => mifm_core::to_uri(p), l => l.text() })).collect();
+        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => bowu_core::to_uri(p), l => l.text() })).collect();
         std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
     }
 
@@ -346,7 +346,7 @@ impl App {
         if fresh {
             let old = self.tab_mut().watch.take();
             self.unwatch(old);
-            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) | Loc::Recent => None, Loc::Trash => self.watcher.add(&mifm_core::data_dir().join("Trash/files")) };
+            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) | Loc::Recent => None, Loc::Trash => self.watcher.add(&bowu_core::data_dir().join("Trash/files")) };
             let t = self.tab_mut();
             t.watch = wd;
             (t.entries, t.shown, t.search, t.error) = (vec![], vec![], None, None);
@@ -365,7 +365,7 @@ impl App {
         let (id, loc) = (t.id, t.loc.clone());
         if fresh { self.drop_thumb_queue(); }
         self.spawn(move || {
-            let free = if let Loc::Dir(p) = &loc { mifm_core::free_space(p) } else { None };
+            let free = if let Loc::Dir(p) = &loc { bowu_core::free_space(p) } else { None };
             let r = match loc {
                 Loc::Net(u) => remote::list(&u).map(|v| (v, vec![])),
                 Loc::Dir(p) => list::list(&p).map(|v| (v, vec![])).map_err(|e| e.to_string()),
@@ -545,7 +545,7 @@ impl App {
 
     pub fn eject(&mut self, device: String, mount: &Path) {
         for i in 0..self.tabs.len() {
-            if matches!(&self.tabs[i].loc, Loc::Dir(p) if p.starts_with(mount)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(mifm_core::home())); self.switch(cur); }
+            if matches!(&self.tabs[i].loc, Loc::Dir(p) if p.starts_with(mount)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(bowu_core::home())); self.switch(cur); }
         }
         self.spawn(move || Some(match places::unmount(&device) { Ok(()) => Msg::Plugged, Err(e) => Msg::Error("卸载失败".into(), e) }));
     }
@@ -555,8 +555,8 @@ impl App {
         let s = self.path.text.trim().to_owned();
         if s.starts_with("trash:") { self.go(Loc::Trash); return; }
         if s.starts_with("recent:") { self.go(Loc::Recent); return; }
-        let p = mifm_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
-            Some(r) if r.is_empty() || r.starts_with('/') => mifm_core::home().join(r.trim_start_matches('/')),
+        let p = bowu_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
+            Some(r) if r.is_empty() || r.starts_with('/') => bowu_core::home().join(r.trim_start_matches('/')),
             _ => PathBuf::from(&s),
         });
         if s.contains("://") && !s.starts_with("file:") { self.open_place(&Target::Remote(s), false); }
@@ -570,7 +570,7 @@ impl App {
     pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
         let v = self.chosen_paths();
         if v.is_empty() || !self.tab().loc.real() { return; }
-        let uris: Vec<String> = v.iter().map(|p| mifm_core::to_uri(p)).collect();
+        let uris: Vec<String> = v.iter().map(|p| bowu_core::to_uri(p)).collect();
         let text: Vec<String> = v.iter().map(|p| p.display().to_string()).collect();
         tx.copy_formats(ClipboardOffer::new()
             .mime("x-special/gnome-copied-files", format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n")).into_bytes())
@@ -595,7 +595,7 @@ impl App {
             None => tx.read_clipboard_format("x-special/gnome-copied-files", move |s: &mut App, data, _| if let Some(d) = data { s.link_uris(&String::from_utf8_lossy(&d), dir); }),
         });
     }
-    fn link_uris(&mut self, s: &str, dir: PathBuf) { self.transfer(Kind::Link, s.lines().filter_map(|l| mifm_core::from_uri(l.trim())).collect(), dir); }
+    fn link_uris(&mut self, s: &str, dir: PathBuf) { self.transfer(Kind::Link, s.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect(), dir); }
 
     /// Saves a copied picture as a file.
     pub fn paste_image(&mut self, dir: PathBuf, tx: &mut Tx) {
@@ -622,7 +622,7 @@ impl App {
 
     fn paste_uris(&mut self, s: &str, dir: PathBuf) {
         let kind = if s.lines().next() == Some("cut") { Kind::Move } else { Kind::Copy };
-        let v: Vec<PathBuf> = s.lines().filter_map(|l| mifm_core::from_uri(l.trim())).collect();
+        let v: Vec<PathBuf> = s.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect();
         if kind == Kind::Move { self.cut.clear(); }
         self.transfer(kind, v, dir);
     }
@@ -1000,7 +1000,7 @@ impl App {
                 return self.images.svg(format!("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'><path d='{d}' fill='none' stroke='#fff' stroke-width='{width}' stroke-linecap='round' stroke-linejoin='round'/></svg>").into_bytes(), size, scale);
             }
             // Papirus pads its 24 px symbols, and at a fractional scale the lookup would pick those.
-            let small = names[0].ends_with("-symbolic").then(|| std::iter::once(mifm_core::data_dir()).chain(mifm_core::data_dirs())
+            let small = names[0].ends_with("-symbolic").then(|| std::iter::once(bowu_core::data_dir()).chain(bowu_core::data_dirs())
                 .map(|d| d.join("icons").join(&self.theme.icon_theme).join("symbolic/16").join(names[0]).with_added_extension("svg")).find(|f| f.exists())).flatten();
             match small { Some(f) => self.images.file_scaled(f, size, scale), None => self.images.themed_icon(names, Some(&self.theme.icon_theme), size, scale) }
         }).clone()
@@ -1011,7 +1011,7 @@ impl App {
             let own = self.special.iter().find(|d| d.0 == e.path).map(|d| d.1);
             return self.icon(&own.into_iter().chain(["folder", "inode-directory"]).collect::<Vec<_>>(), size);
         }
-        let names = mifm_core::mime::icons(e.mime, e.mode & 0o111 != 0);
+        let names = bowu_core::mime::icons(e.mime, e.mode & 0o111 != 0);
         self.icon(&names.iter().map(String::as_str).collect::<Vec<_>>(), size)
     }
 
@@ -1202,13 +1202,13 @@ pub fn batch_names(paths: &[PathBuf], find: &str, with: &str) -> Vec<String> {
     }).collect()
 }
 
-fn tabs_file() -> PathBuf { mifm_core::config_dir().join("mifm/tabs") }
+fn tabs_file() -> PathBuf { bowu_core::config_dir().join("bowu/tabs") }
 
 /// A preview file, or the picture itself when it's small or nothing can make one.
 fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, mime: &str) -> Option<PathBuf> {
     let image = mime.starts_with("image/");
     if image && p.metadata().is_ok_and(|m| m.len() < 200 << 10) { return Some(p.to_owned()); }
-    let name = format!("{:x}.png", md5::compute(mifm_core::to_uri(p)));
+    let name = format!("{:x}.png", md5::compute(bowu_core::to_uri(p)));
     thumbs::get(p, mime, modified, &name).or_else(|| image.then(|| p.to_owned()))
 }
 

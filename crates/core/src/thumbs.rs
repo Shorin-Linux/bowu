@@ -27,7 +27,7 @@ pub fn supported(mime: &str) -> bool { MAKERS.iter().any(|m| m.mimes.iter().any(
 pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str) -> Option<PathBuf> {
     let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
     let cache = crate::cache_dir();
-    let dir = cache.join("mifm/thumbnails");
+    let dir = cache.join("bowu/thumbnails");
     let f = dir.join(name);
     if let Some(f) = ["large", "x-large", "xx-large"].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([f.clone()]).find(|f| current(f)) { return Some(f); }
     std::fs::create_dir_all(&dir).ok()?;

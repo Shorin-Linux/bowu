@@ -1,4 +1,4 @@
-use mifm_core::list::SortBy;
+use bowu_core::list::SortBy;
 
 pub const ZOOM: [f32; 9] = [16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 256.0];
 
@@ -6,17 +6,17 @@ pub const ZOOM: [f32; 9] = [16.0, 24.0, 32.0, 48.0, 64.0, 96.0, 128.0, 192.0, 25
 pub struct Prefs { pub list: bool, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize }
 
 impl Prefs {
-    fn file() -> std::path::PathBuf { mifm_core::config_dir().join("mifm/config") }
+    fn file() -> std::path::PathBuf { bowu_core::config_dir().join("bowu/config") }
 
     pub fn load() -> Self {
         let mut p = Prefs { list: false, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0 };
-        let thunar = std::fs::read_to_string(mifm_core::config_dir().join("xfce4/xfconf/xfce-perchannel-xml/thunar.xml"));
+        let thunar = std::fs::read_to_string(bowu_core::config_dir().join("xfce4/xfconf/xfce-perchannel-xml/thunar.xml"));
         let own = std::fs::read_to_string(Self::file());
         // Until something is hidden or shown here, the sidebar has what Thunar's has.
         if own.as_ref().is_ok_and(|s| s.lines().any(|l| l.starts_with("hide"))) {}
         else if let Some(a) = thunar.as_ref().ok().and_then(|s| s.split_once("\"hidden-bookmarks\"")?.1.split("</property>").next()) {
             p.hide = a.split("value=\"").skip(1).filter_map(|v| v.split('"').next()).map(str::to_owned).collect();
-        } else { p.hide = vec!["computer:///".into(), "recent:///".into(), mifm_core::to_uri(&mifm_core::home())]; }
+        } else { p.hide = vec!["computer:///".into(), "recent:///".into(), bowu_core::to_uri(&bowu_core::home())]; }
         if let Ok(s) = own {
             for (k, v) in s.lines().filter_map(|l| l.split_once('=')) {
                 match k {
@@ -45,6 +45,6 @@ impl Prefs {
         let sort = match self.sort { SortBy::Name => "name", SortBy::Size => "size", SortBy::Type => "type", SortBy::Modified => "modified" };
         let s = format!("list={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\nformat={}\nhide=\n{}", self.list as u8, self.zoom, self.hidden as u8, self.desc as u8, self.format, self.hide.iter().map(|h| format!("hide={h}\n")).collect::<String>());
         let f = Self::file();
-        if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&f, s)) { eprintln!("mifm: {}: {e}", f.display()); }
+        if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&f, s)) { eprintln!("bowu: {}: {e}", f.display()); }
     }
 }

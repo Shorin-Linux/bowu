@@ -1,15 +1,15 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 
-use mifm_core::actions;
-use mifm_core::apps;
-use mifm_core::archive;
-use mifm_core::custom;
-use mifm_core::mime::describe;
-use mifm_core::list::{Entry, SortBy};
-use mifm_core::ops::Conflict;
-use mifm_core::places::{Place, Target};
-use mifm_core::theme::Rgba;
+use bowu_core::actions;
+use bowu_core::apps;
+use bowu_core::archive;
+use bowu_core::custom;
+use bowu_core::mime::describe;
+use bowu_core::list::{Entry, SortBy};
+use bowu_core::ops::Conflict;
+use bowu_core::places::{Place, Target};
+use bowu_core::theme::Rgba;
 use rune::{Align, Anim, Color, Cx, DragItem, El, Family, GrowthSpec, Image, Phase, PointerButton, PointerPress, ScrollSpec, SurfaceFit, TextEdit, TextStyle, Transition, Tx, col, el, row, spacer, text, text_input};
 
 use crate::keys;
@@ -83,7 +83,7 @@ fn toolbar(s: &App, l: &Look) -> El {
         .child(button(s, l, "back", "go-previous-symbolic", "后退", !t.back.is_empty(), |s, _| s.back()))
         .child(button(s, l, "forward", "go-next-symbolic", "前进", !t.forward.is_empty(), |s, _| s.forward()))
         .child(button(s, l, "up", "go-up-symbolic", "上一级", up, |s, _| s.up()))
-        .child(button(s, l, "home", "go-home-symbolic", "主目录", true, |s, _| s.go(Loc::Dir(mifm_core::home()))))
+        .child(button(s, l, "home", "go-home-symbolic", "主目录", true, |s, _| s.go(Loc::Dir(bowu_core::home()))))
         .child(el().w(4.0)).child(path);
     if let Some(q) = &t.search {
         bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).border(1.0, l.accent.alpha(0.5))
@@ -147,22 +147,22 @@ fn status(s: &App, l: &Look) -> El {
     let dirs = all.iter().filter(|e| e.is_dir).count();
     let (files, size) = (all.len() - dirs, all.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
     // Counting over the network would take ages.
-    let local = t.loc.real() && !all.iter().any(|e| mifm_core::remote::is_remote(&e.path));
+    let local = t.loc.real() && !all.iter().any(|e| bowu_core::remote::is_remote(&e.path));
     let mut p = vec![];
     if let Some(n) = s.said() { p.push(n.to_owned()); }
     if let ([e], false) = (&all[..], t.selected.is_empty()) { p.push(format!("“{}”", e.name)); 
-        if !e.is_dir { p.push(mifm_core::human_size(size)); }
-        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", mifm_core::human_size(b)))); }
+        if !e.is_dir { p.push(bowu_core::human_size(size)); }
+        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", bowu_core::human_size(b)))); }
         p.push(describe(e.mime).into());
     }
     else {
         if !t.selected.is_empty() { p.push("已选中".into()); }
         if dirs > 0 { p.push(format!("{dirs} 个文件夹")); }
-        if files > 0 { p.push(format!("{files} 个文件：{}", mifm_core::human_size(size))); }
-        if !t.selected.is_empty() && dirs > 0 && local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| format!("共 {}", mifm_core::human_size(b + size)))); }
+        if files > 0 { p.push(format!("{files} 个文件：{}", bowu_core::human_size(size))); }
+        if !t.selected.is_empty() && dirs > 0 && local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| format!("共 {}", bowu_core::human_size(b + size)))); }
         if all.is_empty() { p.push(if t.loading { "正在读取…" } else { "没有文件" }.into()); }
     }
-    if let Some(n) = t.free { p.push(format!("可用空间：{}", mifm_core::human_size(n))); }
+    if let Some(n) = t.free { p.push(format!("可用空间：{}", bowu_core::human_size(n))); }
     let mut r = row().h(30.0).w_full().pl(12.0).pr(12.0).gap(10.0).center_y().child(text(p.join("  |  ")).font(l.small).color(l.text.alpha(0.7)).grow(1.0).truncate());
     match &s.jobs[..] {
         [] => {}
@@ -356,7 +356,7 @@ fn list_row(s: &App, l: &Look, f: &Entry) -> El {
     let e = row().key(format!("file-{}", f.path.display())).w_full().h(LIST_ROW).pl(10.0).pr(8.0).center_y().fill(if on { l.selected } else { Color::TRANSPARENT }).hover(if on { l.selected } else { l.hover })
         .child(file_picture(s, f, 20.0).opacity(if s.cut.contains(&f.path) || f.hidden() { 0.5 } else { 1.0 }))
         .child(row().grow(1.0).min_w(0.0).px(8.0).child(text(name).font(l.font).color(l.text).grow(1.0).truncate_middle()))
-        .child(small(if f.is_dir { String::new() } else { mifm_core::human_size(f.size) }, 100.0)).child(small(describe(f.mime).into(), 170.0)).child(small(when(f.modified), 150.0));
+        .child(small(if f.is_dir { String::new() } else { bowu_core::human_size(f.size) }, 100.0)).child(small(describe(f.mime).into(), 170.0)).child(small(when(f.modified), 150.0));
     wire(e, f)
 }
 
@@ -521,7 +521,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
         }
         Dialog::Properties { entries, size, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k.to_owned()).font(l.font).color(l.dim).w(84.0)).child(text(v).font(l.font).color(l.text).grow(1.0).min_w(0.0).shrink().wrap_anywhere());
-            let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", mifm_core::human_size(b)) } else { format!("{}（{b} 字节）", mifm_core::human_size(b)) });
+            let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", bowu_core::human_size(b)) } else { format!("{}（{b} 字节）", bowu_core::human_size(b)) });
             let mut v = vec![];
             if let [e] = &entries[..] {
                 v.push(row().w_full().justify_center().child(file_picture(s, e, 64.0)));

@@ -48,7 +48,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Left if m.alt => s.back(),
         Key::Right if m.alt => s.forward(),
         Key::Up if m.alt => s.up(),
-        Key::Home if m.alt => s.go(Loc::Dir(mifm_core::home())),
+        Key::Home if m.alt => s.go(Loc::Dir(bowu_core::home())),
         Key::Enter if m.alt => run(s, Cmd::Properties, tx),
         Key::Down if m.alt => s.open_chosen(false),
         Key::BrowserBack => s.back(),
@@ -70,7 +70,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Key::Function(2) => s.rename_dialog(),
         Key::Function(5) => run(s, Cmd::Reload, tx),
         Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else { s.tab_mut().selected.clear() } }
-        Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() { s.tab_mut().selected.clear(); run(s, Cmd::Tool(mifm_core::actions::Tool::Terminal), tx); },
+        Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() { s.tab_mut().selected.clear(); run(s, Cmd::Tool(bowu_core::actions::Tool::Terminal), tx); },
         Key::Text(t) if m.cmd && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
         Key::Text(t) if !m.alt && !m.cmd && !t.trim().is_empty() => s.type_ahead(t, tx),
         _ => return false,

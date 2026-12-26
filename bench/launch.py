@@ -10,7 +10,7 @@ threading.Thread(target=rd,daemon=True).start();time.sleep(.5)
 B=os.path.dirname(os.path.dirname(os.path.abspath(__file__)))+"/target/release/"
 res={}
 for i in range(6):
-    for k,c in (("thunar","thunar"),("rune",B+"mifm")):
+    for k,c in (("thunar","thunar"),("rune",B+"bowu")):
         t=time.time();q=s.Popen([c,"/usr/share"],stdout=s.DEVNULL,stderr=s.DEVNULL)
         while q.pid not in seen and time.time()-t<10: time.sleep(.002)
         ms=(seen[q.pid]-t)*1e3 if q.pid in seen else None

@@ -10,15 +10,15 @@ use rune::{AppSpec, CloseResponse};
 use state::{App, Dialog};
 
 fn main() {
-    rune::set_app_id("mifm");
-    let trace = std::env::var_os("MIFM_TRACE").is_some();
+    rune::set_app_id("bowu");
+    let trace = std::env::var_os("BOWU_TRACE").is_some();
     let (began, age) = (rune::time::now(), rune::process_age().unwrap_or_default());
     let spec = AppSpec {
         setup: Some(App::setup),
         poll: Some(App::poll),
         on_key: Some(keys::on_key),
         min_size: Some((480.0, 320.0)),
-        ..AppSpec::new("mifm", (1000.0, 740.0), App::new, view::view)
+        ..AppSpec::new("bowu", (1000.0, 740.0), App::new, view::view)
     };
     rune::App::new(spec)
         .on_modifiers(|s: &mut App, m, _| s.shift = m.shift)

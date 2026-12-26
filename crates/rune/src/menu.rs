@@ -2,12 +2,12 @@
 
 use std::path::PathBuf;
 
-use mifm_core::actions::{self, Tool};
-use mifm_core::apps::{self, App as Program};
-use mifm_core::list::{Entry, SortBy};
-use mifm_core::ops::Kind;
-use mifm_core::places::{self, Place, Target};
-use mifm_core::{archive, custom};
+use bowu_core::actions::{self, Tool};
+use bowu_core::apps::{self, App as Program};
+use bowu_core::list::{Entry, SortBy};
+use bowu_core::ops::Kind;
+use bowu_core::places::{self, Place, Target};
+use bowu_core::{archive, custom};
 use rune::{TextEdit, Tx};
 
 use crate::state::{App, Dialog, Loc};
@@ -70,8 +70,8 @@ pub fn background(s: &App, clip: &[String]) -> Vec<Item> {
     };
     let mut templates = vec![item("空文件", "text-x-generic-symbolic", "", Cmd::NewFile(None))];
     if let Some((t, ..)) = s.special.iter().find(|d| d.1 == "folder-templates") {
-        let mut v = mifm_core::list::list(t).unwrap_or_default();
-        mifm_core::list::sort(&mut v, SortBy::Name, false);
+        let mut v = bowu_core::list::list(t).unwrap_or_default();
+        bowu_core::list::sort(&mut v, SortBy::Name, false);
         templates.extend(v.into_iter().filter(|e| !e.is_dir && !e.hidden()).map(|e| item(&e.name, "text-x-generic-symbolic", "", Cmd::NewFile(Some(e.path)))));
     }
     let mut v = vec![
@@ -214,7 +214,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::NewDir => s.new_dialog(None, true),
         Cmd::NewFile(t) => s.new_dialog(t, false),
         Cmd::Properties => { let v = s.chosen(); if v.is_empty() { run(s, Cmd::DirProperties, tx) } else { s.properties(v) } }
-        Cmd::DirProperties => if let Some(e) = s.dir().and_then(|d| mifm_core::list::Entry::read(d).ok()) { s.properties(vec![e]); },
+        Cmd::DirProperties => if let Some(e) = s.dir().and_then(|d| bowu_core::list::Entry::read(d).ok()) { s.properties(vec![e]); },
         Cmd::SelectAll => s.select_all(),
         Cmd::Invert => s.invert(),
         Cmd::SelectBy => s.select_dialog(),
@@ -240,7 +240,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Custom(a) => {
             let v = s.chosen_paths();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
-            let dir = s.dir().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(mifm_core::home);
+            let dir = s.dir().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(bowu_core::home);
             let r = a.run(&v, &dir);
             s.report(r);
         }
@@ -257,7 +257,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
 }
 
 fn window(s: &mut App, dir: Option<PathBuf>) {
-    let exe = std::env::current_exe().unwrap_or_else(|_| "mifm".into());
+    let exe = std::env::current_exe().unwrap_or_else(|_| "bowu".into());
     let dir = dir.unwrap_or_else(|| "trash:///".into());
     s.program(&exe.to_string_lossy(), &[dir.as_os_str()]);
 }

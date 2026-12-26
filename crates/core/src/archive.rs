@@ -214,6 +214,6 @@ mod tests {
         fs::write(d.join("坏.zip"), "not a zip").unwrap();
         let (made, e) = extract(&d.join("坏.zip"), false, None, &p);
         assert!(made.is_empty() && matches!(e, Some(Failed::Other(_))));
-        assert!(!fs::read_dir(d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".mifm")));
+        assert!(!fs::read_dir(d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".bowu")));
     }
 }
