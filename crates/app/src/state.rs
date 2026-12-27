@@ -2512,6 +2512,19 @@ pub mod tests {
     }
 
     #[test]
+    fn presses_dont_go_through() {
+        let (mut s, _) = app("through", "a");
+        s.tab_mut().shown.clear();
+        s.band = Some([0.0; 4]);
+        s.drop_on = Some("x".into());
+        assert!(!s.open_quick() && s.band.is_some());
+        s.load(true);
+        wait(&mut s);
+        (s.band, s.drop_on) = (Some([0.0; 4]), Some("x".into()));
+        assert!(s.open_quick() && s.band.is_none() && s.drop_on.is_none());
+    }
+
+    #[test]
     fn large_preview() {
         use bowu_ui::keys::Mods;
         let (mut s, d) = app("large", "a b c d");

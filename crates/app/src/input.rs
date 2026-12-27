@@ -50,9 +50,16 @@ enum Held { #[default] None, /** Pressed something that acts when let go. */ On(
 #[derive(Default)]
 pub struct Fades { pub menu: Fade<Act>, pub sub: Fade<Act>, pub dialog: Fade<Act>, pub veil: Fade<Act>, /** The large preview and what darkens the window behind it. */ pub look: Fade<Act>, pub shade: Fade<Act>, pub jobs: Fade<Act> }
 
+/// The large preview, a dialog and which kind, and a menu.
+type Front = (bool, Option<std::mem::Discriminant<crate::state::Dialog>>, bool);
+/// What was pressed last, and what was in front then. The window only counts presses in one place, whatever is there.
+#[derive(Default)]
+struct Presses { on: Option<(Front, PathBuf)>, /** The second press in a row, on the same thing as the first. */ twice: bool }
+impl Presses { fn then(self, front: Front, on: PathBuf, clicks: u32) -> Self { let on = Some((front, on)); Presses { twice: clicks == 2 && self.on == on, on } } }
+
 pub struct Ui {
     pub fades: Fades,
-    pub tree: El<Act>, pub hot: String, held: Held, at: Option<(f32, f32)>,
+    pub tree: El<Act>, pub hot: String, held: Held, presses: Presses, /** The key that's held down has opened or closed something, and does no more until it's pressed again. */ spent: bool, at: Option<(f32, f32)>,
     /// How far the files are scrolled, in points, and where the wheel wants them.
     pub scroll: f32, target: Option<f32>, speed: f32, moved: Option<Instant>, tick: Option<Instant>,
     /// The files' scroll bar.
@@ -80,7 +87,7 @@ pub struct Ui {
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
 }
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, beside: [None, None], at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -237,7 +244,13 @@ impl App {
 
     fn path_of(&self, i: usize) -> Option<PathBuf> { self.shown().nth(i).map(|e| e.path.clone()) }
 
+    /// What's in front of the files.
+    fn front(&self) -> Front { (self.large.is_some(), self.dialog.as_ref().map(std::mem::discriminant), self.menu.is_some()) }
+    /// A press on what was behind something that has just opened doesn't go on.
+    pub fn let_go(&mut self) { (self.ui.held, self.band, self.drop_on) = (Held::None, None, None); }
+
     fn down(&mut self, b: Button, x: f32, y: f32, clicks: u32, w: &mut Window) {
+        let last = std::mem::take(&mut self.ui.presses);
         let free = self.dialog.is_none() && self.large.is_none();
         if free && b == Button::Back { return self.back(); }
         if free && b == Button::Forward { return self.forward(); }
@@ -245,6 +258,8 @@ impl App {
         // The files have changed since the last frame, and this row may be another one's by now.
         if matches!(a, Act::File(_)) && self.ui.drawn != self.arranged { return w.redraw(); }
         if matches!(a, Act::Above(_) | Act::Under(_)) && (self.ui.beside != self.beside_dirs() || self.row_beside(&a).is_none_or(|e| e.name != name)) { return w.redraw(); }
+        let on = match &a { Act::File(i) => self.path_of(*i).unwrap_or_default(), _ => PathBuf::from(&key) };
+        self.ui.presses = last.then(self.front(), on, clicks);
         let m = w.mods();
         self.ui.stop();
         match (b, &a) {
@@ -313,12 +328,12 @@ impl App {
         match std::mem::take(&mut self.ui.held) {
             Held::On(k) => if let Some(a) = self.ui.hit(x, y).filter(|e| e.key == k).and_then(|e| e.action.clone()) {
                 // The columns have moved on after the first click of two, and something else is there now.
-                if clicks == 2 && matches!(a, Act::Look | Act::Pause) && k != "look-pause" { return self.open_shown(false); }
+                if self.ui.presses.twice && matches!(a, Act::Look | Act::Pause) && k != "look-pause" { return self.open_shown(false); }
                 if clicks < 2 || !matches!(a, Act::Above(_) | Act::Under(_)) { self.act(a, w); }
             },
             Held::File(p, _, _, wait) => {
                 let (m, Some(e)) = (w.mods(), self.shown().find(|e| e.path == p).cloned()) else { return };
-                if clicks == 2 && !m.ctrl && !m.shift { self.open(&e, false); } else if wait { self.click(&e.path, m.ctrl, m.shift); }
+                if self.ui.presses.twice && !m.ctrl && !m.shift { self.open(&e, false); } else if wait { self.click(&e.path, m.ctrl, m.shift); }
             }
             Held::Band => self.band = None,
             Held::Seek => if let Some(r) = self.seek_rect() { self.seek_quick((x - r[0]) / r[2].max(1.0), true); },
@@ -478,7 +493,12 @@ impl Program for App {
             Event::Down { button, x, y, clicks } => { self.ui.at = Some((x, y)); self.down(button, x, y, clicks, w); }
             Event::Up { button: Button::Left, x, y } => { let n = w.clicks(); self.up_at(x, y, w, n); }
             Event::Up { .. } => return,
-            Event::Key(k) => { if self.focused().is_none_or(|f| !self.edit_key(f, &k, w)) { keys::on_key(self, &k, w); } }
+            Event::Key(k) => {
+                if !w.is_repeat() { self.ui.spent = false; } else if self.ui.spent || k == Key::Escape { return; }
+                let front = self.front();
+                if self.focused().is_none_or(|f| !self.edit_key(f, &k, w)) { keys::on_key(self, &k, w); }
+                if self.front() != front { self.ui.spent = true; self.let_go(); }
+            }
             Event::Preedit(t) => if let Some(e) = self.focused().and_then(|f| self.edit(f)) { if e.preedit == t { return; } e.preedit = t; },
             Event::Commit(t) => match self.focused() { Some(f) => { if let Some(e) = self.edit(f) { e.insert(&t); } self.typed_in(f); } None => if self.dialog.is_none() && self.menu.is_none() && self.large.is_none() && !self.columns() { self.type_ahead(&t); } },
             Event::Erase(a, b) => if let Some(f) = self.focused() { if let Some(e) = self.edit(f) { let c = e.sel.1; e.set_selection(c.saturating_sub(a), c + b); e.insert(""); } self.typed_in(f); },
@@ -550,4 +570,23 @@ impl Program for App {
     }
 
     fn idle(&mut self) { self.trim_pictures(0); bowu_core::memory::release(); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Dialog;
+
+    #[test]
+    fn double_clicks() {
+        let clear: Front = (false, None, false);
+        let twice = |v: &[(Front, &str)]| v.iter().enumerate().fold(Presses::default(), |p, (i, (f, on))| p.then(*f, on.into(), i as u32 + 1)).twice;
+        assert!(twice(&[(clear, "a"), (clear, "a")]) && !twice(&[(clear, "a")]) && !twice(&[(clear, "a"), (clear, "b")]));
+        // The first one closed something, or opened it.
+        for front in [(true, None, false), (false, Some(std::mem::discriminant(&Dialog::About)), false), (false, None, true)] {
+            assert!(!twice(&[(front, "a"), (clear, "a")]) && !twice(&[(clear, "a"), (front, "a")]) && twice(&[(front, "a"), (front, "a")]));
+            // Nor does a third make up for it.
+            assert!(!twice(&[(front, "a"), (clear, "a"), (clear, "a")]));
+        }
+    }
 }

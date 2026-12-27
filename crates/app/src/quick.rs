@@ -17,7 +17,8 @@ use bowu_ui::keys::{Key, Mods};
 use bowu_ui::paint::{Painter, Pixels};
 
 use crate::input::{Act, Strip};
-use crate::live::{Film, Moves, Pages, Said, Sort};
+use crate::live::{Film, Moves, PAGES, Pages, Said, Sort};
+use crate::pictures::cut;
 use crate::preview::{Content, EDGE, Shown, Spot, kind, rows};
 use crate::state::{App, Msg, Turn};
 use crate::view::{EMPTY, El, Look, glyph, handle, look, row_picture, scroll_bar, shut};
@@ -112,7 +113,9 @@ impl App {
         let Some(at) = v.iter().position(|e| Some(&e.path) == t.cursor.as_ref()).or(if v.is_empty() { None } else { Some(0) }) else { return false };
         let (entry, among) = (v[at].clone(), (v.len() > 1).then(|| v.iter().map(|e| e.path.clone()).collect()));
         let at = if among.is_some() { at } else { self.shown().position(|e| e.path == entry.path).unwrap_or(0) };
-        self.large = Some(Box::new(Quick { tab: t.id, columns, arranged: self.arranged, entry, at, gone: false, among, since: Instant::now(), first: true, live: None, of: None, serial: 0, frame: None, thumb: None, face: None, tops: Default::default(), drag: None }));
+        let tab = t.id;
+        self.let_go();
+        self.large = Some(Box::new(Quick { tab, columns, arranged: self.arranged, entry, at, gone: false, among, since: Instant::now(), first: true, live: None, of: None, serial: 0, frame: None, thumb: None, face: None, tops: Default::default(), drag: None }));
         true
     }
 
@@ -259,7 +262,9 @@ impl App {
         let (k, l, e, first) = (self.scale.get(), look(self), q.entry.clone(), q.first);
         let room = [(w * 0.92).min(w - 16.0) - PAD * 2.0, (h * 0.92).min(h - 16.0) - PAD - FOOT].map(|v| v.max(40.0));
         let wide = room[0].min(TEXT);
-        self.look_in(Spot::Over, p, Some(e), wide, room.map(|v| (v * k) as u32));
+        // A picture for a larger window than can be sent is stretched a little.
+        let px = cut(room.map(|v| (v * k) as u32));
+        self.look_in(Spot::Over, p, Some(e), wide, px);
         self.start_live();
         if first {
             // It opens with its content rather than an icon that's replaced at once, if that's quick to get.
@@ -267,7 +272,7 @@ impl App {
             self.start_live();
             self.size_film(room, k);
             self.await_over(FIRST, |s| s.large.as_ref().is_none_or(|q| s.is_ready(q)));
-            self.look_in(Spot::Over, p, self.large.as_ref().map(|q| q.entry.clone()), wide, room.map(|v| (v * k) as u32));
+            self.look_in(Spot::Over, p, self.large.as_ref().map(|q| q.entry.clone()), wide, px);
             self.start_live();
         }
         self.size_film(room, k);
@@ -360,7 +365,7 @@ impl App {
                     d.want(v.iter().map(|(i, _, s)| (*i, s.map(|v| (v * k).round().max(1.0) as u32))).collect());
                     // The one in the middle, or at the end the last.
                     let on = if at + size[1] >= total - 1.0 { d.count } else { tops[..d.count].partition_point(|y| *y <= at + size[1] / 2.0).max(1) };
-                    dims = Some(format!("{on} / {} 页", d.count));
+                    dims = Some(format!("{on} / {}{} 页", d.count, if d.count == PAGES { "+" } else { "" }));
                    
                     Show::Pages(v.into_iter().map(|(i, y, s)| (y, s, d.page(i))).collect())
                 }

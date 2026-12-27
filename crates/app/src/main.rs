@@ -14,6 +14,7 @@ mod prefs;
 mod preview;
 mod quick;
 mod request;
+mod shut;
 mod state;
 mod view;
 

@@ -16,14 +16,13 @@ use std::time::{Duration, Instant};
 use bowu_core::peek;
 use bowu_ui::paint::{Apart, Bytes, Pixels};
 
-use crate::pictures::{Drawn, Timed, answer, hex};
+use crate::pictures::{Drawn, Timed, answer, cut, hex, reply};
 use crate::player::{self, SAID, SLOT, SLOTS};
 
 /// As long as opening a file or drawing a page may take.
 const LIMIT: Duration = Duration::from_secs(10);
-/// The most pixels in one page, and the most to a side. Beyond that it's drawn smaller and stretched.
-const PAGE: f32 = 14e6;
-const SIDE: f32 = 8000.0;
+/// The most pages that can be reached. Anyone can write a file that says it has millions.
+pub const PAGES: usize = 20_000;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Sort { /** With a picture or without. */ Film, Pages }
@@ -54,7 +53,7 @@ pub enum Said {
 
 /// Ends the helper at once when dropped. Whoever reads from it sees that and clears up.
 struct Leash(Arc<Mutex<Child>>);
-impl Drop for Leash { fn drop(&mut self) { self.0.lock().unwrap().kill().ok(); } }
+impl Drop for Leash { fn drop(&mut self) { /* Whoever holds this is ending it already, and may have to wait for that. */ if let Ok(mut c) = self.0.try_lock() { c.kill().ok(); } } }
 
 fn helper(what: &str, more: Option<&OwnedFd>) -> std::io::Result<(Child, ChildStdin, ChildStdout)> {
     use std::os::unix::process::CommandExt;
@@ -76,10 +75,12 @@ struct Asked { child: Arc<Mutex<Child>>, to: ChildStdin, from: BufReader<Timed> 
 impl Asked {
     fn start(what: &str) -> std::io::Result<Self> { let (c, to, from) = helper(what, None)?; Ok(Asked { child: Arc::new(Mutex::new(c)), to, from: BufReader::new(Timed::new(from)) }) }
     fn ask(&mut self, l: &str) -> std::io::Result<Drawn> {
-        self.from.get_mut().start(LIMIT, None);
-        writeln!(self.to, "{l}")?;
-        answer(&mut self.from)
+        self.say(l)?;
+        answer(&mut self.from, false)
     }
+    fn say(&mut self, l: &str) -> std::io::Result<()> { self.from.get_mut().start(LIMIT, None); writeln!(self.to, "{l}") }
+    /// Opens a document. The answer is how many pages there are, how that went, and their sizes.
+    fn open(&mut self, file: &str) -> std::io::Result<Drawn> { self.say(file)?; reply(&mut self.from) }
 }
 impl Drop for Asked { fn drop(&mut self) { let mut c = self.child.lock().unwrap(); c.kill().ok(); c.wait().ok(); } }
 
@@ -116,7 +117,7 @@ impl Pages {
         let hold = begin("pages", move |a, h| page_through(a, &file, &rx, &say, h), move || fail(Said::Failed));
         Pages { sizes: vec![], count: 0, drawn: vec![], asked: vec![], tx, _hold: hold }
     }
-    pub fn size(&self, i: usize) -> [f32; 2] { self.sizes.get(i).or(self.sizes.last()).copied().filter(|s| s[0] > 0.0 && s[1] > 0.0).unwrap_or([595.0, 842.0]) }
+    pub fn size(&self, i: usize) -> [f32; 2] { self.sizes.get(i).or(self.sizes.last()).copied().filter(|s| s.iter().all(|v| (0.1..1e5).contains(v))).unwrap_or([595.0, 842.0]) }
     /// A page as it was drawn last, or `Some(None)` if it can't be.
     pub fn page(&self, i: usize) -> Option<Option<Rc<Pixels>>> { self.drawn.iter().find(|d| d.0 == i).map(|d| d.2.clone()) }
     /// Has these pages drawn, in these sizes, and forgets the others.
@@ -138,15 +139,11 @@ impl Pages {
         self.drawn.push((i, if p.is_some() { [w, h] } else { size }, p));
     }
 }
-/// No bigger than makes sense.
-fn cut([w, h]: [u32; 2]) -> [u32; 2] {
-    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-    let k = (PAGE / (w * h)).sqrt().min(SIDE / w).min(SIDE / h).min(1.0);
-    [w, h].map(|v| if k < 1.0 { (v * k).floor().max(1.0) as u32 } else { v as u32 })
-}
+/// The sizes sent for, and how many pages there are. Never more than can be reached.
+fn document(d: &[u8], n: u32) -> (Vec<[f32; 2]>, usize) { let n = (n as usize).min(PAGES); (d.as_chunks::<8>().0.iter().take(n).map(|b| [0, 4].map(|i| f32::from_ne_bytes(b[i..i + 4].try_into().unwrap()))).collect(), n) }
 fn page_through(mut a: Asked, file: &str, rx: &Receiver<Wish>, say: &impl Fn(Said), held: &Hold) {
-    match a.ask(file) {
-        Ok((n, player::FINE, _, d)) if n > 0 => { let v: Vec<f32> = d.as_chunks::<4>().0.iter().map(|b| f32::from_ne_bytes(*b)).collect(); say(Said::Document(v.as_chunks::<2>().0.to_vec(), n as usize)); }
+    match a.open(file) {
+        Ok((n, player::FINE, _, d)) if n > 0 => { let (v, n) = document(&d, n); say(Said::Document(v, n)); }
         Ok((_, how, ..)) => return say(match how { player::LOCKED => Said::Locked, player::NO_LIB => Said::Lacks, _ => Said::Failed }),
         Err(_) => return say(Said::Failed),
     }
@@ -165,7 +162,7 @@ fn page_through(mut a: Asked, file: &str, rx: &Receiver<Wish>, say: &impl Fn(Sai
         let Ok(b) = Asked::start("pages") else { return };
         if !held.take(&b) { return; }
         a = b;
-        if !matches!(a.ask(file), Ok((n, player::FINE, ..)) if n > 0) { return; }
+        if !matches!(a.open(file), Ok((n, player::FINE, ..)) if n > 0) { return; }
     }
 }
 
@@ -186,7 +183,7 @@ impl Moves {
 fn keep_time(rx: &Receiver<[u32; 2]>, mut ask: impl FnMut([u32; 2]) -> Option<Drawn>, say: impl Fn(Said)) {
     let mut due = None;
     while let Ok(size) = rx.recv() {
-        let Some(d) = ask(size) else { return };
+        let Some(d) = ask(size).filter(|d| !d.3.is_empty()) else { return };
         let (now, stays) = (Instant::now(), d.2.0);
         // After a pause it goes on from here, and doesn't hurry to catch up.
         let at = due.filter(|t| *t + Duration::from_millis(100) > now).unwrap_or(now);
@@ -326,8 +323,8 @@ mod tests {
     fn pages_stay_small() {
         assert_eq!([cut([800, 1000]), cut([0, 0])], [[800, 1000], [1, 1]]);
         let [w, h] = cut([10_000, 14_000]);
-        assert!(w as f32 * h as f32 <= PAGE && (h as f32 / w as f32 - 1.4).abs() < 0.01);
-        assert!(cut([100, 1_000_000])[1] <= SIDE as u32);
+        assert!(w as usize * h as usize * 4 <= 64 << 20 && (h as f32 / w as f32 - 1.4).abs() < 0.01);
+        assert!(cut([100, 1_000_000])[1] <= 8000);
     }
 
     /// One without a helper, and what it would be told.
@@ -357,12 +354,33 @@ mod tests {
     }
 
     #[test]
+    fn documents_say_too_much() {
+        let d: Vec<u8> = [10.0f32, 20.0, 30.0, 40.0].iter().flat_map(|v| v.to_ne_bytes()).collect();
+        assert_eq!(document(&d, 2), (vec![[10.0, 20.0], [30.0, 40.0]], 2));
+        assert_eq!(document(&d, 1), (vec![[10.0, 20.0]], 1));
+        assert_eq!(document(&d[..13], u32::MAX), (vec![[10.0, 20.0]], PAGES));
+        let (mut p, _rx) = pages();
+        p.sizes = vec![[f32::NAN, 1.0], [f32::INFINITY, 1.0], [1e30, 1.0], [-1.0, 1.0]];
+        assert!((0..4).all(|i| p.size(i) == [595.0, 842.0]));
+    }
+
+    /// A helper that can't be ended yet mustn't hold up the window.
+    #[test]
+    fn letting_go_never_waits() {
+        let c = Arc::new(Mutex::new(Command::new("sleep").arg("9").spawn().unwrap()));
+        let mut held = c.lock().unwrap();
+        drop(Leash(c.clone()));
+        held.kill().unwrap();
+        held.wait().unwrap();
+    }
+
+    #[test]
     fn moving_pictures_keep_time() {
         let (tx, rx) = channel();
         let (told, left) = (RefCell::new(vec![]), RefCell::new(vec![player::FOR_EVER, 30, 60]));
         let start = Instant::now();
         tx.send([1, 1]).unwrap();
-        keep_time(&rx, |_| left.borrow_mut().pop().map(|t| (1, 1, (t, 0), vec![])), |m| if let Said::Move(_, last) = m { tx.send([1, 1]).unwrap(); told.borrow_mut().push((start.elapsed().as_millis(), last)); });
+        keep_time(&rx, |_| left.borrow_mut().pop().map(|t| (1, 1, (t, 0), vec![0; 4])), |m| if let Said::Move(_, last) = m { tx.send([1, 1]).unwrap(); told.borrow_mut().push((start.elapsed().as_millis(), last)); });
         let v = told.take();
         assert_eq!(v.iter().map(|t| t.1).collect::<Vec<_>>(), [false, false, true]);
         assert!(v[0].0 < 50 && v[1].0 >= 59 && v[2].0 >= 89, "{v:?}");

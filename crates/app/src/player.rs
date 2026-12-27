@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 use bowu_core::peek;
 
 use crate::pictures::{Drawn, Lib, P, bytes, call, confine, give, surface, unhex};
+use crate::shut::{Needs, shut_in};
 
 /// The frames there's room for: one on screen, one that's next and one being drawn.
 pub const SLOTS: usize = 3;
@@ -53,34 +54,12 @@ pub fn serve() {
     confine();
     let mut a = std::env::args().skip(2);
     match (a.next().as_deref(), a.next().and_then(|n| n.parse().ok())) {
-        (Some("film"), Some(fd)) => { shut_in(); if film(fd).is_none() { say(LACKS, [0; 3], [0.0; 2]); } }
-        (Some("pages"), _) => { shut_in(); pages(); }
-        // Its decoders are programs that shut themselves in.
-        (Some("moves"), _) => { moves(); }
+        (Some("film"), Some(fd)) => { shut_in(Needs::Sound); if film(fd).is_none() { say(LACKS, [0; 3], [0.0; 2]); } }
+        (Some("pages"), _) => { shut_in(Needs::Nothing); pages(); }
+        (Some("moves"), _) => { shut_in(Needs::Programs); moves(); }
         _ => {}
     }
 }
-
-/// From here on, neither this nor any library can start a program or reach the network.
-#[cfg(target_arch = "x86_64")]
-fn shut_in() {
-    let f = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
-    let load = |at| f(0x20, at, 0, 0);
-    // Jumps to the refusal at the end if it's this.
-    const NO: [libc::c_long; 6] = [libc::SYS_execve, libc::SYS_execveat, libc::SYS_ptrace, libc::SYS_process_vm_writev, libc::SYS_io_uring_setup, libc::SYS_bpf];
-    let mut v = vec![load(4), f(0x15, 0xc000_003e, 0, 0), load(0), f(0x35, 0x4000_0000, 0, 0)];
-    v.extend(NO.map(|n| f(0x15, n as u32, 0, 0)));
-    // Sound goes through sockets on this machine.
-    v.extend([f(0x15, libc::SYS_socket as u32, 0, 2), load(16), f(0x15, libc::AF_UNIX as u32, 0, 1), f(0x06, 0x7fff_0000, 0, 0), f(0x06, 0x0005_0000 | libc::EPERM as u32, 0, 0)]);
-    let end = v.len() - 1;
-    v[1].jf = (end - 2) as u8;
-    for (i, s) in v.iter_mut().enumerate().take(4 + NO.len()).skip(3) { s.jt = (end - i - 1) as u8; }
-    let p = libc::sock_fprog { len: v.len() as u16, filter: v.as_mut_ptr() };
-    // SAFETY: the kernel copies the filter, which is complete.
-    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &p); }
-}
-#[cfg(not(target_arch = "x86_64"))]
-fn shut_in() {}
 
 fn lines() -> impl Iterator<Item = String> { std::io::stdin().lock().lines().map_while(Result::ok) }
 /// The numbers in a command.
