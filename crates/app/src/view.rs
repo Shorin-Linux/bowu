@@ -157,7 +157,7 @@ fn place(s: &App, l: &Look, p: Place, key: String) -> El {
     let mut r = row().key(key.clone()).h(34.0).grow(1.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if drop { l.selected } else if here { l.on } else { NONE })
         .child(glyph(s, p.icon, 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
     if !here { r = r.hover(l.hover); }
-    if let (Some(d), Target::Dir(m)) = (&p.eject, &p.target) { r = r.child(row().key(format!("eject-{key}")).label("卸载").size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(d.clone(), m.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
+    if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label(if p.drive.is_some() { "安全移除" } else { "卸载" }).size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
     row().key(key).label(p.label.clone()).h(36.0).w_full().px(8.0).center_y().child(r).on_press(Act::Place(p))
 }
 
@@ -310,7 +310,7 @@ fn done(j: &Job) -> Option<f32> {
 }
 fn bar(l: &Look, f: f32, w: f32) -> El { el().size(w, 5.0).radius(2.5).fill(l.field).child(el().size(w * f, 5.0).radius(2.5).fill(l.accent)) }
 fn stop(s: &App, l: &Look, j: &Job) -> El {
-    if done(j).is_none() { return el().size(22.0, 22.0); }
+    if done(j).is_none() && !j.stops { return el().size(22.0, 22.0); }
     row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
 }
 
@@ -404,6 +404,7 @@ fn look_at_chosen(s: &mut App, p: &mut Painter) {
         match s.preview.wanted().filter(|e| e.path == *path && s.preview.at == at) { Some(e) => Some(e.clone()), None => { let e = s.shown().find(|e| e.path == *path).cloned(); s.preview.at = at; e } }
     } else { None };
     let r = s.ui.pane.unwrap_or_default();
+    let one = one.filter(|e| !s.is_leaving(&e.path));
     s.look_at(p, one, [r[2], r[3]]);
 }
 
@@ -727,7 +728,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); format!("设为{}{d}{}的默认程序", if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }) }, *default, Act::Default).grow(1.0);
             ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
         }
-        Dialog::Properties { entries, size, free, .. } => {
+        Dialog::Properties { entries, size, free, trash, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
             let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", bowu_core::human_size(b)) } else { format!("{}（{b} 字节）", bowu_core::human_size(b)) });
             let mut v = vec![];
@@ -736,9 +737,9 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
                 if e.is_link && let Ok(t) = std::fs::read_link(&e.path) { v.push(line("链接到", t.display().to_string())); }
                 v.push(line("大小", total));
-                if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), bowu_core::human_size))); }
+                if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(bowu_core::human_size).collect::<Vec<_>>().join(" / ")))); }
                 v.extend([line("修改时间", when(e)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
-                if s.tab().loc != Loc::Trash {
+                if !trash {
                     v.push(el().h(1.0).w_full().fill(l.rule(0.6)));
                     for (who, shift) in [("所有者", 6), ("群组", 3), ("其他人", 0)] {
                         let now = [0, 4, 6].iter().position(|b| e.mode >> shift & 6 == *b);

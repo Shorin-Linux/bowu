@@ -9,7 +9,7 @@ use bowu_ui::edit::TextEdit;
 
 use crate::menu::{Cmd, Item, Menu};
 use crate::request::{Answer, Kind, Request};
-use crate::state::{App, Dialog, Loc};
+use crate::state::{App, Dialog, Goes, Loc};
 
 pub struct Choose { pub request: Request, /** What a file is saved as. */ pub name: TextEdit, /** Set once it's settled, and sent at the end of the event. */ pub answer: Option<Answer> }
 
@@ -70,7 +70,7 @@ impl App {
         let Some(k) = &self.choose else { return true };
         match c {
             Cmd::Open | Cmd::ShowIn | Cmd::Rename | Cmd::NewDir | Cmd::Properties | Cmd::DirProperties | Cmd::Reload | Cmd::Hidden | Cmd::View(_) | Cmd::Shortcuts | Cmd::About | Cmd::Sort(_) | Cmd::Reverse | Cmd::Zoom(_)
-                | Cmd::Bookmark(_) | Cmd::Unbookmark(_) | Cmd::MoveBookmark(..) | Cmd::NameBookmark(..) | Cmd::Place(_, false) | Cmd::Eject(..) | Cmd::Tool(bowu_core::actions::Tool::CopyPath) | Cmd::Filter(_) | Cmd::Option(..) => true,
+                | Cmd::Bookmark(_) | Cmd::Unbookmark(_) | Cmd::MoveBookmark(..) | Cmd::NameBookmark(..) | Cmd::Place(_, Goes::Here | Goes::Stay) | Cmd::PlaceProperties(_) | Cmd::Tool(bowu_core::actions::Tool::CopyPath) | Cmd::Filter(_) | Cmd::Option(..) => true,
             Cmd::SelectAll | Cmd::Invert | Cmd::SelectBy => k.multiple(),
             _ => false,
         }

@@ -12,13 +12,13 @@ use bowu_ui::{edit::TextEdit, window::Window as Tx};
 
 use crate::columns;
 use crate::prefs::View;
-use crate::state::{App, Dialog, Loc};
+use crate::state::{App, Dialog, Goes, Loc};
 
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
     NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, View(View), Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
-    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
+    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, Goes), /** The whole drive if the last one is set. */ Eject(Place, bool), PlaceProperties(PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -157,19 +157,23 @@ fn about(s: &App) -> Vec<Item> {
 }
 
 pub fn place(p: &Place) -> Vec<Item> {
-    let mut v = vec![item("打开", "folder-open-symbolic", "", Cmd::Place(p.target.clone(), false)), item("在新标签页中打开", "tab-new-symbolic", "", Cmd::Place(p.target.clone(), true))];
-    match (&p.eject, &p.target) {
-        (Some(d), Target::Dir(m)) => v.extend([Item::Line, item("卸载", "media-eject-symbolic", "", Cmd::Eject(d.clone(), m.clone()))]),
-        (None, Target::Trash) => v.extend([Item::Line, item("清空回收站…", "user-trash-symbolic", "", Cmd::EmptyTrash)]),
+    let open = |label, icon, to| item(label, icon, "", Cmd::Place(p.target.clone(), to));
+    let mut v = vec![open("打开", "folder-open-symbolic", Goes::Here), open("在新标签页中打开", "tab-new-symbolic", Goes::Tab), open("在新窗口中打开", "window-new-symbolic", Goes::Window), Item::Line];
+    match &p.target {
+        Target::Device(_) => v.push(open("挂载", "drive-harddisk-symbolic", Goes::Stay)),
+        Target::Dir(_) if p.eject.is_some() => v.push(item("卸载", "media-eject-symbolic", "", Cmd::Eject(p.clone(), false))),
+        Target::Trash => v.push(item("清空回收站…", "user-trash-symbolic", "", Cmd::EmptyTrash)),
         _ => {}
     }
-    v.push(Item::Line);
+    if p.drive.is_some() { v.push(item("安全移除", "media-removable-symbolic", "", Cmd::Eject(p.clone(), true))); }
+    if !matches!(v.last(), Some(Item::Line)) { v.push(Item::Line); }
     if places::is_bookmark(&p.key()) {
         let k = p.key();
         v.extend([item("上移", "go-up-symbolic", "", Cmd::MoveBookmark(k.clone(), false)), item("下移", "go-down-symbolic", "", Cmd::MoveBookmark(k.clone(), true)),
             item("显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
     }
     v.push(item("在侧栏隐藏", "view-conceal-symbolic", "", Cmd::Show(p.key())));
+    if let Target::Dir(d) = &p.target { v.extend([Item::Line, item("属性…", "document-properties-symbolic", "", Cmd::PlaceProperties(d.clone()))]); }
     v
 }
 
@@ -215,7 +219,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Delete | Cmd::Properties | Cmd::OpenTabs if matches!(s.tab().loc, Loc::Net(_)) => {}
         Cmd::Open => s.open_chosen(true),
         Cmd::OpenTabs => for e in s.chosen() { if e.is_dir { s.open_tab(Loc::Dir(e.path)); } },
-        Cmd::OpenWindow => for e in s.chosen() { window(s, Some(e.path)); },
+        Cmd::OpenWindow => for e in s.chosen() { s.open_window(Loc::Dir(e.path)); },
         Cmd::OpenWith(a) => { let r = apps::open_with(&a, &s.chosen_paths()); s.report(r); }
         Cmd::OtherApp => {
             let v = s.chosen();
@@ -283,18 +287,12 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(&label); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }
         Cmd::Bookmark(p) => { let r = places::add_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }
         Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }
-        Cmd::Place(t, tab) => s.open_place(&t, tab),
-        Cmd::Eject(d, m) => s.eject(d, &m),
+        Cmd::Place(t, to) => s.open_place(&t, to),
+        Cmd::Eject(p, out) => s.eject(&p, out),
+        Cmd::PlaceProperties(p) => s.place_properties(p),
         Cmd::Filter(i) => { if let Some(k) = &mut s.choose { k.request.filter = i; } let c = s.cur; s.arrange(c); s.ui.scroll = 0.0; }
         Cmd::Option(i, n) => if let Some(q) = s.choose.as_mut().and_then(|k| k.request.choices.get_mut(i)) && let Some(o) = q.options.get(n) { q.value = o.0.clone(); },
         Cmd::NewTab => { let l = s.tab().loc.clone(); s.open_tab(l); }
-        Cmd::NewWindow => { let d = s.dir(); window(s, d); }
+        Cmd::NewWindow => { let l = s.dir().map_or(Loc::Trash, Loc::Dir); s.open_window(l); }
     }
-}
-
-fn window(s: &mut App, dir: Option<PathBuf>) {
-    // After an update the file this runs from is gone, and the installed one is newer.
-    let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| "bowu".into());
-    let dir = dir.unwrap_or_else(|| "trash:///".into());
-    s.program(&exe.to_string_lossy(), &[dir.as_os_str()]);
 }

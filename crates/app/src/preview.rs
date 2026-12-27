@@ -171,15 +171,7 @@ impl App {
     }
     /// The same in either place. `wide` is for text, and `px` for pictures.
     pub fn look_in(&mut self, at: Spot, p: &mut Painter, want: Option<Entry>, wide: f32, px: [u32; 2]) {
-        let Some(e) = want else {
-            let v = self.spot(at);
-            if v.want.is_none() && v.shown.is_none() { return; }
-            v.stop.store(true, Relaxed);
-            let watch = v.watch.take();
-            // The next one is turned to from nothing, but as quickly as from another.
-            *v = Preview { serial: v.serial, turns: v.turns, turned: v.turned, eyes: v.eyes.take().filter(|_| at == Spot::Side), ..Preview::default() };
-            return self.unwatch(watch);
-        };
+        let Some(e) = want else { return self.look_away(at) };
         let (now, k) = (Instant::now(), self.scale.get());
         let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: e.is_dir.then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
         let v = self.spot(at);
@@ -205,6 +197,17 @@ impl App {
         }
         let l = crate::view::look(self);
         self.spot(at).lay(p, wide, k, l);
+    }
+
+    /// Shows nothing, and lets go of what was shown.
+    pub fn look_away(&mut self, at: Spot) {
+        let v = self.spot(at);
+        if v.want.is_none() && v.shown.is_none() { return; }
+        v.stop.store(true, Relaxed);
+        let watch = v.watch.take();
+        // The next one is turned to from nothing, but as quickly as from another.
+        *v = Preview { serial: v.serial, turns: v.turns, turned: v.turned, eyes: v.eyes.take().filter(|_| at == Spot::Side), ..Preview::default() };
+        self.unwatch(watch);
     }
 
     fn start_look(&mut self, at: Spot, e: Entry, room: [u32; 2]) {

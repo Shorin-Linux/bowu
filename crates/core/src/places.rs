@@ -3,6 +3,8 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::drives::{self, Drive};
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Target {
     Dir(PathBuf),
@@ -19,8 +21,10 @@ pub struct Place {
     pub label: String,
     pub icon: &'static str,
     pub target: Target,
-    /// The device to unmount with the eject button.
+    /// The device to unmount.
     pub eject: Option<String>,
+    /// The drive it's on, if that can be taken out.
+    pub drive: Option<Drive>,
 }
 
 impl Place {
@@ -40,7 +44,7 @@ impl Place {
 }
 
 fn place(label: impl Into<String>, icon: &'static str, target: Target) -> Place {
-    Place { label: label.into(), icon, target, eject: None }
+    Place { label: label.into(), icon, target, eject: None, drive: None }
 }
 
 /// Name in user-dirs.dirs, full-size icon, sidebar icon.
@@ -147,60 +151,27 @@ fn parse_recent(s: &str) -> Vec<PathBuf> {
 
 /// Drives a user can open, from lsblk. Takes a process, so call it off the UI thread.
 pub fn devices() -> Vec<Place> {
-    let out = Command::new("lsblk").args(["-Ppno", "NAME,LABEL,SIZE,FSTYPE,MOUNTPOINT,RM,HOTPLUG,TYPE,PARTTYPENAME"]).output();
-    out.map(|o| parse_devices(&String::from_utf8_lossy(&o.stdout))).unwrap_or_default()
+    let out = Command::new(drives::LSBLK[0]).args(&drives::LSBLK[1..]).output();
+    out.map(|o| from_rows(&drives::rows(&String::from_utf8_lossy(&o.stdout)))).unwrap_or_default()
 }
 
-fn parse_devices(s: &str) -> Vec<Place> {
+pub(crate) fn from_rows(all: &[drives::Row]) -> Vec<Place> {
     let mut v = Vec::new();
-    for l in s.lines() {
-        let get = |k: &str| {
-            let from = if l.starts_with(&format!("{k}=\"")) { k.len() + 2 } else { l.find(&format!(" {k}=\""))? + k.len() + 3 };
-            l[from..].split('"').next()
-        };
-        let (name, fs, mount) = (get("NAME").unwrap_or(""), get("FSTYPE").unwrap_or(""), get("MOUNTPOINT").unwrap_or(""));
-        let kind = get("PARTTYPENAME").unwrap_or("");
-        let removable = get("RM") == Some("1") || get("HOTPLUG") == Some("1");
-        if matches!(fs, "" | "swap" | "crypto_LUKS" | "LVM2_member" | "zfs_member" | "linux_raid_member") || get("TYPE") == Some("loop") { continue; }
-        if matches!(kind, "EFI System" | "Microsoft reserved" | "Windows recovery environment") { continue; }
+    for r in all {
+        if matches!(&*r.fs, "" | "swap" | "crypto_LUKS" | "LVM2_member" | "zfs_member" | "linux_raid_member") || r.kind == "loop" { continue; }
+        if matches!(&*r.part, "EFI System" | "Microsoft reserved" | "Windows recovery environment") { continue; }
         // The system's own mounts belong to "File System".
-        let ours = mount.starts_with("/run/media/") || mount.starts_with("/media/") || mount.starts_with("/mnt");
-        if !mount.is_empty() && !ours { continue; }
+        let mount = r.mounts.iter().find(|m| drives::ours(m));
+        if !r.mounts.is_empty() && mount.is_none() { continue; }
         // An internal partition that isn't mounted stays out, as in Thunar.
-        if !removable && !ours { continue; }
-        let label = get("LABEL").filter(|l| !l.is_empty()).map_or_else(|| format!("{} 卷", get("SIZE").unwrap_or("").trim()), |l| unescape(l).trim().to_owned());
+        let drive = drives::drive(all, &r.name);
+        let removable = r.loose || drive.is_some();
+        if !removable && mount.is_none() { continue; }
         let icon = if removable { "drive-removable-media-symbolic" } else { "drive-harddisk-symbolic" };
-        let target = if mount.is_empty() { Target::Device(name.into()) } else { Target::Dir(unescape(mount).into()) };
-        v.push(Place { label, icon, target, eject: (!mount.is_empty()).then(|| name.to_owned()) });
+        let target = mount.map_or_else(|| Target::Device(r.name.clone()), |m| Target::Dir(m.into()));
+        v.push(Place { label: r.title(), icon, target, eject: mount.map(|_| r.name.clone()), drive });
     }
     v
-}
-
-fn run(cmd: &mut Command) -> Result<String, String> {
-    let o = cmd.output().map_err(|e| e.to_string())?;
-    if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()) }
-}
-
-/// Mounts a drive and returns where.
-pub fn mount(device: &str) -> Result<PathBuf, String> {
-    run(Command::new("udisksctl").args(["mount", "--no-user-interaction", "-b", device]))?;
-    let out = run(Command::new("lsblk").args(["-Ppno", "MOUNTPOINT", device]))?;
-    out.lines().filter_map(|l| l.trim().strip_prefix("MOUNTPOINT=\"")?.strip_suffix('"')).find(|l| !l.is_empty()).map(|l| unescape(l).into()).ok_or_else(|| "挂载后没有找到位置".into())
-}
-
-/// `device` is a block device or a gvfs address.
-pub fn unmount(device: &str) -> Result<(), String> {
-    if device.contains("://") { return crate::remote::unmount(device); }
-    run(Command::new("udisksctl").args(["unmount", "--no-user-interaction", "-b", device])).map(drop)
-}
-
-/// Undoes lsblk's `\\xHH`, which it writes for each byte it won't print.
-fn unescape(s: &str) -> String {
-    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
-    while i < b.len() {
-        if b[i..].starts_with(b"\\x") && let Some(h) = s.get(i + 2..i + 4).and_then(|h| u8::from_str_radix(h, 16).ok()) { out.push(h); i += 4; } else { out.push(b[i]); i += 1; }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Calls `changed` when a drive or USB device comes or goes, from the kernel's own notices.
@@ -230,6 +201,7 @@ pub fn watch_devices(changed: impl Fn() + Send + 'static) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn devices(s: &str) -> Vec<Place> { from_rows(&drives::rows(s)) }
     #[test]
     fn recent_files_newest_first() {
         let s = r#"<xbel><bookmark href="file:///a%20b" added="1" modified="2026-01-01T00:00:00Z"><info/></bookmark><bookmark href="https://x/" modified="2027"></bookmark><bookmark href="file:///c&amp;d" modified="2026-02-01T00:00:00Z">"#;
@@ -237,18 +209,18 @@ mod tests {
     }
     #[test]
     fn labels_come_back_from_lsblk() {
-        assert_eq!(unescape(r"荣\xe2\x80\x80a\x5cx\x2"), "荣\u{2000}a\\x\\x2");
-        let v = parse_devices(r#"NAME="/dev/sr0" LABEL="Suite\xe2\x80\x80\xe2\x80\x80" SIZE="7M" FSTYPE="iso9660" MOUNTPOINT="/run/media/me/Suite\xe2\x80\x80\xe2\x80\x80" RM="1" HOTPLUG="1" TYPE="rom" PARTTYPENAME="""#);
+        assert_eq!(drives::unescape(r"荣\xe2\x80\x80a\x5cx\x2"), "荣\u{2000}a\\x\\x2");
+        let v = devices(r#"NAME="/dev/sr0" LABEL="Suite\xe2\x80\x80\xe2\x80\x80" SIZE="7M" FSTYPE="iso9660" MOUNTPOINTS="/run/media/me/Suite\xe2\x80\x80\xe2\x80\x80" RM="1" HOTPLUG="1" TYPE="rom" PARTTYPENAME="""#);
         assert_eq!((v[0].label.as_str(), &v[0].target), ("Suite", &Target::Dir("/run/media/me/Suite\u{2000}\u{2000}".into())));
     }
     #[test]
     fn only_drives_worth_showing() {
-        let s = r#"NAME="/dev/nvme0n1p1" LABEL="" SIZE="1G" FSTYPE="vfat" MOUNTPOINT="/boot" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="EFI System"
-NAME="/dev/nvme0n1p2" LABEL="arch" SIZE="1T" FSTYPE="btrfs" MOUNTPOINT="/home" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="Linux filesystem"
-NAME="/dev/nvme1n1p3" LABEL="" SIZE="931G" FSTYPE="ntfs" MOUNTPOINT="" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="Microsoft basic data"
-NAME="/dev/sda1" LABEL="USB" SIZE="32G" FSTYPE="exfat" MOUNTPOINT="/run/media/me/USB" RM="1" HOTPLUG="1" TYPE="part" PARTTYPENAME=""
-NAME="/dev/sdb1" LABEL="" SIZE="16G" FSTYPE="vfat" MOUNTPOINT="" RM="1" HOTPLUG="1" TYPE="part" PARTTYPENAME="""#;
-        let v = parse_devices(s);
+        let s = r#"NAME="/dev/nvme0n1p1" LABEL="" SIZE="1G" FSTYPE="vfat" MOUNTPOINTS="/boot" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="EFI System"
+NAME="/dev/nvme0n1p2" LABEL="arch" SIZE="1T" FSTYPE="btrfs" MOUNTPOINTS="/home" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="Linux filesystem"
+NAME="/dev/nvme1n1p3" LABEL="" SIZE="931G" FSTYPE="ntfs" MOUNTPOINTS="" RM="0" HOTPLUG="0" TYPE="part" PARTTYPENAME="Microsoft basic data"
+NAME="/dev/sda1" LABEL="USB" SIZE="32G" FSTYPE="exfat" MOUNTPOINTS="/run/media/me/USB" RM="1" HOTPLUG="1" TYPE="part" PARTTYPENAME=""
+NAME="/dev/sdb1" LABEL="" SIZE="16G" FSTYPE="vfat" MOUNTPOINTS="" RM="1" HOTPLUG="1" TYPE="part" PARTTYPENAME="""#;
+        let v = devices(s);
         assert_eq!(v.iter().map(|p| p.label.as_str()).collect::<Vec<_>>(), ["USB", "16G 卷"]);
         assert_eq!(v[1].target, Target::Device("/dev/sdb1".into()));
         assert_eq!(v[0].eject.as_deref(), Some("/dev/sda1"));

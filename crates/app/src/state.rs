@@ -14,7 +14,7 @@ use bowu_core::places::{self, Place, Target};
 use bowu_core::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
-use bowu_core::{archive, custom, thumbs, watch};
+use bowu_core::{archive, custom, drives, thumbs, watch};
 use bowu_ui::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
 use crate::pictures::{Got, Pictures, Want};
@@ -109,7 +109,7 @@ impl Tab {
     }
 }
 
-pub struct Job { pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64 }
+pub struct Job { pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool }
 
 pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<ops::TrashItem>), /** Steps that belong together, in the order they were done. */ All(Vec<Undo>) }
 impl Undo {
@@ -173,7 +173,7 @@ pub enum Dialog {
     Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool, to: Goes },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
     /// `free` is about the disk a single folder is on: empty until that's known, or None if it isn't shown.
-    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<u64>>, stop: Arc<AtomicBool> },
+    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<(u64, Option<u64>)>>, /** It's about something in the trash. */ trash: bool, stop: Arc<AtomicBool> },
     Shortcuts,
     About,
 }
@@ -198,13 +198,16 @@ pub enum Msg {
     Plugged,
     Opened(u64, String, Result<Loc, Failed>, Goes),
     Apps(Vec<Program>),
-    Go(PathBuf),
+    Mounted(PathBuf, Goes),
+    /// A place was unmounted, or its drive can be pulled out, and what to say then.
+    Left { id: u64, device: String, fail: &'static str, r: Result<bool, String>, say: Option<&'static str> },
+    Properties(Entry),
     Error(String, String),
     Done(u64, Kind, Report),
     Trashed(u64, Vec<ops::TrashItem>, Vec<String>),
     Refresh(u64, Vec<String>),
     Size((u64, u64), Arc<AtomicBool>),
-    Free(Option<u64>, Arc<AtomicBool>),
+    Free(Option<(u64, Option<u64>)>, Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
     Pixels(Got),
     /// What the preview shows of a file, for its newest question.
@@ -235,6 +238,8 @@ pub struct App {
     pub places: Vec<Place>,
     pub devices: Vec<Place>,
     pub phones: Vec<Place>,
+    /// Devices being unmounted or taken out, and where they're mounted.
+    leaving: Vec<(String, Vec<PathBuf>)>,
     /// Connected network places.
     pub shares: Vec<Place>,
     pub custom: Vec<custom::Action>,
@@ -365,7 +370,7 @@ fn place(a: &std::ffi::OsStr) -> Given {
 
 /// Where a place goes once it's connected.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Goes { Here, /** A tab of its own. */ Tab, /** One at the end, while the one in front stays. */ Behind }
+pub enum Goes { Here, /** A tab of its own. */ Tab, /** One at the end, while the one in front stays. */ Behind, Window, /** It's only mounted. */ Stay }
 
 impl App {
     pub fn new(theme: Theme, waker: Waker, choose: Option<Choose>, places: Vec<std::ffi::OsString>) -> Self {
@@ -379,7 +384,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
+            places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
@@ -797,7 +802,7 @@ impl App {
 
     /// What a double click does. `launch` always hands files to their program, even archives.
     pub fn open(&mut self, e: &Entry, launch: bool) {
-        if let Loc::Net(_) = self.tab().loc { self.open_place(&Target::Remote(e.path.to_string_lossy().into_owned()), false); }
+        if let Loc::Net(_) = self.tab().loc { self.open_place(&Target::Remote(e.path.to_string_lossy().into_owned()), Goes::Here); }
         else if self.tab().loc == Loc::Trash { self.properties(vec![e.clone()]); }
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
         else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
@@ -824,14 +829,29 @@ impl App {
         for f in files { self.check("打不开文件", apps::open(&[f.path])); }
     }
 
-    pub fn open_place(&mut self, t: &Target, new_tab: bool) {
-        match t.clone() {
-            Target::Dir(p) => if new_tab { self.open_tab(Loc::Dir(p)) } else { self.go(Loc::Dir(p)) },
-            Target::Trash => if new_tab { self.open_tab(Loc::Trash) } else { self.go(Loc::Trash) },
-            Target::Recent => if new_tab { self.open_tab(Loc::Recent) } else { self.go(Loc::Recent) },
-            Target::Remote(u) => self.connect(u, None, if new_tab { Goes::Tab } else { Goes::Here }),
-            Target::Device(d) => self.spawn(move || Some(places::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), Msg::Go))),
-        }
+    pub fn open_place(&mut self, t: &Target, to: Goes) {
+        let loc = match t.clone() {
+            Target::Dir(p) => Loc::Dir(p),
+            Target::Trash => Loc::Trash,
+            Target::Recent => Loc::Recent,
+            // Another window connects by itself. What a window is started with can be seen by everyone, so not the password.
+            Target::Remote(u) if to == Goes::Window => Loc::Net(remote::address(&u).uri),
+            Target::Remote(u) => return self.connect(u, None, to),
+            Target::Device(d) => {
+                if self.devices.iter().any(|p| p.target == *t && p.drive.as_ref().is_some_and(|d| self.leaving.iter().any(|l| l.0 == d.device))) { return; }
+                return self.spawn(move || Some(drives::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), |p| Msg::Mounted(p, to))));
+            }
+        };
+        self.open_at(loc, to);
+    }
+    fn open_at(&mut self, l: Loc, to: Goes) {
+        match to { Goes::Here => self.go(l), Goes::Tab => self.open_tab(l), Goes::Behind => { let t = self.new_tab(l); self.tabs.push(t); } Goes::Window => self.open_window(l), Goes::Stay => {} }
+    }
+    pub fn open_window(&mut self, l: Loc) {
+        // After an update the file this runs from is gone, and the installed one is newer.
+        let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| "bowu".into());
+        let at = match l { Loc::Dir(p) => p.into_os_string(), l => l.text().into() };
+        self.program(&exe.to_string_lossy(), &[&at]);
     }
 
     /// A password in the address only goes to where gio asks for it.
@@ -845,11 +865,44 @@ impl App {
         });
     }
 
-    pub fn eject(&mut self, device: String, mount: &Path) {
+    /// Unmounts a place, or with `out` has its whole drive ready to be pulled out.
+    pub fn eject(&mut self, p: &Place, out: bool) {
+        let drive = p.drive.clone().filter(|_| out);
+        let (device, mounts) = match (drive, &p.eject, &p.target) { (Some(d), ..) => (d.device, d.mounts), (None, Some(d), Target::Dir(m)) if !out => (d.clone(), vec![m.clone()]), _ => return };
+        // Pressed twice, or it's a part of what's going already.
+        if self.leaving.iter().any(|l| l.0 == device || l.1.iter().any(|m| mounts.contains(m))) { return; }
+        let fail = if out { "移除失败" } else { "卸载失败" };
+        if self.jobs.iter().flat_map(|j| &j.on).any(|p| mounts.iter().any(|m| p.starts_with(m) || m.starts_with(p))) { return self.fail(fail, format!("“{}”正在使用", p.label)); }
+        self.leave_drive(&mounts);
+        self.leaving.push((device.clone(), mounts));
+        let (id, progress) = self.job(if out { "正在移除" } else { "正在卸载" });
+        let job = self.jobs.last_mut().unwrap();
+        (job.what, job.stops) = (p.label.clone(), !device.contains("://"));
+        let (label, key) = (p.label.clone(), p.key());
+        let say = out.then_some(if device.starts_with("/dev/sr") { "已弹出" } else { "可以拔出" });
+        self.spawn(move || {
+            let r = if out { drives::take_out(&device, &key, &progress) } else { drives::unmount(&device, &label, &progress) };
+            Some(Msg::Left { id, device, fail, r, say })
+        });
+    }
+    /// Whether it's on a drive that's being unmounted, so that nothing begins to read it.
+    pub fn is_leaving(&self, p: &Path) -> bool { self.leaving.iter().any(|l| l.1.iter().any(|m| p.starts_with(m))) }
+    /// Gets everything of ours out of there: tabs, previews and what makes them.
+    fn leave_drive(&mut self, mounts: &[PathBuf]) {
+        let on = |p: &Path| mounts.iter().any(|m| p.starts_with(m));
         for i in 0..self.tabs.len() {
-            if matches!(&self.tabs[i].loc, Loc::Dir(p) if p.starts_with(mount)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(bowu_core::home())); self.switch(cur); }
+            if matches!(&self.tabs[i].loc, Loc::Dir(p) if on(p)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(bowu_core::home())); self.switch(cur); }
+            let t = &mut self.tabs[i];
+            t.selected.retain(|p| !on(p));
+            t.away.retain(|e| !on(&e.path));
         }
-        self.spawn(move || Some(match places::unmount(&device) { Ok(()) => Msg::Plugged, Err(e) => Msg::Error("卸载失败".into(), e) }));
+        if self.large.as_ref().is_some_and(|q| on(&q.entry.path)) { self.large = None; }
+        for at in [Spot::Side, Spot::Over] { if self.spot(at).wanted().is_some_and(|e| on(&e.path)) { self.look_away(at); } }
+        // Counting what's in a folder keeps it open.
+        { let mut s = self.sum.borrow_mut(); if s.paths.iter().any(|p| on(p)) { s.stop.store(true, Relaxed); *s = Sum::default(); } }
+        { let mut w = self.thumb_queue.lock().unwrap(); w.here.retain(|j| !on(&j.0)); w.beside.retain(|j| !on(&j.0)); }
+        self.thumbs.borrow_mut().retain(|p, _| !on(p));
+        if std::env::current_dir().is_ok_and(|d| on(&d)) { std::env::set_current_dir("/").ok(); }
     }
 
     /// From the path bar: a folder, a file, or an address.
@@ -861,7 +914,7 @@ impl App {
             Some(r) if r.is_empty() || r.starts_with('/') => bowu_core::home().join(r.trim_start_matches('/')),
             _ => PathBuf::from(&s),
         });
-        if s.contains("://") && !s.starts_with("file:") { self.path = TextEdit::new(&remote::address(&s).uri); self.open_place(&Target::Remote(s), false); }
+        if s.contains("://") && !s.starts_with("file:") { self.path = TextEdit::new(&remote::address(&s).uri); self.open_place(&Target::Remote(s), Goes::Here); }
         else if p.is_dir() {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
@@ -970,18 +1023,20 @@ impl App {
     fn job_for(&mut self, label: &'static str, v: &[PathBuf]) -> (u64, Arc<Progress>) {
         let r = self.job(label);
         self.jobs.last_mut().unwrap().what = if let [p] = v { p.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { format!("{} 项", v.len()) };
+        self.jobs.last_mut().unwrap().on = v.to_vec();
         r
     }
 
     fn job(&mut self, label: &'static str) -> (u64, Arc<Progress>) {
         self.next += 1;
         let progress = Arc::<Progress>::default();
-        self.jobs.push(Job { id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped });
+        self.jobs.push(Job { id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false });
         (self.next, progress)
     }
 
     pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) {
         let (id, p) = self.job_for(match kind { Kind::Copy => "正在复制", Kind::Move => "正在移动", Kind::Link => "正在创建链接" }, &sources);
+        self.jobs.last_mut().unwrap().on.extend(sources.iter().filter_map(|p| p.file_name()).map(|n| dir.join(n)));
         self.spawn(move || Some(Msg::Done(id, kind, ops::transfer(kind, &sources, &dir, how, &p))));
     }
 
@@ -1027,7 +1082,7 @@ impl App {
         self.forget(v.clone());
         let items = self.trash_items(&v);
         let in_trash = self.tab().loc == Loc::Trash;
-        let (id, _) = self.job("正在删除");
+        let (id, _) = self.job_for("正在删除", &v);
         self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items).err().into_iter().collect() } else { ops::delete(&v) })));
     }
 
@@ -1038,11 +1093,13 @@ impl App {
     pub fn restore(&mut self) {
         let items = self.trash_items(&self.chosen_paths());
         let (id, _) = self.job("正在还原");
+        self.jobs.last_mut().unwrap().on = vec!["/".into()];
         self.spawn(move || Some(Msg::Refresh(id, ops::restore(items).err().into_iter().collect())));
     }
 
     pub fn empty_trash(&mut self) {
         let (id, _) = self.job("正在清空回收站");
+        self.jobs.last_mut().unwrap().on = vec!["/".into()];
         self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().and_then(ops::purge).err().into_iter().collect())));
     }
 
@@ -1102,6 +1159,7 @@ impl App {
         let Some(u) = (if back { &mut self.undo } else { &mut self.redo }).pop() else { return };
         self.forget(u.touched());
         let (id, p) = self.job(if back { "正在撤销" } else { "正在重做" });
+        self.jobs.last_mut().unwrap().on = u.touched();
         self.spawn(move || {
             let mut errors = vec![];
             let other = u.back(&p, &mut errors);
@@ -1167,7 +1225,7 @@ impl App {
             }
             Tool::Png => self.convert("正在转换图片", actions::to_png),
             Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读取多媒体信息失败".into(), e) })); },
-            Tool::Own => { let (id, _) = self.job("正在更改所有者"); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
+            Tool::Own => { let (id, _) = self.job_for("正在更改所有者", &v); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
             Tool::CopyPath | Tool::Compress | Tool::Gif => {}
         }
     }
@@ -1176,7 +1234,7 @@ impl App {
 
     /// Every section with all it could show.
     pub fn sections(&self) -> [(&'static str, &'static str, Vec<Place>); 3] {
-        let one = |label: &str, icon, target| Place { label: label.into(), icon, target, eject: None };
+        let one = |label: &str, icon, target| Place { label: label.into(), icon, target, eject: None, drive: None };
         let mut devices = vec![one("文件系统", "drive-harddisk-system-symbolic", Target::Dir("/".into()))];
         let places = self.places.iter().filter(|p| self.choose.is_none() || p.target != Target::Trash).cloned().collect();
         devices.extend(self.devices.iter().chain(&self.phones).cloned());
@@ -1379,17 +1437,20 @@ impl App {
         }
     }
 
-    pub fn properties(&mut self, entries: Vec<Entry>) {
+    pub fn properties(&mut self, entries: Vec<Entry>) { let trash = self.tab().loc == Loc::Trash; self.show_properties(entries, trash); }
+    /// Of a place in the sidebar, whatever is on screen.
+    pub fn place_properties(&mut self, p: PathBuf) { self.spawn(move || Some(Entry::read(p).map_or_else(|e| Msg::Error("读取属性失败".into(), e.to_string()), Msg::Properties))); }
+    fn show_properties(&mut self, entries: Vec<Entry>, trash: bool) {
         let stop = Arc::<AtomicBool>::default();
         let (paths, st): (Vec<PathBuf>, _) = (entries.iter().map(|e| e.path.clone()).collect(), stop.clone());
         self.spawn(move || {
             let sum = paths.iter().map(|p| ops::total_size(p, &st)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             Some(Msg::Size(sum, st))
         });
-        let folder = match &entries[..] { [e] if e.is_dir && self.tab().loc != Loc::Trash => Some(e.path.clone()), _ => None };
+        let folder = match &entries[..] { [e] if e.is_dir && !trash => Some(e.path.clone()), _ => None };
         let free = folder.is_some().then_some(None);
         if let Some(p) = folder { let st = stop.clone(); self.spawn(move || Some(Msg::Free(bowu_core::free_space(&p), st))); }
-        self.dialog = Some(Dialog::Properties { entries, size: None, free, stop });
+        self.dialog = Some(Dialog::Properties { entries, size: None, free, trash, stop });
     }
 
     pub fn set_mode(&mut self, change: impl FnOnce(u32) -> u32) {
@@ -1704,7 +1765,7 @@ impl App {
                 // Several may have failed or want a password, and each gets its say.
                 if r.is_err() && self.dialog.is_some() { self.unsaid.push_back(Msg::Opened(id, uri, r, to)); return; }
                 match r {
-                    Ok(l) => { match to { Goes::Here => self.go(l), Goes::Tab => self.open_tab(l), Goes::Behind => { let t = self.new_tab(l); self.tabs.push(t); } } self.refresh_devices(); }
+                    Ok(l) => { self.open_at(l, to); self.refresh_devices(); }
                     Err(Failed::Other(e)) => self.fail("连接失败", format!("{uri}\n{e}")),
                     Err(Failed::Password(wrong)) => {
                         let mut user = TextEdit::new(&remote::address(&uri).user.unwrap_or_else(|| std::env::var("USER").unwrap_or_default()));
@@ -1716,7 +1777,20 @@ impl App {
                 }
             }
             Msg::Apps(a) => self.apps = Arc::new(a),
-            Msg::Go(p) => { self.go(Loc::Dir(p)); self.refresh_devices(); }
+            Msg::Mounted(p, to) => { self.open_at(Loc::Dir(p), to); self.refresh_devices(); }
+            Msg::Left { id, device, fail, r, say } => {
+                self.end_job(id, vec![]);
+                self.leaving.retain(|l| l.0 != device);
+                self.refresh_devices();
+                match r {
+                    // It may have taken minutes, and whoever waited looks away.
+                    Ok(true) => if let Some(s) = say { self.said = Some((s, Instant::now() + Duration::from_secs(6))); },
+                    Ok(false) => {}
+                    Err(e) if self.dialog.is_some() => self.unsaid.push_back(Msg::Error(fail.into(), e)),
+                    Err(e) => self.fail(fail, e),
+                }
+            }
+            Msg::Properties(e) => if self.dialog.is_none() { self.show_properties(vec![e], false); },
             Msg::Error(t, b) => self.fail(&t, b),
             Msg::Done(id, kind, r) => {
                 let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
@@ -2133,6 +2207,53 @@ pub mod tests {
         assert_eq!(locs(&s), [net("1")]);
     }
 
+    /// A place on a stick with two partitions, there or not.
+    fn stick(d: &Path, mounted: bool) -> Place {
+        let m = d.join("stick");
+        Place { label: "stick".into(), icon: "", target: if mounted { Target::Dir(m.clone()) } else { Target::Device("/dev/no-such1".into()) }, eject: mounted.then(|| "/dev/no-such1".into()), drive: Some(drives::Drive { device: "/dev/no-such".into(), mounts: if mounted { vec![m, d.join("other")] } else { vec![] } }) }
+    }
+    #[test]
+    fn menus_of_places() {
+        let says = |p: &Place| crate::menu::place(p).iter().map(|i| match i { crate::menu::Item::Do { label, .. } => label.as_str(), _ => "|" }.to_owned()).collect::<Vec<_>>().join(" ").replace("打开 在新标签页中打开 在新窗口中打开 | ", "");
+        let d = Path::new("/run/media/me");
+        assert_eq!(says(&stick(d, true)), "卸载 安全移除 | 在侧栏隐藏 | 属性…");
+        assert_eq!(says(&stick(d, false)), "挂载 安全移除 | 在侧栏隐藏");
+        assert_eq!(says(&Place { drive: None, ..stick(d, true) }), "卸载 | 在侧栏隐藏 | 属性…");
+        let plain = |target| Place { label: "x".into(), icon: "", target, eject: None, drive: None };
+        assert_eq!(says(&plain(Target::Dir("/none".into()))), "在侧栏隐藏 | 属性…");
+        assert_eq!(says(&plain(Target::Trash)), "清空回收站… | 在侧栏隐藏");
+        assert_eq!(says(&plain(Target::Remote("network:///".into()))), "在侧栏隐藏");
+        // A chooser opens no windows and unmounts nothing.
+        let (mut s, _) = app("place-chooser", "a");
+        s.choose = Some(Choose::new(crate::request::Request::read("open\n")));
+        s.open_menu(0.0, 0.0, crate::menu::place(&stick(d, true)));
+        assert_eq!(s.menu.as_ref().unwrap().items.iter().filter_map(|i| match i { crate::menu::Item::Do { label, .. } => Some(label.as_str()), _ => None }).collect::<Vec<_>>(), ["打开", "属性…"]);
+    }
+    #[test]
+    fn a_drive_is_left_before_it_goes() {
+        let (mut s, d) = app("leave", "stick/in/x other/y home/z");
+        let p = stick(&d, true);
+        // Not while something is copied there.
+        let (id, _) = s.job_for("正在复制", &[d.join("home/z")]);
+        s.jobs.last_mut().unwrap().on.push(d.join("other/z"));
+        s.eject(&p, true);
+        assert!(matches!(&s.dialog, Some(Dialog::Message(t, b)) if t == "移除失败" && b == "“stick”正在使用") && s.leaving.is_empty());
+        (s.dialog, s.jobs) = (None, vec![]);
+        s.end_job(id, vec![]);
+        s.go(Loc::Dir(d.join("stick/in")));
+        s.open_tab(Loc::Dir(d.join("home")));
+        s.open_tab(Loc::Dir(d.join("other")));
+        // Pressed twice, and one part of it as well.
+        for out in [true, true, false] { s.eject(&p, out); }
+        assert_eq!((s.jobs.len(), s.leaving.len()), (1, 1));
+        assert_eq!(s.tabs.iter().map(|t| t.loc.clone()).collect::<Vec<_>>(), [Loc::Dir(bowu_core::home()), Loc::Dir(d.join("home")), Loc::Dir(bowu_core::home())]);
+        assert!(s.is_leaving(&d.join("stick/in/x")) && !s.is_leaving(&d.join("home")));
+        // There's no such drive. What's typed in meanwhile stays.
+        s.dialog = Some(Dialog::NewDir(TextEdit::new("x")));
+        wait(&mut s);
+        assert!(s.leaving.is_empty() && matches!(s.dialog, Some(Dialog::NewDir(_))) && matches!(s.unsaid.pop_front(), Some(Msg::Error(t, b)) if t == "移除失败" && !b.is_empty()));
+    }
+
     #[test]
     fn free_space_is_told_of_a_single_folder() {
         let (mut s, d) = app("room", "in/x y");
@@ -2142,10 +2263,10 @@ pub mod tests {
         assert_eq!(free, Some(None));
         let free = |s: &App| match &s.dialog { Some(Dialog::Properties { free, .. }) => *free, _ => panic!() };
         // Another dialog's answer isn't for this one.
-        s.handle(Msg::Free(Some(7), Arc::default()));
+        s.handle(Msg::Free(Some((7, None)), Arc::default()));
         assert_eq!(free(&s), Some(None));
-        s.handle(Msg::Free(Some(7), stop.clone()));
-        assert_eq!(free(&s), Some(Some(7)));
+        s.handle(Msg::Free(Some((7, None)), stop.clone()));
+        assert_eq!(free(&s), Some(Some((7, None))));
         s.handle(Msg::Free(None, stop));
         assert_eq!(free(&s), None);
         s.go(Loc::Trash);

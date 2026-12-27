@@ -257,7 +257,7 @@ impl App {
     /// Before each frame.
     pub fn look_over(&mut self, p: &mut Painter, w: f32, h: f32) {
         self.follow_quick();
-        if self.large.as_ref().is_some_and(|q| q.tab != self.tab().id || q.columns != self.columns()) { self.large = None; }
+        if self.large.as_ref().is_some_and(|q| q.tab != self.tab().id || q.columns != self.columns() || self.is_leaving(&q.entry.path)) { self.large = None; }
         let Some(q) = &self.large else { return self.look_in(Spot::Over, p, None, 0.0, [1; 2]) };
         let (k, l, e, first) = (self.scale.get(), look(self), q.entry.clone(), q.first);
         let room = [(w * 0.92).min(w - 16.0) - PAD * 2.0, (h * 0.92).min(h - 16.0) - PAD - FOOT].map(|v| v.max(40.0));

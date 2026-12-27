@@ -145,7 +145,7 @@ pub fn unmount(uri: &str) -> Result<(), String> { out(&["mount", "-u", uri]).map
 pub fn mounts() -> (Vec<Place>, Vec<Place>) {
     let s = out(&["mount", "-li"]).unwrap_or_default();
     let shares = parse_shares(&s).into_iter().filter_map(|(label, uri)| {
-        Some(Place { label, icon: "folder-remote-symbolic", eject: Some(uri.clone()), target: if lists_only(&uri) { Target::Remote(uri) } else { Target::Dir(local(&uri)?) } })
+        Some(Place { label, icon: "folder-remote-symbolic", eject: Some(uri.clone()), drive: None, target: if lists_only(&uri) { Target::Remote(uri) } else { Target::Dir(local(&uri)?) } })
     }).collect();
     (phones(&s), shares)
 }
@@ -160,7 +160,7 @@ fn phones(s: &str) -> Vec<Place> {
         // A mounted one is an ordinary folder, with an eject button.
         let dir = if mounted { local(&uri) } else { None };
         let icon = if uri.starts_with("gphoto2:") { "camera-photo-symbolic" } else { "phone-symbolic" };
-        Place { label, icon, eject: dir.is_some().then(|| uri.clone()), target: dir.map_or(Target::Remote(uri), Target::Dir) }
+        Place { label, icon, eject: dir.is_some().then(|| uri.clone()), drive: None, target: dir.map_or(Target::Remote(uri), Target::Dir) }
     }).collect()
 }
 

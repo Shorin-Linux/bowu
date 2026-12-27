@@ -22,14 +22,14 @@ use crate::fade::{Bar, Fade};
 use crate::keys;
 use crate::menu::{self, Item};
 use crate::prefs::View;
-use crate::state::{App, Dialog, Loc};
+use crate::state::{App, Dialog, Goes, Loc};
 use crate::view::{self, Grid};
 
 /// What pressing something does.
 #[derive(Clone)]
 pub enum Act {
     /** Swallows the press. */ Nothing,
-    MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(String, PathBuf), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
+    MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(Place), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
     /** The folder's own ground beside its files. */ Around, Area, File(usize), /** In the folder above, and in the one at the right. */ Above(usize), Under(usize), Bar(Strip), Sort(SortBy), CloseMenu, Item(bool, usize),
     OpenUrl(&'static str),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
@@ -187,8 +187,8 @@ impl App {
             Act::MainMenu => { let v = menu::main(self); self.open_menu(8.0, 48.0, v); }
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
-            Act::Place(p) => self.open_place(&p.target, false),
-            Act::Eject(d, m) => self.eject(d, &m),
+            Act::Place(p) => self.open_place(&p.target, Goes::Here),
+            Act::Eject(p) => self.eject(&p, p.drive.is_some()),
             Act::Tab(i) => self.switch(i), Act::CloseTab(i) => self.close_tab(i, w),
             Act::Jobs => self.jobs_open = !self.jobs_open,
             Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
@@ -299,7 +299,7 @@ impl App {
             },
             (Button::Left, Act::Seek) => { self.ui.held = Held::Seek; self.motion(x, y, w); }
             (Button::Left, _) => self.ui.held = Held::On(key),
-            (Button::Middle, Act::Place(p)) => { let t = p.target.clone(); self.open_place(&t, true); }
+            (Button::Middle, Act::Place(p)) => { let t = p.target.clone(); self.open_place(&t, Goes::Tab); }
             (Button::Middle, Act::Tab(i)) => { let i = *i; self.close_tab(i, w); }
             (Button::Middle, Act::File(i)) => { let e = self.shown().nth(*i).cloned(); if let Some(e) = e && e.is_dir && matches!(self.tab().loc, Loc::Dir(_)) { let c = self.cur; self.open_tab(Loc::Dir(e.path)); self.switch(c); } }
             (Button::Right, Act::File(i)) => {
