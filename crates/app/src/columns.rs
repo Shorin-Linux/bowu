@@ -669,7 +669,6 @@ pub fn status(s: &App) -> String {
     if n > 0 { if marked.iter().all(|e| !e.is_dir) { p.push(human_size(marked.iter().map(|e| e.size).sum())); } } else { p.extend(crate::view::counts(s)); }
     if !t.pattern.is_empty() { let (n, all) = t.found(&t.pattern); p.push(format!("查找“{}”：{}", t.pattern, if all == 0 { "无结果".into() } else { format!("{n}/{all}") })); }
     if let Some(r) = t.cursor_row() { p.push(format!("{}/{}", r + 1, t.shown.len())); }
-    if let Some(n) = t.free { p.push(format!("可用 {}", human_size(n))); }
     p.join("  |  ")
 }
 

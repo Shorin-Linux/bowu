@@ -176,7 +176,6 @@ fn status_text(s: &App) -> String {
         if !dirs { p.push(bowu_core::human_size(size)); }
         else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| bowu_core::human_size(b + size))); }
     }
-    if let Some(n) = t.free { p.push(format!("可用 {}", bowu_core::human_size(n))); }
     p.join("  |  ")
 }
 /// What's in the folder. Nothing if it's empty, as that's said in its place.
@@ -711,7 +710,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); format!("设为{}{d}{}的默认程序", if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }) }, *default, Act::Default).grow(1.0);
             ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
         }
-        Dialog::Properties { entries, size, .. } => {
+        Dialog::Properties { entries, size, free, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
             let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", bowu_core::human_size(b)) } else { format!("{}（{b} 字节）", bowu_core::human_size(b)) });
             let mut v = vec![];
@@ -719,7 +718,9 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 v.push(row().w_full().center_x().child(file_picture(s, e, 64.0, false, Turn::Now)));
                 v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
                 if e.is_link && let Ok(t) = std::fs::read_link(&e.path) { v.push(line("链接到", t.display().to_string())); }
-                v.extend([line("大小", total), line("修改时间", when(e)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
+                v.push(line("大小", total));
+                if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), bowu_core::human_size))); }
+                v.extend([line("修改时间", when(e)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
                 if s.tab().loc != Loc::Trash {
                     v.push(el().h(1.0).w_full().fill(a(l.border, 0.6)));
                     for (who, shift) in [("所有者", 6), ("群组", 3), ("其他人", 0)] {
@@ -848,6 +849,21 @@ fn mode(m: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_status_is_about_the_folder() {
+        for (n, view) in [View::Icons, View::Columns].into_iter().enumerate() {
+            let (mut s, _) = crate::state::tests::app(&format!("status-{n}"), "full/in/x full/a full/b");
+            s.prefs.view = view;
+            let says = |s: &App| if s.columns() { columns::status(s) } else { status_text(s) };
+            let d = s.dir().unwrap();
+            let mut at = |n: &str| { s.go(Loc::Dir(d.join(n))); crate::state::tests::wait(&mut s); says(&s) };
+            std::fs::create_dir(d.join("empty")).unwrap();
+            assert_eq!(at("empty"), "");
+            let size = bowu_core::human_size(["a", "b"].map(|n| d.join("full").join(n).metadata().unwrap().len()).iter().sum());
+            assert_eq!(at("full"), format!("1 个文件夹  |  2 个文件：{size}{}", if view == View::Columns { "  |  1/3" } else { "" }));
+        }
+    }
 
     #[test]
     fn the_name_keeps_room_beside_the_buttons() {

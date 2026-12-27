@@ -67,7 +67,6 @@ pub struct Tab {
     pub cursor: Option<PathBuf>,
     pub loading: bool,
     pub error: Option<String>,
-    pub free: Option<u64>,
     pub search: Option<TextEdit>,
     trash: Vec<TrashItem>,
     /// Newest request; older answers are dropped.
@@ -104,7 +103,7 @@ impl Tab {
     pub fn new(id: u64, loc: Loc) -> Tab {
         Tab {
             id, loc, back: vec![], forward: vec![], entries: vec![], shown: vec![], selected: HashSet::new(), anchor: None, cursor: None,
-            loading: false, error: None, free: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, rest: None, stale: false, asked: None, reveal: vec![], since: 0,
+            loading: false, error: None, search: None, trash: vec![], serial: 0, stop: Arc::default(), watch: None, rest: None, stale: false, asked: None, reveal: vec![], since: 0,
             away: vec![], row: 0, aimed: false, visual: None, clicked: None, end: None, find: None, origin: None, pattern: String::new(), partial: false, memory: HashMap::new(),
         }
     }
@@ -173,7 +172,8 @@ pub enum Dialog {
     EmptyTrash,
     Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool, to: Goes },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
-    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, stop: Arc<AtomicBool> },
+    /// `free` is about the disk a single folder is on: empty until that's known, or None if it isn't shown.
+    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<u64>>, stop: Arc<AtomicBool> },
     Shortcuts,
     About,
 }
@@ -182,7 +182,7 @@ pub enum Msg {
     /// A folder other than the one on screen is watched now.
     Watched { path: PathBuf, wd: Option<i32>, by: Watcher },
     /// The last part says how the files marked elsewhere are now, if they still are.
-    List(u64, u64, Result<(Vec<Entry>, Vec<TrashItem>), String>, Option<u64>, HashMap<PathBuf, Option<Entry>>),
+    List(u64, u64, Result<(Vec<Entry>, Vec<TrashItem>), String>, HashMap<PathBuf, Option<Entry>>),
     /// The folder above.
     Above(u64, Vec<Entry>),
     Counts(Vec<(PathBuf, Option<std::time::SystemTime>, Option<(usize, usize)>)>),
@@ -204,6 +204,7 @@ pub enum Msg {
     Trashed(u64, Vec<ops::TrashItem>, Vec<String>),
     Refresh(u64, Vec<String>),
     Size((u64, u64), Arc<AtomicBool>),
+    Free(Option<u64>, Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
     Pixels(Got),
     /// What the preview shows of a file, for its newest question.
@@ -556,7 +557,6 @@ impl App {
             let t = self.tab_mut();
             t.watch = wd;
             (t.entries, t.shown, t.search, t.error) = (vec![], vec![], None, None);
-            t.free = None;
             t.selected.clear();
             (t.anchor, t.cursor) = (None, None);
             t.reveal.clear();
@@ -581,7 +581,6 @@ impl App {
         let away: Vec<PathBuf> = t.away.iter().map(|e| e.path.clone()).filter(|p| !remote::is_remote(p)).collect();
         if fresh { self.drop_thumb_queue(); }
         self.spawn(move || {
-            let free = if let Loc::Dir(p) = &loc { bowu_core::free_space(p) } else { None };
             let r = match loc {
                 Loc::Net(u) => remote::list(&u).map(|v| (v, vec![])),
                 Loc::Dir(p) => list::list(&p).map(|v| (v, vec![])).map_err(|e| e.to_string()),
@@ -593,7 +592,7 @@ impl App {
                 }).unzip()),
             };
             let away = away.into_iter().map(|p| (p.clone(), Entry::read(p).ok())).collect();
-            Some(Msg::List(id, serial, r, free, away))
+            Some(Msg::List(id, serial, r, away))
         });
         // Most folders are read in a few milliseconds: waiting that long saves an empty frame.
         if fresh {
@@ -640,7 +639,7 @@ impl App {
                 }
                 if found.len() >= 5000 { break; }
             }
-            Some(Msg::List(id, serial, Ok((found, vec![])), None, HashMap::new()))
+            Some(Msg::List(id, serial, Ok((found, vec![])), HashMap::new()))
         });
     }
 
@@ -1387,7 +1386,10 @@ impl App {
             let sum = paths.iter().map(|p| ops::total_size(p, &st)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             Some(Msg::Size(sum, st))
         });
-        self.dialog = Some(Dialog::Properties { entries, size: None, stop });
+        let folder = match &entries[..] { [e] if e.is_dir && self.tab().loc != Loc::Trash => Some(e.path.clone()), _ => None };
+        let free = folder.is_some().then_some(None);
+        if let Some(p) = folder { let st = stop.clone(); self.spawn(move || Some(Msg::Free(bowu_core::free_space(&p), st))); }
+        self.dialog = Some(Dialog::Properties { entries, size: None, free, stop });
     }
 
     pub fn set_mode(&mut self, change: impl FnOnce(u32) -> u32) {
@@ -1629,14 +1631,13 @@ impl App {
 
     fn handle(&mut self, m: Msg) {
         match m {
-            Msg::List(id, serial, r, free, away) => {
+            Msg::List(id, serial, r, away) => {
                 let Some(i) = self.tabs.iter().position(|t| t.id == id && t.serial == serial) else { return };
                 let columns = self.columns();
                 let t = &mut self.tabs[i];
                 let old = if columns { t.order() } else { vec![] };
                 (t.loading, t.partial) = (false, false);
                 t.away.retain_mut(|e| match away.get(&e.path) { Some(None) => false, Some(Some(n)) => { *e = n.clone(); true } None => true });
-                t.free = free.or(t.free);
                 match r { Ok((e, items)) => (t.entries, t.trash, t.error) = (e, items, None), Err(e) => (t.entries, t.trash, t.error) = (vec![], vec![], Some(e)) }
                 self.arrange_from(i, old);
                 self.apply_reveal(i);
@@ -1738,6 +1739,7 @@ impl App {
             }
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
+            Msg::Free(n, st) => if let Some(Dialog::Properties { free, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *free = n.map(Some); },
             Msg::Thumb(p, m, t) => {
                 self.thumb_queue.lock().unwrap().doing.remove(&p);
                 if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); }
@@ -1822,11 +1824,11 @@ fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, mime: &str) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     /// A window's state without the window, in columns, on a new folder with these files. Settings and trash are the test's own.
-    fn app(name: &str, files: &str) -> (App, PathBuf) {
+    pub fn app(name: &str, files: &str) -> (App, PathBuf) {
         static OWN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let own = OWN.get_or_init(|| {
             // Beside the test program. What the last run left goes first.
@@ -1848,7 +1850,7 @@ mod tests {
     /// A file with its own path in it.
     fn put(p: &Path) { std::fs::create_dir_all(p.parent().unwrap()).unwrap(); std::fs::write(p, p.to_str().unwrap()).unwrap(); }
     /// Until everything asked for is done.
-    fn wait(s: &mut App) {
+    pub fn wait(s: &mut App) {
         let end = Instant::now() + Duration::from_secs(10);
         while !s.jobs.is_empty() || s.tab().loading || s.above.loading { let m = s.rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("it takes too long"); s.handle(m); }
     }
@@ -2129,6 +2131,25 @@ mod tests {
         assert_eq!(locs(&s), [Loc::Dir(bowu_core::home())]);
         s.handle(Msg::Opened(0, String::new(), Ok(net("1")), Goes::Here));
         assert_eq!(locs(&s), [net("1")]);
+    }
+
+    #[test]
+    fn free_space_is_told_of_a_single_folder() {
+        let (mut s, d) = app("room", "in/x y");
+        let of = |s: &mut App, v: &[&str]| { s.properties(v.iter().map(|n| Entry::read(d.join(n)).unwrap()).collect()); match &s.dialog { Some(Dialog::Properties { free, stop, .. }) => (*free, stop.clone()), _ => panic!() } };
+        assert_eq!((of(&mut s, &["y"]).0, of(&mut s, &["in", "y"]).0), (None, None));
+        let (free, stop) = of(&mut s, &["in"]);
+        assert_eq!(free, Some(None));
+        let free = |s: &App| match &s.dialog { Some(Dialog::Properties { free, .. }) => *free, _ => panic!() };
+        // Another dialog's answer isn't for this one.
+        s.handle(Msg::Free(Some(7), Arc::default()));
+        assert_eq!(free(&s), Some(None));
+        s.handle(Msg::Free(Some(7), stop.clone()));
+        assert_eq!(free(&s), Some(Some(7)));
+        s.handle(Msg::Free(None, stop));
+        assert_eq!(free(&s), None);
+        s.go(Loc::Trash);
+        assert_eq!(of(&mut s, &["in"]).0, None);
     }
 
     #[test]
