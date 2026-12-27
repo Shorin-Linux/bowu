@@ -24,7 +24,7 @@ pub enum Cmd {
 #[derive(Clone, Debug)]
 pub enum Item { Do { label: String, icon: String, hint: &'static str, cmd: Cmd, on: bool }, Sub { label: String, icon: String, items: Vec<Item> }, Line }
 
-pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize>, /** The files it's about. None if it isn't about files, empty for the open folder, whatever is under the cursor. */ pub on: Option<Vec<Entry>> }
+pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize>, /** The files it's about. None if it isn't about files, empty for the open folder, whatever is under the cursor. */ pub on: Option<Vec<Entry>>, /** That's one in a column beside the files. */ pub beside: bool }
 
 fn item(label: &str, icon: &str, hint: &'static str, cmd: Cmd) -> Item { Item::Do { label: label.into(), icon: icon.into(), hint, cmd, on: true } }
 fn off(i: Item, on: bool) -> Item { match i { Item::Do { label, icon, hint, cmd, .. } => Item::Do { label, icon, hint, cmd, on }, i => i } }
@@ -54,7 +54,7 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
 impl Menu {
     pub fn new(x: f32, y: f32, items: Vec<Item>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None, on: None }
+        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None, on: None, beside: false }
     }
 }
 
@@ -107,10 +107,19 @@ pub fn background(s: &App, clip: &[String]) -> Vec<Item> {
 
 pub fn has_files(clip: &[String]) -> bool { clip.iter().any(|t| t == "text/uri-list" || t == "x-special/gnome-copied-files") }
 
-/// For the selected files.
+/// For the selected files, or for one beside them.
 pub fn files(s: &App) -> Vec<Item> {
+    // The keys are for what's under the cursor.
+    fn plain(v: &mut [Item]) { for i in v { match i { Item::Do { hint, .. } => *hint = "", Item::Sub { items, .. } => plain(items), Item::Line => {} } } }
+    let mut v = about(s);
+    if s.beside { plain(&mut v); }
+    v
+}
+fn about(s: &App) -> Vec<Item> {
     let v = s.chosen();
     if let Loc::Net(_) = s.tab().loc { return vec![item("打开", "folder-open-symbolic", "Enter", Cmd::Open)]; }
+    // Only what was put there can be taken out again, not a part of it.
+    if s.tab().loc == Loc::Trash && s.beside { return vec![item("属性…", "document-properties-symbolic", "", Cmd::Properties)]; }
     if s.tab().loc == Loc::Trash {
         return vec![item("还原", "edit-undo-symbolic", "", Cmd::Restore), item("永久删除…", "edit-delete-symbolic", "Delete", Cmd::Delete), Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)];
     }
@@ -119,6 +128,8 @@ pub fn files(s: &App) -> Vec<Item> {
     let packed = v.iter().all(|e| archive::can_extract(e.mime));
     // Enter unpacks an archive, so only this opens it.
     let mut m = vec![item("打开", "folder-open-symbolic", if v.iter().any(|e| archive::is_archive(e.mime)) { "" } else { "Enter" }, Cmd::Open)];
+    // A chooser's answer is what's picked in the middle.
+    if s.beside && s.choose.is_some() && !first.is_dir { m.clear(); }
     if one && actions::runnable(first) { m.push(item("运行", "system-run-symbolic", "", Cmd::Launch)); }
     if one && (s.tab().loc == Loc::Recent || s.tab().search.as_ref().is_some_and(|q| !q.text.is_empty())) { m.push(item("打开所在位置", "folder-symbolic", "", Cmd::ShowIn)); }
     if dirs { m.extend([item("在新标签页中打开", "tab-new-symbolic", "", Cmd::OpenTabs), item("在新窗口中打开", "window-new-symbolic", "", Cmd::OpenWindow)]); }
@@ -186,7 +197,7 @@ pub fn main(s: &App) -> Vec<Item> {
 
 pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
     if s.take_aim() { act(s, c, tx); }
-    s.aim = None;
+    (s.aim, s.beside) = (None, false);
 }
 
 fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
@@ -224,7 +235,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         },
         Cmd::Launch => for p in s.chosen_paths() { let r = actions::start(&p); s.report(r); },
         Cmd::ShowIn => if let Some(p) = s.chosen_paths().pop() { s.show_in_folder(p); },
-        Cmd::Link => if let Some(d) = s.dir() { let v = s.chosen_paths(); s.transfer(Kind::Link, v, d); },
+        Cmd::Link => if let Some(d) = s.place_for() { let v = s.chosen_paths(); s.transfer(Kind::Link, v, d); },
         Cmd::Rename => s.rename_dialog(),
         // Shift turns the item into the other one.
         Cmd::Trash if s.shift => act(s, Cmd::Delete, tx),
@@ -263,7 +274,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Custom(a) => {
             let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
-            let dir = s.dir().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(bowu_core::home);
+            let dir = s.place_for().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(bowu_core::home);
             let r = a.run(&v, &dir);
             s.report(r);
         }

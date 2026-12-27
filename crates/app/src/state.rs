@@ -15,12 +15,13 @@ use bowu_core::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
 use bowu_core::{archive, custom, thumbs, watch::Watcher};
-use bowu_ui::{edit::TextEdit, paint::Pixels, window::{Waker, Window as Tx}};
+use bowu_ui::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
 use crate::pictures::{Got, Pictures, Want};
 
 use crate::choose::Choose;
 use crate::columns::{self, Above, Counts, Visual};
+use crate::input::Act;
 use crate::menu::Menu;
 use crate::preview::{Loaded, Preview};
 use crate::prefs::{Prefs, View, ZOOM};
@@ -154,6 +155,8 @@ pub enum Dialog {
     NewFile(TextEdit, Option<PathBuf>),
     Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String> },
     Delete(Vec<PathBuf>),
+    /// Asks before these go to the trash.
+    Trash(Vec<PathBuf>),
     /// The program asking for a name would write over this.
     Overwrite(PathBuf),
     Archive { paths: Vec<PathBuf>, name: TextEdit, format: usize, password: TextEdit },
@@ -166,7 +169,7 @@ pub enum Dialog {
     /// Name, command, patterns, range, submenu.
     EditAction { at: Option<usize>, action: custom::Action, fields: [TextEdit; 5], error: &'static str },
     EmptyTrash,
-    Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool },
+    Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool, to: Goes },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
     Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, stop: Arc<AtomicBool> },
     Shortcuts,
@@ -191,7 +194,7 @@ pub enum Msg {
     Info(PathBuf, Vec<(&'static str, String)>),
     Sum((u64, u64), Arc<AtomicBool>),
     Plugged,
-    Opened(u64, String, Result<Loc, Failed>, bool),
+    Opened(u64, String, Result<Loc, Failed>, Goes),
     Apps(Vec<Program>),
     Go(PathBuf),
     Error(String, String),
@@ -235,6 +238,8 @@ pub struct App {
     /// Set when the window is there to choose files for another program.
     pub choose: Option<Choose>,
     pub dialog: Option<Dialog>,
+    /// The button that was moved to with the keys, and in which kind of dialog.
+    picked: Option<(std::mem::Discriminant<Dialog>, usize)>,
     pub jobs: Vec<Job>,
     /// Whether the list of running jobs is open.
     pub jobs_open: bool,
@@ -259,22 +264,34 @@ pub struct App {
     pub chord: Option<Instant>,
     /// What a menu is about, while one of its commands runs. Empty when that's the open folder.
     pub aim: Option<Vec<Entry>>,
+    /// Whether that's something in a column beside the files, which has a folder of its own.
+    pub beside: bool,
     /// Counts the user's own moves: of the cursor, and to other folders.
     pub stepped: u64,
     /// The folder the open dialog makes something in.
     place: Option<PathBuf>,
+    /// Answers about places that wait for the open dialog to close.
+    unsaid: std::collections::VecDeque<Msg>,
     pub ui: crate::input::Ui,
     pub reads: Vec<(u64, Read)>,
     icons: bowu_core::icons::Icons,
-    /// Icons and previews are decoded apart, so a big photo doesn't hold up icons.
-    decoders: [Pictures; 2],
+    /// Icons, previews and those beside the files are decoded apart, so a big photo holds up neither icons nor the folder on screen.
+    decoders: [Pictures; 3],
     pics: RefCell<HashMap<(PathBuf, u32, bool), Rc<Pic>>>,
     asked: RefCell<HashMap<u32, (PathBuf, u32, bool)>>,
     pub frame: u64,
     thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
+    /// What this frame could use beside the files: previews to make, and ones to decode.
+    wishes: RefCell<(Vec<ThumbJob>, Vec<(PathBuf, u32)>)>,
+    /// Those of the last frame that aren't being decoded yet.
+    later: RefCell<Vec<(PathBuf, u32)>>,
     /// When to look again at files on screen that were still being written.
     pub settle: Cell<Option<Instant>>,
+    /// A key is held down, and what waits for its release.
+    pub held: bool, pub put_off: Cell<bool>,
+    /// Whether a folder's files come over the network.
+    far: RefCell<HashMap<PathBuf, bool>>,
     /// Icons by file type, whether it's a program, and size. Saves most lookups while scrolling.
     quick: RefCell<HashMap<(&'static str, bool, u32), Rc<Pic>>>,
     pub preview: Preview,
@@ -292,26 +309,53 @@ pub struct App {
 }
 
 type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
-/// Previews still to make, and how many threads are making them.
+/// Previews still to make, and how many threads are making them. What's `beside` the files has a thread of its own, which
+/// helps with the folder on screen first. `doing` is what that one has taken, until the answer is here.
 #[derive(Default)]
-struct ThumbQueue(std::sync::Mutex<(Vec<ThumbJob>, usize)>);
+struct Thumbs { here: Vec<ThumbJob>, busy: usize, beside: Vec<ThumbJob>, helper: bool, doing: HashSet<PathBuf> }
+type ThumbQueue = std::sync::Mutex<Thumbs>;
+
+/// Whether a preview may be asked for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Turn { Now, /** After those of the folder on screen, and once the cursor rests. */ Later, /** Only what's there already. */ Never }
+
+impl Thumbs {
+    fn next(&mut self, helper: bool) -> Option<ThumbJob> {
+        self.here.pop().or_else(|| { let j = (helper && !self.beside.is_empty()).then(|| self.beside.remove(0))?; self.doing.insert(j.0.clone()); Some(j) })
+    }
+}
 
 enum Thumb { Wait, None, File(PathBuf) }
 
 /// A decoded picture, and the last frame it was in. None while it's on its way or can't be had.
 struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool }
 
-/// Where something from the command line leads. A file opens its folder with the file selected.
-fn place(a: &std::ffi::OsStr) -> (Loc, Vec<PathBuf>) {
-    match a.to_str() {
-        Some(a) if a.starts_with("trash:") => return (Loc::Trash, vec![]),
-        Some(a) if a.starts_with("recent:") => return (Loc::Recent, vec![]),
-        _ => {}
+/// Where something from the command line leads.
+#[derive(Debug, PartialEq)]
+enum Given { /** A file opens its folder with the file selected. */ Place(Loc, Vec<PathBuf>), /** One for gvfs, which may take a while. */ Address(String) }
+fn place(a: &std::ffi::OsStr) -> Given {
+    let known = |s: &str, k: &str| s.get(..k.len()).is_some_and(|p| p.eq_ignore_ascii_case(k));
+    // Names may have a colon in them. Two slashes after it make an address in any case.
+    let there = || Path::new(a).symlink_metadata().is_ok();
+    let mut dir = PathBuf::from(a);
+    if let Some(s) = a.to_str() && let Some((scheme, rest)) = s.split_once(':') && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) && (rest.starts_with("//") || !there()) {
+        if known(s, "trash:") {
+            // What's in a folder there can't be shown, but the folder can.
+            let first = bowu_core::from_uri(&format!("file:///{}", rest.trim_start_matches('/'))).and_then(|p| p.components().nth(1).filter(|c| matches!(c, std::path::Component::Normal(_))).map(|c| bowu_core::data_dir().join("Trash/files").join(c)));
+            return Given::Place(Loc::Trash, first.filter(|p| p.symlink_metadata().is_ok()).into_iter().collect());
+        }
+        if known(s, "recent:") { return Given::Place(Loc::Recent, vec![]); }
+        if let Some(p) = bowu_core::from_uri(s) { dir = p; }
+        else if rest.starts_with("//") || known(s, "network:") || known(s, "computer:") { return Given::Address(remote::lower(s)); }
     }
-    let d = a.to_str().and_then(bowu_core::from_uri).unwrap_or_else(|| a.into());
-    let d = std::path::absolute(&d).unwrap_or(d);
-    match d.parent() { Some(p) if d.is_file() => (Loc::Dir(p.into()), vec![d.clone()]), _ => (Loc::Dir(d), vec![]) }
+    // Without the slashes at the end.
+    let d: PathBuf = std::path::absolute(&dir).unwrap_or(dir).components().collect();
+    match d.parent() { Some(p) if d.is_file() => Given::Place(Loc::Dir(p.into()), vec![d.clone()]), _ => Given::Place(Loc::Dir(d), vec![]) }
 }
+
+/// Where a place goes once it's connected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Goes { Here, /** A tab of its own. */ Tab, /** One at the end, while the one in front stays. */ Behind }
 
 impl App {
     pub fn new(theme: Theme, waker: Waker, choose: Option<Choose>, places: Vec<std::ffi::OsString>) -> Self {
@@ -320,15 +364,15 @@ impl App {
         let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
         let config = bowu_core::config_dir();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
-        let decoders = [(); 2].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
+        let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         decoders[0].prepare();
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, jobs: vec![], jobs_open: false,
+            places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
-            cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, stepped: 0, place: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), settle: Cell::default(), quick: RefCell::default(), preview: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+            cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
+            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
@@ -336,13 +380,22 @@ impl App {
             return s;
         }
         if places.is_empty() && s.restore_tabs() { return s; }
-        let mut v = places.iter().map(|a| place(a));
-        let (loc, reveal) = v.next().unwrap_or_else(|| (Loc::Dir(bowu_core::home()), vec![]));
+        let mut v: Vec<Given> = places.iter().map(|a| place(a)).collect();
+        // Until an address answers there's something else to look at: the other places, or home.
+        let front = matches!(v.first(), Some(Given::Address(_)));
+        let first = v.iter().position(|g| matches!(g, Given::Place(..))).map(|i| v.remove(i));
+        let alone = first.is_none();
+        let (loc, reveal) = match first { Some(Given::Place(l, r)) => (l, r), _ => (Loc::Dir(bowu_core::home()), vec![]) };
         s.open_tab(loc);
         // A small folder has been read by now.
         s.reveal_now(reveal);
         // Only the front one is read now.
-        for (loc, reveal) in v { let t = Tab { reveal, ..s.new_tab(loc) }; s.tabs.push(t); }
+        for (i, g) in v.into_iter().enumerate() {
+            match g {
+                Given::Place(loc, reveal) => { let t = Tab { reveal, ..s.new_tab(loc) }; s.tabs.push(t); }
+                Given::Address(u) => s.connect(u, None, if i > 0 || !front { Goes::Behind } else if alone { Goes::Here } else { Goes::Tab }),
+            }
+        }
         s
     }
 
@@ -350,22 +403,30 @@ impl App {
     fn restore_tabs(&mut self) -> bool {
         let Ok(text) = std::fs::read_to_string(tabs_file()) else { return false };
         let mut front = 0;
+        // An earlier version kept passwords in there.
+        let mut told = false;
         for l in text.lines() {
             let (on, u) = l.strip_prefix('*').map_or((false, l), |u| (true, u));
-            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match bowu_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") => Loc::Net(u.into()), _ => continue } };
+            let a = remote::address(u);
+            told |= a.password.is_some();
+            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match bowu_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") && a.sound => Loc::Net(a.uri), _ => continue } };
             if on { front = self.tabs.len(); }
             let t = self.new_tab(loc);
             self.tabs.push(t);
         }
-        if self.tabs.is_empty() { return false; }
+        if self.tabs.is_empty() { if told { self.save_tabs(); } return false; }
         self.switch(front);
+        if told { self.save_tabs(); }
         true
     }
 
     pub fn save_tabs(&self) {
         if self.choose.is_some() { return; }
         let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => bowu_core::to_uri(p), l => l.text() })).collect();
-        std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| std::fs::write(tabs_file(), s)).ok();
+        use std::{io::Write, os::unix::fs::{OpenOptionsExt, PermissionsExt}};
+        // Where someone has been is nobody else's business.
+        let private = || { let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(tabs_file())?; f.set_permissions(std::fs::Permissions::from_mode(0o600))?; f.write_all(s.as_bytes()) };
+        std::fs::create_dir_all(tabs_file().parent().unwrap()).and_then(|()| private()).ok();
     }
 
     pub fn setup(&mut self) {
@@ -385,6 +446,7 @@ impl App {
     pub fn sender(&self) -> impl Fn(Msg) + Send + 'static { let (tx, w) = (self.tx.clone(), self.waker.clone()); move |m| { tx.send(m).ok(); w.wake(); } }
 
     pub fn refresh_devices(&self) {
+        self.far.borrow_mut().clear();
         self.spawn(|| Some(Msg::Devices(places::devices())));
         self.spawn(|| { let (p, s) = remote::mounts(); Some(Msg::Mounts(p, s)) });
     }
@@ -537,7 +599,7 @@ impl App {
 
     /// Previews of a folder that was left aren't worth making. They're asked for again on return.
     fn drop_thumb_queue(&self) {
-        let old = std::mem::take(&mut self.thumb_queue.0.lock().unwrap().0);
+        let old = std::mem::take(&mut self.thumb_queue.lock().unwrap().here);
         for (p, ..) in old { self.thumbs.borrow_mut().remove(&p); }
     }
 
@@ -649,9 +711,12 @@ impl App {
         let (ground, listed) = (v.is_empty(), matches!(self.tab().loc, Loc::Net(_)));
         v.retain(|e| listed || remote::is_remote(&e.path) || e.path.symlink_metadata().is_ok());
         if v.is_empty() && !ground { self.menu = None; self.note("文件已经不在了"); return false; }
-        self.aim = Some(v);
+        (self.aim, self.beside) = (Some(v), self.menu.as_ref().is_some_and(|m| m.beside));
         true
     }
+
+    /// Where something made from the chosen files goes: this folder, or theirs if they're in a column beside it.
+    pub fn place_for(&self) -> Option<PathBuf> { self.aim.as_ref().filter(|_| self.beside).and_then(|v| v.first()?.path.parent().map(PathBuf::from)).or_else(|| self.dir()) }
 
     pub fn click(&mut self, p: &Path, ctrl: bool, shift: bool) {
         let (mut ctrl, mut shift) = (ctrl, shift);
@@ -755,16 +820,19 @@ impl App {
             Target::Dir(p) => if new_tab { self.open_tab(Loc::Dir(p)) } else { self.go(Loc::Dir(p)) },
             Target::Trash => if new_tab { self.open_tab(Loc::Trash) } else { self.go(Loc::Trash) },
             Target::Recent => if new_tab { self.open_tab(Loc::Recent) } else { self.go(Loc::Recent) },
-            Target::Remote(u) => self.connect(u, None, new_tab),
+            Target::Remote(u) => self.connect(u, None, if new_tab { Goes::Tab } else { Goes::Here }),
             Target::Device(d) => self.spawn(move || Some(places::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), Msg::Go))),
         }
     }
 
-    fn connect(&mut self, uri: String, login: Option<(String, String)>, new_tab: bool) {
+    /// A password in the address only goes to where gio asks for it.
+    fn connect(&mut self, uri: String, login: Option<(String, String)>, to: Goes) {
         let (id, _) = self.job("正在连接");
+        let remote::Address { uri, user, password, sound } = remote::address(&uri);
+        let login = login.or_else(|| Some((user.unwrap_or_default(), password?)));
         self.spawn(move || {
-            let r = remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str())));
-            Some(Msg::Opened(id, uri, r.map(|o| match o { Opened::Dir(p) => Loc::Dir(p), Opened::Listing(u) => Loc::Net(u) }), new_tab))
+            let r = if sound { remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) } else { Err(Failed::Other("地址里有换行之类的控制字符".into())) };
+            Some(Msg::Opened(id, uri, r.map(|o| match o { Opened::Dir(p) => Loc::Dir(p), Opened::Listing(u) => Loc::Net(u) }), to))
         });
     }
 
@@ -777,14 +845,14 @@ impl App {
 
     /// From the path bar: a folder, a file, or an address.
     pub fn go_text(&mut self) {
-        let s = self.path.text.trim().to_owned();
+        let s = remote::lower(self.path.text.trim());
         if s.starts_with("trash:") && self.choose.is_none() { self.go(Loc::Trash); return; }
         if s.starts_with("recent:") { self.go(Loc::Recent); return; }
         let p = bowu_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
             Some(r) if r.is_empty() || r.starts_with('/') => bowu_core::home().join(r.trim_start_matches('/')),
             _ => PathBuf::from(&s),
         });
-        if s.contains("://") && !s.starts_with("file:") { self.open_place(&Target::Remote(s), false); }
+        if s.contains("://") && !s.starts_with("file:") { self.path = TextEdit::new(&remote::address(&s).uri); self.open_place(&Target::Remote(s), false); }
         else if p.is_dir() {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
@@ -801,8 +869,9 @@ impl App {
         let mut f = vec![("x-special/gnome-copied-files".to_owned(), format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n")).into_bytes()), ("text/uri-list".to_owned(), format!("{}\r\n", uris.join("\r\n")).into_bytes())];
         f.extend(["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"].map(|m| (m.to_owned(), text.join("\n").into_bytes())));
         tx.copy(f);
+        self.spent(&v);
         self.cut = if cut { v.into_iter().collect() } else { HashSet::new() };
-        if self.columns() { self.spent(); self.note(if cut { "已剪切" } else { "已复制" }); }
+        if self.columns() { self.note(if cut { "已剪切" } else { "已复制" }); }
     }
 
     /// Reads the first of these the clipboard has.
@@ -852,6 +921,17 @@ impl App {
         let v = crate::menu::background(self, &tx.formats());
         self.open_menu(x, y, v);
         if let Some(m) = &mut self.menu { m.on = Some(vec![]); }
+    }
+
+    /// For something in a column beside the files. It's about that alone, unless it's marked: then it's about all marks, as in the middle.
+    pub fn menu_beside(&mut self, x: f32, y: f32, e: Entry) {
+        let marked = self.marked(&e.path);
+        if !marked { (self.aim, self.beside) = (Some(vec![e]), true); }
+        let (v, on) = (crate::menu::files(self), self.chosen());
+        let beside = self.beside;
+        (self.aim, self.beside) = (None, false);
+        self.open_menu(x, y, v);
+        if let Some(m) = &mut self.menu { (m.on, m.beside) = (Some(on), beside); }
     }
 
     fn paste_uris(&mut self, s: &str, dir: PathBuf) {
@@ -915,20 +995,27 @@ impl App {
         });
     }
 
-    pub fn trash(&mut self) {
-        if self.choose.is_some() { return; }
+    /// What there is to put in the trash. What's in there already is asked about, since it would be gone.
+    fn to_trash(&mut self) -> Option<Vec<PathBuf>> {
+        if self.choose.is_some() || matches!(self.tab().loc, Loc::Net(_)) { return None; }
         let v = self.chosen_paths();
-        if v.is_empty() || matches!(self.tab().loc, Loc::Net(_)) { return; }
-        if self.tab().loc == Loc::Trash { self.dialog = Some(Dialog::Delete(v)); return; }
+        if self.tab().loc == Loc::Trash && !v.is_empty() { self.dialog = Some(Dialog::Delete(v)); return None; }
+        Some(v).filter(|v| !v.is_empty())
+    }
+    pub fn trash(&mut self) { if let Some(v) = self.to_trash() { self.trash_these(v); } }
+    pub fn ask_trash(&mut self) { if let Some(v) = self.to_trash() { self.dialog = Some(Dialog::Trash(v)); } }
+    fn trash_these(&mut self, v: Vec<PathBuf>) {
         let (id, _) = self.job_for("正在移到回收站", &v);
         self.step_off(&v);
-        self.spent();
+        self.spent(&v);
+        self.forget(v.clone());
         self.spawn(move || { let (v, e) = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
     }
 
     pub fn delete(&mut self, v: Vec<PathBuf>) {
         self.step_off(&v);
-        self.spent();
+        self.spent(&v);
+        self.forget(v.clone());
         let items = self.trash_items(&v);
         let in_trash = self.tab().loc == Loc::Trash;
         let (id, _) = self.job("正在删除");
@@ -962,6 +1049,7 @@ impl App {
     /// Search results aren't read again, so they follow what was renamed or moved. In the order it was done.
     fn follow(&mut self, moves: &[(PathBuf, PathBuf)]) {
         let to = |p: &Path| moves.iter().fold(p.to_owned(), |p, (a, b)| match p.strip_prefix(a) { Ok(r) if r.as_os_str().is_empty() => b.clone(), Ok(r) => b.join(r), Err(_) => p });
+        self.move_along(moves);
         for i in 0..self.tabs.len() {
             let t = &mut self.tabs[i];
             if moves.is_empty() || !t.searching() { continue; }
@@ -970,11 +1058,28 @@ impl App {
             self.arrange(i);
         }
     }
+    /// Tabs in a folder that has another name or place now go there too.
+    fn move_along(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let to = |p: &Path| moves.iter().fold(p.to_owned(), |p, (a, b)| match p.strip_prefix(a) { Ok(r) if r.as_os_str().is_empty() => b.clone(), Ok(r) => b.join(r), Err(_) => p });
+        for i in 0..self.tabs.len() {
+            let t = &mut self.tabs[i];
+            let Loc::Dir(d) = &t.loc else { continue };
+            let new = to(d);
+            if new == *d { continue; }
+            t.loc = Loc::Dir(new);
+            for l in t.back.iter_mut().chain(&mut t.forward) { if let Loc::Dir(d) = l { *d = to(d); } }
+            for e in &mut t.entries { e.path = to(&e.path); }
+            for p in [&mut t.cursor, &mut t.anchor].into_iter().flatten() { *p = to(p); }
+            t.memory = std::mem::take(&mut t.memory).into_iter().map(|(l, (p, r))| (if let Loc::Dir(d) = l { Loc::Dir(to(&d)) } else { l }, (to(&p), r))).collect();
+            self.arrange(i);
+            if i == self.cur { self.show_path(); }
+        }
+    }
     /// Shows what files were just renamed to.
     fn renamed(&mut self, done: Vec<(PathBuf, PathBuf)>) {
         if done.is_empty() { return self.again(); }
+        self.spent(&done.iter().map(|m| m.0.clone()).collect::<Vec<_>>());
         self.forget(done.iter().flat_map(|m| [m.0.clone(), m.1.clone()]).collect());
-        self.spent();
         self.follow(&done);
         let to = done.iter().map(|d| d.1.clone()).collect();
         self.did(Undo::Move(done));
@@ -1023,7 +1128,7 @@ impl App {
         // They'd get the same place in the archive, and one would be lost.
         let mut names = HashSet::new();
         if let Some(e) = v.iter().find(|e| !names.insert(e.path.file_name())) { let n = e.name.clone(); return self.fail("不能打成一个压缩包", format!("不同目录里都有“{n}”，放在一起会少掉一个。请先改名，或者分开压缩。")); }
-        let (Some(first), Some(dir)) = (v.first(), self.dir()) else { return };
+        let (Some(first), Some(dir)) = (v.first(), self.place_for()) else { return };
         self.place = Some(dir.clone());
         let name = if v.len() > 1 { Loc::Dir(dir).title() } else if first.is_dir { first.name.clone() } else { first.path.file_stem().unwrap_or_default().to_string_lossy().into_owned() };
         let mut e = TextEdit::new(&name);
@@ -1170,6 +1275,7 @@ impl App {
 
     /// The dialog's main button.
     pub fn confirm(&mut self) {
+        self.picked = None;
         let Some(d) = self.dialog.take() else { return };
         let made = match d {
             Dialog::Rename(p, e) => match ops::rename(&p, e.text.trim()) {
@@ -1181,6 +1287,7 @@ impl App {
             Dialog::NewFile(e, t) => self.place.take().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
             Dialog::Delete(v) => { self.delete(v); return; }
+            Dialog::Trash(v) => { self.trash_these(v); return; }
             Dialog::Overwrite(p) => { if let Some(d) = p.parent().map(Path::to_owned) { self.settle(vec![p], &d); } return; }
             Dialog::Archive { paths, name, format, password } => {
                 let Some(dir) = self.place.take() else { return };
@@ -1203,7 +1310,7 @@ impl App {
                 self.save_actions();
                 return;
             }
-            Dialog::Login { uri, user, password, .. } => { self.connect(uri, Some((user.text.trim().to_owned(), password.text.clone())), false); return; }
+            Dialog::Login { uri, user, password, to, .. } => { self.connect(uri, Some((user.text.trim().to_owned(), password.text.clone())), to); return; }
             Dialog::EmptyTrash => { self.empty_trash(); return; }
             Dialog::Conflict { kind, sources, dir, .. } => { self.start(kind, sources, dir, Conflict::KeepBoth); return; }
             Dialog::Properties { stop, .. } => { stop.store(true, Relaxed); return; }
@@ -1216,7 +1323,51 @@ impl App {
     }
 
     pub fn cancel(&mut self) {
+        self.picked = None;
         match self.dialog.take() { Some(Dialog::Properties { stop, .. }) => stop.store(true, Relaxed), Some(Dialog::EditAction { .. }) => self.dialog = Some(Dialog::Actions), _ => {} }
+    }
+
+    /// The button the keys are on, among those `answers` gives.
+    pub fn picked(&self) -> Option<usize> {
+        let d = self.dialog.as_ref()?;
+        let v = answers(d);
+        // Where Enter shouldn't choose for the user, it starts on the way out.
+        let first = || v.iter().position(|a| matches!(a, Act::Ok)).filter(|_| !matches!(d, Dialog::Overwrite(_))).or_else(|| v.iter().position(|a| matches!(a, Act::Cancel)));
+        self.picked.filter(|p| p.0 == std::mem::discriminant(d) && p.1 < v.len()).map(|p| p.1).or_else(first)
+    }
+    /// A key in a dialog that no field takes. One that's `held` down moves on, but presses nothing.
+    pub fn dialog_key(&mut self, key: &Key, m: Mods, held: bool) -> bool {
+        let Some(d) = &self.dialog else { return false };
+        let (v, kind, plain) = (answers(d), std::mem::discriminant(d), matches!(d, Dialog::Delete(_) | Dialog::Trash(_) | Dialog::EmptyTrash | Dialog::Overwrite(_)));
+        let (Some(at), n) = (self.picked(), v.len()) else {
+            match key { Key::Escape => self.cancel(), Key::Enter if !held && !matches!(d, Dialog::OpenWith { .. }) => self.confirm(), _ => return false }
+            return true;
+        };
+        let letter = match key { Key::Text(t) if !m.alt && !m.logo => t.as_str(), _ => "" };
+        let to = match key {
+            Key::Tab => (at + if m.shift { n - 1 } else { 1 }) % n,
+            Key::Left => at.saturating_sub(1),
+            Key::Right => (at + 1).min(n - 1),
+            _ if letter == "h" => at.saturating_sub(1),
+            _ if letter == "l" => (at + 1).min(n - 1),
+            Key::Escape => { self.cancel(); return true; }
+            Key::Enter if !held => { self.answer(v[at].clone()); return true; }
+            _ if letter == "y" && plain && !held => { self.confirm(); return true; }
+            _ if letter == "n" && plain && !held => { self.cancel(); return true; }
+            _ => return false,
+        };
+        self.picked = Some((kind, to));
+        true
+    }
+    /// Presses one of a dialog's buttons.
+    pub fn answer(&mut self, a: Act) {
+        match a {
+            Act::Ok => self.confirm(), Act::Cancel => self.cancel(),
+            Act::Pick(how) => { self.picked = None; if let Some(Dialog::Conflict { kind, sources, dir, .. }) = self.dialog.take() { self.start(kind, sources, dir, how); } }
+            Act::Action(i) => self.edit_action(i),
+            Act::OpenUrl(url) => { let r = apps::spawn(std::process::Command::new("xdg-open").arg(url)); self.report(r); }
+            _ => {}
+        }
     }
 
     pub fn properties(&mut self, entries: Vec<Entry>) {
@@ -1272,11 +1423,14 @@ impl App {
     fn pic(&self, file: PathBuf, px: u32, mask: bool, icon: bool) -> Option<Rc<Pixels>> {
         let key = (file, px, mask);
         if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.borrow().clone(); }
-        let id = self.ui.next_id();
-        self.decoders[!icon as usize].ask(Want { id, file: key.0.clone(), px, high: px, mask, stop: None });
-        self.asked.borrow_mut().insert(id, key.clone());
-        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon }));
+        self.ask_pic(key, !icon as usize);
         None
+    }
+    fn ask_pic(&self, key: (PathBuf, u32, bool), who: usize) {
+        let id = self.ui.next_id();
+        self.decoders[who].ask(Want { id, file: key.0.clone(), px: key.1, high: key.1, mask: key.2, stop: None });
+        self.asked.borrow_mut().insert(id, key.clone());
+        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon: who == 0 }));
     }
     /// Forgets pictures that aren't on screen, once they take this much.
     pub fn trim_pictures(&self, most: usize) {
@@ -1324,34 +1478,84 @@ impl App {
     }
 
     /// A preview once there is one. Asking starts making it.
-    pub fn thumb(&self, e: &Entry, size: f32) -> Option<Rc<Pixels>> {
+    pub fn thumb(&self, e: &Entry, size: f32, ask: Turn) -> Option<Rc<Pixels>> {
         // Every byte of a remote file comes over the wire.
         let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
         if !e.mime.starts_with("image/") && !*self.previewed.borrow_mut().entry(e.mime).or_insert_with(|| thumbs::supported(e.mime)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
-            Some((m, t)) if *m == e.modified || self.busy(e) => return if let Thumb::File(f) = t { self.pic(f.clone(), (size * self.scale.get()).round() as u32, false, false) } else { None },
+            Some((m, t)) if *m == e.modified || self.busy(e) => {
+                let (Thumb::File(f), px) = (t, (size * self.scale.get()).round() as u32) else { return None };
+                if ask == Turn::Now { return self.pic(f.clone(), px, false, false); }
+                let key = (f.clone(), px, false);
+                if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.borrow().clone(); }
+                if ask == Turn::Later && self.rests() && (key.0 != e.path || !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
+                return None;
+            }
             _ => {}
         }
+        let job = (e.path.clone(), e.modified, e.mime);
+        if ask != Turn::Now { if ask == Turn::Later && self.rests() && !self.far(&e.path) { self.wishes.borrow_mut().0.push(job); } return None; }
+        let mut work = self.thumb_queue.lock().unwrap();
+        if work.doing.contains(&e.path) { return None; }
         self.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::Wait));
-        let (path, modified, mime) = (e.path.clone(), e.modified, e.mime);
-        let q = &self.thumb_queue;
-        let mut work = q.0.lock().unwrap();
-        work.0.push((path, modified, mime));
+        work.here.push(job);
         // Two at a time leave the rest of the machine alone.
-        if work.1 < 2 {
-            work.1 += 1;
-            let (q, tx, w) = (q.clone(), self.tx.clone(), self.waker.clone());
-            std::thread::spawn(move || loop {
-                let next = { let mut work = q.0.lock().unwrap(); let n = work.0.pop(); if n.is_none() { work.1 -= 1; } n };
-                // The newest request is what's on screen now.
-                let Some((path, modified, mime)) = next else { return };
-                let t = make_thumb(&path, modified, mime);
-                tx.send(Msg::Thumb(path, modified, t)).ok();
-                w.wake();
-            });
-        }
+        if work.busy < 2 { work.busy += 1; self.make_thumbs(false); }
         None
+    }
+
+    /// A thread that makes previews until there's nothing left to do.
+    fn make_thumbs(&self, helper: bool) {
+        let (q, send) = (self.thumb_queue.clone(), self.sender());
+        std::thread::spawn(move || loop {
+            // The newest request is what's on screen now.
+            let next = { let mut w = q.lock().unwrap(); let n = w.next(helper); if n.is_none() { if helper { w.helper = false; } else { w.busy -= 1; } } n };
+            let Some((path, modified, mime)) = next else { return };
+            let t = make_thumb(&path, modified, mime);
+            send(Msg::Thumb(path, modified, t));
+        });
+    }
+
+    /// Whether the cursor has been where it is for a moment. If not, there's another look once it has.
+    fn rests(&self) -> bool {
+        // A held key takes longer to repeat than the cursor takes to rest.
+        if self.held { self.put_off.set(true); return false; }
+        let Some(at) = self.preview.rests_at().filter(|t| *t > Instant::now()) else { return true };
+        self.settle.set(Some(self.settle.get().map_or(at, |o| o.min(at))));
+        false
+    }
+    /// Whether reading this file is slow and costs others something. That's too much for a folder only passed by.
+    fn far(&self, p: &Path) -> bool {
+        let Some(d) = p.parent() else { return false };
+        if let Some(&f) = self.far.borrow().get(d) { return f; }
+        let (f, mut m) = (remote::is_far(d), self.far.borrow_mut());
+        if m.len() > 99 { m.clear(); }
+        m.insert(d.into(), f);
+        f
+    }
+    /// Before a frame is made.
+    pub fn no_wishes(&mut self) { *self.wishes.get_mut() = Default::default(); }
+    /// Has what this frame could use beside the files made. That takes the place of what an earlier one wanted.
+    pub fn grant_wishes(&mut self) {
+        let (mut jobs, pics) = std::mem::take(self.wishes.get_mut());
+        *self.later.get_mut() = pics;
+        self.decode_later();
+        let mut w = self.thumb_queue.lock().unwrap();
+        jobs.retain(|j| !w.doing.contains(&j.0));
+        w.beside = jobs;
+        if !w.beside.is_empty() && !std::mem::replace(&mut w.helper, true) { self.make_thumbs(true); }
+    }
+    /// Decodes the next one, if the folder on screen has all of its own. One at a time, so the rest can still be dropped.
+    fn decode_later(&self) {
+        let mut later = self.later.borrow_mut();
+        if later.is_empty() || self.asked.borrow().values().any(|k| self.pics.borrow().get(k).is_some_and(|p| !p.icon)) { return; }
+        while !later.is_empty() {
+            let (f, px) = later.remove(0);
+            if self.pics.borrow().contains_key(&(f.clone(), px, false)) { continue; }
+            self.ask_pic((f, px, false), 2);
+            return;
+        }
     }
 
     // Messages
@@ -1359,6 +1563,7 @@ impl App {
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let mut any = !self.jobs.is_empty();
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
+        if self.dialog.is_none() && let Some(m) = self.unsaid.pop_front() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
         if let Some(t) = self.settle.get() { if t > now { tx.wake_after(t - now); } else { self.settle.set(None); any = true; } }
         for t in [self.preview.next(), self.above.next()].into_iter().flatten() { if t > now { tx.wake_after(t - now); } else { any = true; } }
@@ -1381,6 +1586,9 @@ impl App {
         self.recount += 1;
         for t in &mut self.tabs { if t.search.is_none() && t.serial != 0 { t.stale = true; } }
         if self.tab().stale { self.load(false); }
+        // Nothing tells of changes far away.
+        self.above.stale |= self.above.dir().is_some_and(remote::is_remote);
+        self.preview.stale |= self.preview.wanted().is_some_and(|e| e.is_dir && remote::is_remote(&e.path));
     }
 
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
@@ -1465,17 +1673,19 @@ impl App {
             Msg::Info(p, v) => self.dialog = Some(Dialog::Info(p.file_name().unwrap_or_default().to_string_lossy().into_owned(), v)),
             Msg::Sum(v, st) => { let mut s = self.sum.borrow_mut(); if Arc::ptr_eq(&s.stop, &st) { s.size = Some(v); } }
             Msg::Plugged => self.refresh_devices(),
-            Msg::Opened(id, uri, r, new_tab) => {
+            Msg::Opened(id, uri, r, to) => {
                 self.jobs.retain(|j| j.id != id);
+                // Several may have failed or want a password, and each gets its say.
+                if r.is_err() && self.dialog.is_some() { self.unsaid.push_back(Msg::Opened(id, uri, r, to)); return; }
                 match r {
-                    Ok(l) => { if new_tab { self.open_tab(l) } else { self.go(l) } self.refresh_devices(); }
+                    Ok(l) => { match to { Goes::Here => self.go(l), Goes::Tab => self.open_tab(l), Goes::Behind => { let t = self.new_tab(l); self.tabs.push(t); } } self.refresh_devices(); }
                     Err(Failed::Other(e)) => self.fail("连接失败", format!("{uri}\n{e}")),
                     Err(Failed::Password(wrong)) => {
-                        let mut user = TextEdit::new(std::env::var("USER").unwrap_or_default().as_str());
+                        let mut user = TextEdit::new(&remote::address(&uri).user.unwrap_or_else(|| std::env::var("USER").unwrap_or_default()));
                         let n = user.text.len();
                         user.set_selection(0, n);
                         user.focused = true;
-                        self.dialog = Some(Dialog::Login { uri, user, password: TextEdit::new("").secure(), wrong });
+                        self.dialog = Some(Dialog::Login { uri, user, password: TextEdit::new("").secure(), wrong, to });
                     }
                 }
             }
@@ -1484,6 +1694,7 @@ impl App {
             Msg::Error(t, b) => self.fail(&t, b),
             Msg::Done(id, kind, r) => {
                 let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
+                if kind == Kind::Move { self.move_along(&r.made); }
                 let new = if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) };
                 let step = if r.replaced.is_empty() { new } else { Undo::All(vec![Undo::Trash(r.replaced), new]) };
                 // Where one was replaced, a mark would be on the new one.
@@ -1503,6 +1714,7 @@ impl App {
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
             Msg::Thumb(p, m, t) => {
+                self.thumb_queue.lock().unwrap().doing.remove(&p);
                 if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); }
                 self.thumbs.borrow_mut().insert(p, (m, t.map_or(Thumb::None, Thumb::File)));
             }
@@ -1510,6 +1722,7 @@ impl App {
             Msg::Pixels(g) => {
                 let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
                 if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() { *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data })); }
+                self.decode_later();
             }
         }
     }
@@ -1536,6 +1749,19 @@ impl App {
         self.theme = t;
     }
 }
+
+/// The buttons of a dialog that only asks something, in their order. None where there's one button, or a field to type in.
+pub fn answers(d: &Dialog) -> Vec<Act> {
+    match d {
+        Dialog::Delete(_) | Dialog::Trash(_) | Dialog::EmptyTrash | Dialog::Overwrite(_) => vec![Act::Cancel, Act::Ok],
+        // With a single file, skipping is the same as cancelling.
+        Dialog::Conflict { sources, .. } => [Act::Cancel].into_iter().chain((sources.len() > 1).then_some(Act::Pick(Conflict::Skip))).chain([Act::Pick(Conflict::KeepBoth), Act::Pick(Conflict::Replace)]).collect(),
+        Dialog::Actions => vec![Act::Action(None), Act::Cancel],
+        Dialog::About => vec![Act::OpenUrl(REPO), Act::Cancel],
+        _ => vec![],
+    }
+}
+pub const REPO: &str = "https://github.com/Shorin-Linux/bowu";
 
 pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -1606,6 +1832,341 @@ mod tests {
     fn marks(s: &App) -> Vec<String> { let mut v: Vec<String> = s.tab().selected.iter().chain(s.tab().away.iter().map(|e| &e.path)).map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect(); v.sort(); v }
     fn names(d: &Path) -> Vec<String> { let mut v: Vec<String> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect(); v.sort(); v }
     fn menu(s: &mut App) { let on = s.chosen(); s.open_menu(0.0, 0.0, crate::menu::files(s)); s.menu.as_mut().unwrap().on = Some(on); }
+
+    /// A key in the dialog, and whether it only comes from being held.
+    fn key(s: &mut App, k: Key, held: bool) { s.dialog_key(&k, Mods::default(), held); }
+    fn say(s: &mut App, t: &str) { key(s, Key::Text(t.into()), false); }
+
+    #[test]
+    fn the_trash_gets_what_it_asked_about() {
+        let (mut s, d) = app("ask", "a b c sub/x sub/y");
+        on(&mut s, d.join("b"));
+        s.ask_trash();
+        assert!(matches!(&s.dialog, Some(Dialog::Trash(v)) if *v == [d.join("b")]));
+        key(&mut s, Key::Escape, false);
+        assert!(s.dialog.is_none() && s.jobs.is_empty() && d.join("b").exists());
+        // Marks from two folders, asked about in one of them.
+        s.tab_mut().selected.insert(d.join("a"));
+        s.go(Loc::Dir(d.join("sub")));
+        wait(&mut s);
+        s.tab_mut().selected.insert(d.join("sub/x"));
+        s.ask_trash();
+        assert_eq!(s.away_among(&[d.join("a"), d.join("sub/x")]), [d.join("a")]);
+        // Whatever is marked or under the cursor by the time of the answer.
+        s.tab_mut().clear_marks();
+        on(&mut s, d.join("sub/y"));
+        // The key that opened it may still be held.
+        for k in [Key::Text("d".into()), Key::Enter, Key::Text("y".into())] { key(&mut s, k, true); }
+        assert!(s.dialog.is_some() && s.jobs.is_empty());
+        key(&mut s, Key::Enter, false);
+        wait(&mut s);
+        assert_eq!((names(&d), names(&d.join("sub"))), (vec!["b".into(), "c".into(), "sub".into()], vec!["y".to_owned()]));
+        s.undo(true);
+        wait(&mut s);
+        assert_eq!((names(&d).len(), names(&d.join("sub"))), (4, vec!["x".into(), "y".into()]));
+        // The key for it that doesn't ask still doesn't.
+        on(&mut s, d.join("sub/y"));
+        s.trash();
+        assert!(s.dialog.is_none());
+        wait(&mut s);
+        assert_eq!(names(&d.join("sub")), ["x"]);
+        // In the trash it would be gone for good.
+        s.go(Loc::Trash);
+        wait(&mut s);
+        s.ask_trash();
+        assert!(matches!(&s.dialog, Some(Dialog::Delete(v)) if v.len() == 1));
+    }
+
+    #[test]
+    fn enter_presses_the_button_the_keys_are_on() {
+        let (mut s, d) = app("buttons", "a to/a");
+        let far = d.join("to");
+        let conflict = |n: usize| Dialog::Conflict { kind: Kind::Copy, sources: vec![d.join("a"); n], dir: far.clone(), names: vec!["a".into()] };
+        let show = |a: &Act| match a { Act::Ok => "ok", Act::Cancel => "cancel", Act::Pick(Conflict::Skip) => "skip", Act::Pick(Conflict::KeepBoth) => "both", Act::Pick(Conflict::Replace) => "replace", Act::Action(None) => "add", Act::OpenUrl(_) => "url", _ => "?" };
+        let all: [(Dialog, &str, &str); 8] = [
+            (Dialog::Delete(vec![]), "cancel ok", "ok"), (Dialog::Trash(vec![]), "cancel ok", "ok"), (Dialog::EmptyTrash, "cancel ok", "ok"), (Dialog::Overwrite(d.join("a")), "cancel ok", "cancel"),
+            (conflict(1), "cancel both replace", "cancel"), (conflict(2), "cancel skip both replace", "cancel"), (Dialog::Actions, "add cancel", "cancel"), (Dialog::About, "url cancel", "cancel"),
+        ];
+        for (q, order, first) in all {
+            let v = answers(&q);
+            assert_eq!(v.iter().map(show).collect::<Vec<_>>().join(" "), order);
+            s.dialog = Some(q);
+            let now = |s: &App| show(&v[s.picked().unwrap()]);
+            assert_eq!(now(&s), first);
+            // The arrows stop at the ends, and Tab goes round.
+            for _ in 0..5 { key(&mut s, Key::Left, false); }
+            assert_eq!(s.picked(), Some(0));
+            for i in 1..v.len() { if i % 2 == 0 { say(&mut s, "l"); } else { key(&mut s, Key::Right, true); } assert_eq!(s.picked(), Some(i)); }
+            say(&mut s, "l");
+            assert_eq!(s.picked(), Some(v.len() - 1));
+            key(&mut s, Key::Tab, false);
+            assert_eq!(s.picked(), Some(0));
+            s.dialog_key(&Key::Tab, Mods { shift: true, ..Mods::default() }, false);
+            say(&mut s, "h");
+            assert_eq!(s.picked(), Some(v.len() - 2));
+            key(&mut s, Key::Enter, true);
+            assert!(s.dialog.is_some());
+            key(&mut s, Key::Escape, false);
+            assert!(s.dialog.is_none() && s.picked.is_none());
+        }
+        // The next one starts afresh, and only plain questions know yes and no.
+        s.dialog = Some(conflict(1));
+        for t in ["y", "n"] { say(&mut s, t); }
+        assert_eq!((s.dialog.is_some(), s.picked()), (true, Some(0)));
+        key(&mut s, Key::Enter, false);
+        assert!(s.dialog.is_none() && s.jobs.is_empty());
+        s.dialog = Some(conflict(1));
+        key(&mut s, Key::Right, false);
+        key(&mut s, Key::Enter, false);
+        wait(&mut s);
+        assert_eq!(names(&far).len(), 2);
+        s.dialog = Some(Dialog::Trash(vec![d.join("a")]));
+        say(&mut s, "n");
+        assert!(s.dialog.is_none() && d.join("a").exists());
+        s.dialog = Some(Dialog::Trash(vec![d.join("a")]));
+        key(&mut s, Key::Left, false);
+        key(&mut s, Key::Enter, false);
+        assert!(s.dialog.is_none() && s.jobs.is_empty() && d.join("a").exists());
+        s.dialog = Some(Dialog::Trash(vec![d.join("a")]));
+        say(&mut s, "y");
+        wait(&mut s);
+        assert_eq!(names(&d), ["to"]);
+        // With one button, or a field, there's nothing to move between.
+        s.dialog = Some(Dialog::Message(String::new(), String::new()));
+        key(&mut s, Key::Enter, true);
+        assert!(s.dialog.is_some() && s.picked().is_none());
+        key(&mut s, Key::Enter, false);
+        assert!(s.dialog.is_none());
+    }
+
+    #[test]
+    fn previews_beside_the_files_wait_their_turn() {
+        let job = |n: &str| (PathBuf::from(n), None, "image/png");
+        let mut q = Thumbs { here: vec![job("1"), job("2")], beside: vec![job("a"), job("b")], ..Thumbs::default() };
+        let mut take = |helper| q.next(helper).map(|j| j.0.display().to_string());
+        // Those of the folder itself go first, whoever makes them, and its own threads don't make others.
+        assert_eq!([true, false, false, true, true, true].map(&mut take), [Some("2"), Some("1"), None, Some("a"), Some("b"), None].map(|n| n.map(String::from)));
+        assert_eq!(q.doing.len(), 2);
+
+        let (mut s, d) = app("aside", "one.png two.png three.png");
+        let v: Vec<Entry> = s.tab().entries.clone();
+        // Nobody else takes from the queue.
+        s.thumb_queue.lock().unwrap().helper = true;
+        let asked = |s: &App| s.thumb_queue.lock().unwrap().beside.len();
+        for e in &v { assert!(s.thumb(e, 20.0, Turn::Never).is_none() && s.thumb(e, 20.0, Turn::Later).is_none()); }
+        s.grant_wishes();
+        assert_eq!((asked(&s), s.thumbs.borrow().len()), (3, 0));
+        // The next frame shows less of them, and one is being made already.
+        s.thumb_queue.lock().unwrap().doing.insert(d.join("one.png"));
+        for e in v.iter().filter(|e| e.name != "two.png") { s.thumb(e, 20.0, Turn::Later); }
+        s.grant_wishes();
+        assert_eq!(asked(&s), 1);
+        // Another folder is there now.
+        s.grant_wishes();
+        assert_eq!(asked(&s), 0);
+        // Known ones are decoded one at a time, after those of the folder.
+        for e in &v { s.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::File(e.path.clone()))); }
+        let going = |s: &App| s.pics.borrow().values().filter(|p| !p.icon).count();
+        s.thumb(&v[0], 20.0, Turn::Now);
+        for e in &v { s.thumb(e, 20.0, Turn::Later); }
+        s.grant_wishes();
+        assert_eq!((going(&s), s.later.borrow().len()), (1, 2));
+        let end = Instant::now() + Duration::from_secs(10);
+        while going(&s) < 3 { let m = s.rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("it takes too long"); s.handle(m); }
+        assert!(s.later.borrow().is_empty());
+        // Another size isn't there, and nothing asks for it while the cursor moves.
+        s.preview.moved();
+        s.thumb(&v[0], 40.0, Turn::Later);
+        assert!(s.wishes.borrow().1.is_empty() && s.settle.get().is_some());
+        std::thread::sleep(Duration::from_millis(150));
+        s.thumb(&v[0], 40.0, Turn::Later);
+        assert_eq!(s.wishes.borrow().1.len(), 1);
+        // However long the key stays down, it waits. Once it's up there's another look.
+        s.no_wishes();
+        s.held = true;
+        s.thumb(&v[0], 40.0, Turn::Later);
+        s.pics.borrow_mut().clear();
+        s.thumbs.borrow_mut().clear();
+        s.thumb(&v[1], 40.0, Turn::Later);
+        assert!(s.wishes.borrow().0.is_empty() && s.wishes.borrow().1.is_empty() && s.put_off.take());
+        s.held = false;
+        s.thumb(&v[1], 40.0, Turn::Later);
+        assert!(s.wishes.borrow().0.len() == 1 && !s.put_off.get());
+        // Nothing is fetched from elsewhere, but what's been made of it shows.
+        s.no_wishes();
+        s.far.borrow_mut().insert(d.clone(), true);
+        s.thumb(&v[1], 40.0, Turn::Later);
+        for (e, f) in [(&v[0], d.join("made.png")), (&v[2], v[2].path.clone())] { s.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::File(f))); s.thumb(e, 40.0, Turn::Later); }
+        assert_eq!(*s.wishes.borrow(), (vec![], vec![(d.join("made.png"), 40)]));
+    }
+
+    #[test]
+    fn passwords_and_line_breaks_stay_out_of_the_tabs() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, d) = app("told", "x");
+        let odd = d.join("a\n*trash:");
+        std::fs::create_dir(&odd).unwrap();
+        s.open_tab(Loc::Dir(odd.clone()));
+        std::fs::create_dir_all(tabs_file().parent().unwrap()).unwrap();
+        let old = format!("{}\n*SMB://bob:s3cret@h/\nsmb://h/\u{1}\n", bowu_core::to_uri(&d));
+        std::fs::write(tabs_file(), old).unwrap();
+        std::fs::set_permissions(tabs_file(), std::fs::Permissions::from_mode(0o644)).unwrap();
+        let kept = || (std::fs::read_to_string(tabs_file()).unwrap(), tabs_file().metadata().unwrap().permissions().mode() & 0o777);
+        s.tabs.clear();
+        assert!(s.restore_tabs());
+        assert_eq!(s.tabs.iter().map(|t| t.loc.clone()).collect::<Vec<_>>(), [Loc::Dir(d.clone()), Loc::Net("smb://bob@h/".into())]);
+        // The old file loses it at once.
+        assert_eq!(kept(), (format!("{}\n*smb://bob@h/\n", bowu_core::to_uri(&d)), 0o600));
+        s.tabs.truncate(1);
+        s.cur = 0;
+        s.open_tab(Loc::Dir(odd.clone()));
+        s.save_tabs();
+        assert_eq!(kept().0.lines().count(), 2);
+        s.tabs.clear();
+        assert!(s.restore_tabs() && s.tab().loc == Loc::Dir(odd));
+        std::fs::remove_file(tabs_file()).unwrap();
+    }
+
+    #[test]
+    fn typed_addresses_show_no_password() {
+        let (mut s, d) = app("typed", "x");
+        for t in ["No-Such-Scheme://bob:s3cret@h/", "smb://bob:s3cret@h/\n*trash:///"] {
+            s.dialog = None;
+            s.path = TextEdit::new(t);
+            s.go_text();
+            assert!(!s.path.text.contains("s3cret") && s.path.text.contains("://bob@h/"));
+            wait(&mut s);
+            let Some(Dialog::Message(_, m)) = &s.dialog else { panic!() };
+            assert!(m.contains("://bob@h/") && !m.contains("s3cret") && !m.contains("No-Such-Scheme"));
+            assert_eq!((s.tabs.len(), s.dir()), (1, Some(d.clone())));
+        }
+        // The name is known when it asks again.
+        s.dialog = None;
+        s.handle(Msg::Opened(0, "smb://bob@h/".into(), Err(Failed::Password(true)), Goes::Here));
+        assert!(matches!(&s.dialog, Some(Dialog::Login { user, .. }) if user.text == "bob"));
+        s.dialog = None;
+        s.path = TextEdit::new("RECENT:///");
+        s.go_text();
+        assert_eq!(s.tab().loc, Loc::Recent);
+    }
+
+    #[test]
+    fn arguments_are_paths_or_addresses() {
+        use std::os::unix::ffi::OsStringExt;
+        let (_, d) = app("given", "一.txt a%20b x:y smb: sub/in");
+        let odd = d.join(std::ffi::OsString::from_vec(b"\xd6\xd0".to_vec()));
+        std::fs::create_dir(&odd).unwrap();
+        let place = |a: &str| place(a.as_ref());
+        let dir = |p: &Path| Given::Place(Loc::Dir(p.into()), vec![]);
+        let file = |p: PathBuf| Given::Place(Loc::Dir(p.parent().unwrap().into()), vec![p]);
+        let (at, uri) = (|n: &str| format!("{}/{n}", d.display()), |n: &str| format!("{}/{n}", bowu_core::to_uri(&d)));
+        assert_eq!([place(&at("sub")), place(&at("sub//")), place(&uri("sub/")), place(&uri("sub").replace("file://", "file://localhost")), place(&uri("sub").replace("file://", "file:"))], [(); 5].map(|()| dir(&d.join("sub"))));
+        assert_eq!([place(&at("一.txt")), place(&uri("%E4%B8%80.txt")), place(&uri("一.txt"))], [(); 3].map(|()| file(d.join("一.txt"))));
+        assert_eq!(place(&bowu_core::to_uri(&odd)), dir(&odd));
+        // Only addresses have escapes, and a broken one stays as it is.
+        assert_eq!((place(&at("a%20b")), place(&uri("a%2520b"))), (file(d.join("a%20b")), file(d.join("a%20b"))));
+        assert_eq!((place(&uri("a%20b")), place(&uri("%zz%4"))), (dir(&d.join("a b")), dir(&d.join("%zz%4"))));
+        assert_eq!((place(&at("x:y")), place(&at("gone"))), (file(d.join("x:y")), dir(&d.join("gone"))));
+        for a in ["smb://h/g/", "sftp://me@h:22/a%20b", "mtp://HONOR_1/", "network:///", "computer:", "file://elsewhere/x"] { assert_eq!(place(a), Given::Address(a.into())); }
+        assert_eq!((place("SMB://H/"), place("Computer:")), (Given::Address("smb://H/".into()), Given::Address("computer:".into())));
+        // One that's there in the working folder. Nobody can make one with "//" in it.
+        let here = std::env::current_dir().unwrap();
+        assert_eq!((place("network:x/y:z"), place("src/a:b")), (Given::Address("network:x/y:z".into()), dir(&here.join("src/a:b"))));
+        assert_eq!((place("trash:///"), place("trash:"), place("trash:///gone/x"), place("recent:///")), (Given::Place(Loc::Trash, vec![]), Given::Place(Loc::Trash, vec![]), Given::Place(Loc::Trash, vec![]), Given::Place(Loc::Recent, vec![])));
+        let old = bowu_core::data_dir().join("Trash/files/an old");
+        put(&old.join("x"));
+        assert_eq!(place("trash:///an%20old/x"), Given::Place(Loc::Trash, vec![old.clone()]));
+        assert_eq!(place("trash:///../../x"), Given::Place(Loc::Trash, vec![]));
+        std::fs::remove_dir_all(old).unwrap();
+    }
+
+    #[test]
+    fn addresses_open_beside_the_other_places() {
+        let (one, d) = app("address", "a/x b/x");
+        drop(one);
+        // Nothing answers to these.
+        let (u, v) = ("no-such-scheme://a/", "no-such-scheme://b/");
+        let open = |v: Vec<std::ffi::OsString>| App::new(theme::load(), Waker::idle(), None, v);
+        let locs = |s: &App| s.tabs.iter().map(|t| t.loc.clone()).collect::<Vec<_>>();
+        let (a, b) = (Loc::Dir(d.join("a")), Loc::Dir(d.join("b")));
+        let mut s = open(vec![u.into(), d.join("a").into(), v.into(), d.join("b").into()]);
+        assert_eq!((locs(&s), s.cur, s.jobs.len()), (vec![a.clone(), b.clone()], 0, 2));
+        wait(&mut s);
+        // Both failed, and neither hides the other.
+        assert!(matches!(s.dialog, Some(Dialog::Message(..))) && s.unsaid.len() == 1);
+        assert_eq!(locs(&s), [a.clone(), b.clone()]);
+        // They might as well have worked.
+        let net = |n: &str| Loc::Net(format!("smb://{n}"));
+        for (n, to) in [("1", Goes::Behind), ("2", Goes::Tab)] { s.handle(Msg::Opened(0, String::new(), Ok(net(n)), to)); }
+        assert_eq!((locs(&s), s.cur), (vec![a, net("2"), b, net("1")], 1));
+        let mut s = open(vec![u.into()]);
+        assert_eq!(locs(&s), [Loc::Dir(bowu_core::home())]);
+        s.handle(Msg::Opened(0, String::new(), Ok(net("1")), Goes::Here));
+        assert_eq!(locs(&s), [net("1")]);
+    }
+
+    #[test]
+    fn a_menu_beside_the_files_is_about_one_thing() {
+        let (mut s, d) = app("beside", "up/a up/b up/here/x up/here/y up/here/in/z");
+        let (up, here) = (d.join("up"), d.join("up/here"));
+        s.ui.left = Some([0.0, 0.0, 200.0, 400.0]);
+        s.go(Loc::Dir(here.clone()));
+        wait(&mut s);
+        let row = |s: &App, n: &str| (0..9).filter_map(|i| s.row_beside(&Act::Above(i))).find(|e| e.name == n).unwrap();
+        // As `menu::run` does it.
+        let with = |s: &mut App, n: &str, f: &dyn Fn(&mut App)| { let e = row(s, n); s.menu_beside(0.0, 0.0, e); assert!(s.take_aim()); f(s); (s.aim, s.beside, s.menu) = (None, false, None); wait(s); };
+        s.tab_mut().selected.insert(here.join("x"));
+        on_only(&mut s, &here.join("y"));
+        // Opening it moves nothing, and lights that row.
+        let e = row(&s, "a");
+        s.menu_beside(0.0, 0.0, e);
+        assert_eq!((under(&s), marks(&s), s.dir().unwrap()), ("y".into(), vec!["x".into()], here.clone()));
+        assert!(s.lit_beside(&up.join("a")).drop && !s.lit_beside(&up.join("b")).drop && !s.beside);
+        assert_eq!(s.chosen_paths(), [here.join("x")]);
+        s.menu = None;
+        with(&mut s, "a", &|s| { assert_eq!((s.chosen_paths(), s.place_for()), (vec![up.join("a")], Some(up.clone()))); s.rename_dialog(); });
+        assert!(matches!(&s.dialog, Some(Dialog::Rename(p, _)) if *p == up.join("a")));
+        s.cancel();
+        with(&mut s, "a", &|s| s.archive_dialog());
+        assert!(matches!(&s.dialog, Some(Dialog::Archive { paths, .. }) if *paths == [up.join("a")]) && s.place.as_ref() == Some(&up));
+        s.cancel();
+        with(&mut s, "a", &|s| { let v = s.chosen_paths(); s.duplicate(v); });
+        assert_eq!((names(&up).len(), names(&here).len()), (4, 3));
+        with(&mut s, "b", &|s| s.trash());
+        assert!(!up.join("b").exists());
+        assert_eq!((names(&here), marks(&s), under(&s)), (vec!["in".into(), "x".into(), "y".into()], vec!["x".to_owned()], "y".into()));
+        s.undo(true);
+        wait(&mut s);
+        assert!(up.join("b").exists());
+        // A marked one is about all marks, as in the middle.
+        s.tab_mut().away.push(Entry::read(up.join("b")).unwrap());
+        s.menu_beside(0.0, 0.0, Entry::read(up.join("b")).unwrap());
+        assert_eq!(s.menu.as_ref().unwrap().on.as_ref().map(Vec::len), Some(2));
+        s.menu = None;
+        s.tab_mut().clear_marks();
+        // The open folder itself, with another name: everything goes on in there.
+        s.dialog = Some(Dialog::Rename(here.clone(), TextEdit::new("there")));
+        s.confirm();
+        wait(&mut s);
+        let there = up.join("there");
+        assert_eq!((s.dir().unwrap(), under(&s), s.tab().entries.len()), (there.clone(), "y".into(), 3));
+        s.undo(true);
+        wait(&mut s);
+        assert_eq!((s.dir().unwrap(), under(&s)), (here.clone(), "y".into()));
+        // And in the trash: one can't stay in there.
+        s.look_above();
+        wait(&mut s);
+        with(&mut s, "here", &|s| s.trash());
+        assert_eq!((s.dir().unwrap(), here.exists()), (up, false));
+        // What's inside something in the trash can't be restored or deleted alone.
+        s.go(Loc::Trash);
+        wait(&mut s);
+        let e = Entry::read(d.clone()).unwrap();
+        s.menu_beside(0.0, 0.0, e);
+        assert_eq!(s.menu.as_ref().unwrap().items.len(), 1);
+    }
+    /// The cursor alone, with the marks as they are.
+    fn on_only(s: &mut App, p: &Path) { s.tab_mut().cursor = Some(p.into()); s.want_row = None; }
 
     #[test]
     fn the_folder_on_screen_may_vanish() {

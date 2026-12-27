@@ -30,7 +30,7 @@ use crate::view::{self, Grid};
 pub enum Act {
     /** Swallows the press. */ Nothing,
     MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(String, PathBuf), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
-    Area, File(usize), /** In the folder above, and in the one at the right. */ Above(usize), Under(usize), Bar(Strip), Sort(SortBy), CloseMenu, Item(bool, usize),
+    /** The folder's own ground beside its files. */ Around, Area, File(usize), /** In the folder above, and in the one at the right. */ Above(usize), Under(usize), Bar(Strip), Sort(SortBy), CloseMenu, Item(bool, usize),
     OpenUrl(&'static str),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
     /** For another program: the main button. */ Accept, Leave, NewDir, View, /** Shows or hides the sidebar on the right. */ Preview, Filters, /** Opens a question's options. */ Options(usize), /** Turns a yes or no question over. */ Flip(usize),
@@ -63,6 +63,8 @@ pub struct Ui {
     pub grid: Grid, /** What the grid was worked out for. */ pub grid_of: (u64, u64, [u32; 3], usize, View),
     /// The arrangement the rows on screen are from.
     drawn: u64,
+    /// The folders beside the files in the last frame.
+    beside: [Option<PathBuf>; 2],
     pub area: [f32; 4],
     /// Where the preview is, when there is one, and whether the window has room for it.
     pub pane: Option<[f32; 4]>, pub roomy: bool,
@@ -77,7 +79,7 @@ pub struct Ui {
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
 }
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, beside: [None, None], at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -122,6 +124,8 @@ impl App {
         let m = w.mods();
         match k {
             Key::Escape => { match f { Field::Path => { let i = self.cur; self.switch(i); self.path.focused = false; } Field::Search => keys::stop_search(self), Field::Find => self.end_find(false), Field::Name => self.leave(), Field::Dialog(_) => self.cancel() } return true; }
+            // What it opened may be held against it.
+            Key::Enter if w.is_repeat() => return true,
             Key::Enter => {
                 match f {
                     Field::Path => self.go_text(),
@@ -170,7 +174,7 @@ impl App {
 
     fn act(&mut self, a: Act, w: &mut Window) {
         match a {
-            Act::Nothing | Act::Area | Act::Side | Act::File(_) | Act::Bar(_) | Act::Field(_) => {}
+            Act::Nothing | Act::Around | Act::Area | Act::Side | Act::File(_) | Act::Bar(_) | Act::Field(_) => {}
             Act::MainMenu => { let v = menu::main(self); self.open_menu(8.0, 48.0, v); }
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
@@ -182,7 +186,6 @@ impl App {
             Act::Above(i) => self.press_above(i), Act::Under(i) => self.press_under(i),
             Act::Sort(b) => self.sort_by(b),
             Act::CloseMenu => self.menu = None,
-            Act::OpenUrl(url) => { let r = bowu_core::apps::spawn(std::process::Command::new("xdg-open").arg(url)); self.report(r); }
             Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => { let v = menu::views(self); if let Some(r) = self.ui.tree.find(&|e| e.key == "view").map(|e| e.rect) { self.open_menu(r[0], r[1] + r[3] + 4.0, v); } }
             Act::Preview => self.toggle_preview(),
             Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_over("filters", v); },
@@ -193,10 +196,8 @@ impl App {
                 let v = if top { &m.items } else if let Some(Item::Sub { items, .. }) = m.sub.and_then(|s| m.items.get(s)) { items } else { return };
                 match v.get(i) { Some(Item::Do { cmd, .. }) => { let c = cmd.clone(); menu::run(self, c, w); } Some(Item::Sub { .. }) if top => m.sub = Some(i), _ => {} }
             }
-            Act::Ok => self.confirm(), Act::Cancel => self.cancel(),
-            Act::Pick(how) => if let Some(Dialog::Conflict { kind, sources, dir, .. }) = self.dialog.take() { self.start(kind, sources, dir, how); },
+            Act::Ok | Act::Cancel | Act::Pick(_) | Act::Action(_) | Act::OpenUrl(_) => self.answer(a),
             Act::Format(i) => if let Some(Dialog::Archive { format, .. }) = &mut self.dialog { *format = i; },
-            Act::Action(i) => self.edit_action(i),
             Act::MoveAction(a, b) => { self.custom.swap(a, b); self.save_actions(); }
             Act::RemoveAction(i) => { self.custom.remove(i); self.save_actions(); }
             Act::Type(i) => if let Some(Dialog::EditAction { action, .. }) = &mut self.dialog { action.types[i] = !action.types[i]; },
@@ -232,9 +233,10 @@ impl App {
     fn down(&mut self, b: Button, x: f32, y: f32, clicks: u32, w: &mut Window) {
         if self.dialog.is_none() && b == Button::Back { return self.back(); }
         if self.dialog.is_none() && b == Button::Forward { return self.forward(); }
-        let Some((key, a)) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.action.clone().unwrap())) else { return };
+        let Some((key, name, a)) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.label.clone(), e.action.clone().unwrap())) else { return };
         // The files have changed since the last frame, and this row may be another one's by now.
         if matches!(a, Act::File(_)) && self.ui.drawn != self.arranged { return w.redraw(); }
+        if matches!(a, Act::Above(_) | Act::Under(_)) && (self.ui.beside != self.beside_dirs() || self.row_beside(&a).is_none_or(|e| e.name != name)) { return w.redraw(); }
         let m = w.mods();
         self.ui.stop();
         match (b, &a) {
@@ -285,7 +287,12 @@ impl App {
                 self.open_menu(x, y, v);
                 if let Some(m) = &mut self.menu { m.on = Some(on); }
             }
-            (Button::Right, Act::Area) => { self.focus(None); self.background_menu(x, y, w); }
+            (Button::Right, Act::Above(_) | Act::Under(_)) => {
+                let Some(e) = self.row_beside(&a) else { return };
+                self.focus(None);
+                if self.usable(&e) { self.menu_beside(x, y, e); } else { self.background_menu(x, y, w); }
+            }
+            (Button::Right, Act::Area | Act::Around) => { self.focus(None); self.background_menu(x, y, w); }
             (Button::Right, Act::Side) => { let v = menu::sidebar(self); self.open_menu(x, y, v); }
             (Button::Right, Act::Place(p)) => { let v = menu::place(p); self.open_menu(x, y, v); }
             (Button::Right, Act::CloseMenu) => self.menu = None,
@@ -451,6 +458,7 @@ impl Program for App {
             Event::DragOver(x, y) => return self.over(x, y, w),
             Event::Leave => { self.ui.at = None; self.ui.hot.clear(); w.set_cursor(Cursor::Default); }
             Event::Mods(m) => self.shift = m.shift,
+            Event::Released => { if self.put_off.take() { w.redraw(); } return; }
             Event::Focus(_) => {}
             Event::Down { button, x, y, clicks } => { self.ui.at = Some((x, y)); self.down(button, x, y, clicks, w); }
             Event::Up { button: Button::Left, x, y } => { let n = w.clicks(); self.up_at(x, y, w, n); }
@@ -487,14 +495,18 @@ impl Program for App {
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
         self.scale.set(k);
         self.frame += 1;
+        self.held = w.is_held();
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
         if self.glide() { w.redraw(); }
         if self.fade() { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);
-        if std::mem::take(&mut self.new_icons) {
-            // The first frame is in more of a hurry than one that replaces another.
-            self.await_icons(Duration::from_millis(if self.frame == 1 { 40 } else { 250 }));
+        // The icons of what just opened would otherwise pop up in it a moment later.
+        let f = &self.ui.fades;
+        let opened = f.menu.fresh() || f.sub.fresh() || f.dialog.fresh() || f.jobs.fresh();
+        if std::mem::take(&mut self.new_icons) || opened {
+            // The first frame and a menu or dialog are in more of a hurry than a frame that replaces another.
+            self.await_icons(Duration::from_millis(if self.frame == 1 || opened { 40 } else { 250 }));
             tree = view::view(self, p, pw, ph);
         }
         // Asking about devices runs other programs, which would only slow the first frame down.
@@ -508,9 +520,10 @@ impl Program for App {
         for s in [Strip::Files, Strip::Above, Strip::Under] { let b = self.ui.bar_of(s); if b.moving() { w.redraw_briefly(); } else if self.ui.on_strip(s) != b.held() && self.strip(s).is_some() { w.redraw(); } }
         tree.paint(p, k, &self.ui.hot, matches!(self.ui.held, Held::On(_)));
         w.set_ime(tree.find(&|e| e.field.as_ref().is_some_and(|f| f.focused && !f.secret)).and_then(|e| e.field.as_ref()).map(|f| f.caret));
-        (self.ui.tree, self.ui.drawn) = (tree, self.arranged);
+        (self.ui.tree, self.ui.drawn, self.ui.beside) = (tree, self.arranged, self.beside_dirs());
         for t in [self.preview.next(), self.ui.bar.next(), self.above.next(), self.ui.side[0].next(), self.ui.side[1].next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
         if let Some(t) = self.settle.get() { w.wake_after(t.saturating_duration_since(Instant::now())); }
+        self.grant_wishes();
         self.trim_pictures(12 << 20);
     }
 

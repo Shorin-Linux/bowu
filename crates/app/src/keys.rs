@@ -26,15 +26,7 @@ pub fn stop_search(s: &mut App) {
 }
 
 pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
-    if s.dialog.is_some() {
-        match key {
-            Key::Escape => s.cancel(),
-            // Choosing for the user would be wrong where the buttons differ this much.
-            Key::Enter if !matches!(s.dialog, Some(Dialog::Conflict { .. } | Dialog::Overwrite(_) | Dialog::OpenWith { .. } | Dialog::Actions)) => s.confirm(),
-            _ => return false,
-        }
-        return true;
-    }
+    if s.dialog.is_some() { return s.dialog_key(key, tx.mods(), tx.is_repeat()); }
     if s.menu.is_some() {
         if *key == Key::Escape { s.menu = None; return true; }
         return false;
@@ -65,6 +57,8 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Right if m.alt => s.forward(),
         Key::Up if m.alt => s.up(),
         Key::Home if m.alt => s.go(Loc::Dir(bowu_core::home())),
+        // It may be held since it closed a dialog.
+        Key::Enter if tx.is_repeat() => {}
         Key::Enter if m.alt => run(s, Cmd::Properties, tx),
         Key::Down if m.alt => s.open_chosen(false),
         Key::Back => s.back(),

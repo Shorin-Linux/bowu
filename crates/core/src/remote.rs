@@ -1,6 +1,7 @@
 //! Network shares and phones, through gvfs. Everything here can be slow, so call it off the UI thread.
 
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -20,6 +21,49 @@ fn out(args: &[&str]) -> Result<String, String> {
 
 /// Files gvfs shows through FUSE. Reading one can mean a trip over the network.
 pub fn is_remote(p: &Path) -> bool { p.starts_with("/run/user") }
+
+/// Whether a folder's files come over the network, or from a phone. Reads the kernel's list of mounts, so ask once per folder.
+pub fn is_far(dir: &Path) -> bool {
+    let Ok(m) = dir.metadata() else { return false };
+    let dev = format!("{}:{}", rustix::fs::major(m.dev()), rustix::fs::minor(m.dev()));
+    is_remote(dir) || far_mount(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), &dev)
+}
+fn far_mount(mounts: &str, dev: &str) -> bool {
+    // Programs may provide a file system too, and most of those get it from elsewhere.
+    const NEAR: [&str; 9] = ["mergerfs", "bindfs", "gocryptfs", "encfs", "cryfs", "portal", "ntfs-3g", "fuse-overlayfs", "squashfuse"];
+    mounts.lines().filter(|l| l.split(' ').nth(2) == Some(dev)).filter_map(|l| l.split_once(" - ")?.1.split(' ').next())
+        .any(|t| ["nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "afs", "9p", "fuse"].contains(&t) || t.strip_prefix("fuse.").is_some_and(|t| !NEAR.contains(&t)))
+}
+
+/// An address the way it's kept and shown: the scheme in small letters, and no password.
+#[derive(Debug, PartialEq)]
+pub struct Address { pub uri: String, pub user: Option<String>, pub password: Option<String>, /** False with a control character in it, which is left out of `uri`. */ pub sound: bool }
+pub fn address(s: &str) -> Address {
+    let mut uri = lower(&s.chars().filter(|c| !c.is_control()).collect::<String>());
+    let mut sound = uri.len() == s.len();
+    let (mut user, mut password) = (None, None);
+    if let Some(from) = uri.find("://").map(|i| i + 3) {
+        let end = uri[from..].find('/').map_or(uri.len(), |i| from + i);
+        // A password may have an "@" of its own.
+        if let Some(at) = uri[from..end].rfind('@').map(|i| from + i) {
+            let plain = |s: &str| percent_encoding::percent_decode_str(s).decode_utf8_lossy().into_owned();
+            let colon = uri[from..at].find(':').map_or(at, |i| from + i);
+            // Windows shares may have a domain before the name.
+            user = Some(plain(uri[from..colon].rsplit(';').next().unwrap_or(""))).filter(|u| !u.is_empty());
+            password = uri.get(colon + 1..at).map(plain).filter(|p| !p.is_empty());
+            uri.replace_range(if colon == from { from..at + 1 } else { colon..at }, "");
+        }
+    }
+    sound &= !user.iter().chain(&password).any(|t| t.contains(char::is_control));
+    Address { uri, user, password, sound }
+}
+/// With the scheme in small letters, if it's an address.
+pub fn lower(s: &str) -> String {
+    match s.split_once(':') {
+        Some((a, r)) if !a.is_empty() && a.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) && (r.starts_with("//") || ["file", "trash", "recent", "network", "computer"].iter().any(|k| a.eq_ignore_ascii_case(k))) => format!("{}:{r}", a.to_ascii_lowercase()),
+        _ => s.into(),
+    }
+}
 
 pub enum Opened { Dir(PathBuf), /** Only gvfs can list it: a server's shares, or the network. */ Listing(String) }
 #[derive(Debug)]
@@ -149,6 +193,29 @@ mod tests {
         let v = parse_list("G\t0\t(mountable)\tstandard::display-name=My G standard::target-uri=smb://h/G\nx\t0\t(regular)\n");
         assert_eq!((v.len(), v[0].name.as_str(), v[0].path.to_str()), (1, "My G", Some("smb://h/G")));
         assert!(lists_only("smb://h/") && lists_only("smb://h") && !lists_only("smb://h/g/"));
+    }
+
+    #[test]
+    fn addresses_lose_their_password() {
+        let of = |s: &str| { let a = address(s); (a.uri, a.user.unwrap_or_default(), a.password.unwrap_or_default(), a.sound) };
+        let is = |u: &str, n: &str, p: &str| (u.to_string(), n.to_string(), p.to_string(), true);
+        assert_eq!(of("SMB://bob:s3cret@H/G"), is("smb://bob@H/G", "bob", "s3cret"));
+        assert_eq!(of("sftp://a%20b:p%40%3a@h:22/x:y@z"), is("sftp://a%20b@h:22/x:y@z", "a b", "p@:"));
+        assert_eq!(of("smb://W;bob:p@#:@h"), is("smb://W;bob@h", "bob", "p@#:"));
+        assert_eq!((of("ftp://:pw@h/"), of("ftp://bob:@h/"), of("ftp://bob@h/")), (is("ftp://h/", "", "pw"), is("ftp://bob@h/", "bob", ""), is("ftp://bob@h/", "bob", "")));
+        for s in ["smb://h:445/a@b", "sftp://[::1]:22/", "network:///", "computer:", "/a:b@c", "Notes: a@b"] { assert_eq!(of(s), is(s, "", "")); }
+        assert_eq!((lower("Computer:"), lower("TRASH:///X"), lower("A:b")), ("computer:".into(), "trash:///X".into(), "A:b".into()));
+        // What's shown of a refused one has no password either.
+        let a = address("smb://bob:s3\ncret@h/\r\n*file:///etc");
+        assert_eq!((a.uri.as_str(), a.sound), ("smb://bob@h/*file:///etc", false));
+        assert!(!address("smb://bob:a%0Ab@h/").sound && address("smb://h/a%0Ab").sound);
+    }
+
+    #[test]
+    fn mounts_from_elsewhere_are_known() {
+        let s = "22 1 0:31 /@ / rw shared:1 - btrfs /dev/a rw\n30 22 0:50 / /nas rw - nfs4 h:/x rw\n31 22 0:51 / /m\\040y rw shared:2 master:1 - fuse.sshfs h: rw\n32 22 0:52 / /p rw - fuse.mergerfs a rw\n33 22 8:1 / /w rw - fuseblk /dev/b rw\n34 22 0:5 / /dav rw - fuse h rw\n";
+        assert_eq!(["0:31", "0:50", "0:51", "0:52", "8:1", "0:5", "0:99"].map(|d| far_mount(s, d)), [false, true, true, false, false, true, false]);
+        assert!(!is_far(Path::new("/")) && !is_far(Path::new("/gone")));
     }
 
     #[test]

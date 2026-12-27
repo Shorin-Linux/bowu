@@ -14,7 +14,7 @@ use bowu_core::list::{self, Entry};
 use bowu_core::peek::Folder;
 use bowu_core::{human_size, remote::is_remote};
 use bowu_ui::edit::TextEdit;
-use bowu_ui::el::{Cut, col, el, picture, row, text};
+use bowu_ui::el::{Cut, col, el, row, text};
 use bowu_ui::keys::Key;
 use bowu_ui::window::Window;
 
@@ -22,8 +22,8 @@ use crate::input::{Act, Strip};
 use crate::menu::{Cmd, run};
 use crate::prefs::View;
 use crate::preview;
-use crate::state::{App, Loc, Msg, Tab};
-use crate::view::{El, Look, a, scroll_bar};
+use crate::state::{App, Loc, Msg, Tab, Turn};
+use crate::view::{El, Look, a, row_picture, scroll_bar};
 
 pub const ROW: f32 = 30.0;
 /// The line between two columns.
@@ -406,7 +406,15 @@ impl App {
     }
 
     /// Done with the marks, once something was done with the files.
-    pub fn spent(&mut self) { if self.columns() { self.tab_mut().clear_marks(); } }
+    /// Marks that have nothing to do with these stay.
+    pub fn spent(&mut self, v: &[PathBuf]) { if self.columns() && (self.tab().marks() == 0 || v.first().is_some_and(|p| self.marked(p))) { self.tab_mut().clear_marks(); } }
+    pub fn marked(&self, p: &Path) -> bool { let t = self.tab(); t.selected.contains(p) || t.elsewhere().iter().any(|e| e.path.as_os_str() == p.as_os_str()) }
+    /// What a row beside the files stands for.
+    pub fn row_beside(&self, a: &Act) -> Option<Entry> { match a { Act::Above(i) => self.above.entry(*i), Act::Under(i) => self.preview.folder()?.1.entries.get(*i), _ => None }.cloned() }
+    /// The folders those rows are in.
+    pub fn beside_dirs(&self) -> [Option<PathBuf>; 2] { [self.above.dir().map(Into::into), self.preview.folder().map(|f| f.0.path.clone())] }
+    /// How it stands out there: marked, or because a menu is about it.
+    pub fn lit_beside(&self, p: &Path) -> Lit { Lit { mark: self.marked(p), drop: self.menu.as_ref().is_some_and(|m| m.beside && m.on.iter().flatten().any(|e| e.path == p)), ..Lit::default() } }
     pub fn step_off(&mut self, v: &[PathBuf]) {
         if !self.columns() { return; }
         self.stepped += 1;
@@ -557,8 +565,9 @@ fn letter(s: &mut App, t: &str, g: bool, held: bool, w: &mut Window) {
         "y" => run(s, Cmd::Copy, w),
         "x" => run(s, Cmd::Cut, w),
         "p" => if let Some(d) = s.dir() { run(s, Cmd::Paste(d), w); },
-        "d" => run(s, Cmd::Trash, w),
+        "d" => s.ask_trash(),
         "D" => run(s, Cmd::Delete, w),
+        "u" => run(s, Cmd::Undo, w),
         "a" => { let c = Cmd::NewFile(None); let c = if s.allows(&c) { c } else { Cmd::NewDir }; run(s, c, w); }
         "r" => run(s, Cmd::Rename, w),
         "/" => s.start_find(),
@@ -594,7 +603,7 @@ pub fn file(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let name = match (&t.search, &t.loc) { (Some(q), Loc::Dir(d)) if !q.text.is_empty() => f.path.strip_prefix(d).unwrap_or(&f.path).display().to_string(), _ => f.name.clone() };
     let side = if s.ui.area[2] < 250.0 { None } else if f.is_dir { s.count(f).map(|n| format!("{n} 项")) } else { Some(human_size(f.size)) };
     let lit = Lit { cursor: t.cursor.as_ref() == Some(&f.path), loose: s.choose.is_some() && !t.aimed, mark: t.selected.contains(&f.path), way: false, drop: s.drop_on.as_ref() == Some(&f.path) };
-    line(l, format!("file-{i}"), Some(Act::File(i)), crate::view::file_picture(s, f, 20.0, s.cut.contains(&f.path) || f.hidden() || !s.usable(f)), name, !s.usable(f), side, lit)
+    line(l, format!("file-{i}"), Some(Act::File(i)), row_picture(s, f, Turn::Now), name, !s.usable(f), side, lit)
 }
 
 /// How far the middle column is from the card's edge.
@@ -611,10 +620,12 @@ fn strip(s: &App, l: &Look, which: Strip) -> Option<El> {
 /// The three columns in their one card, around the middle one.
 pub fn card(s: &App, l: &Look, middle: El) -> El {
     let line = || col().w(LINE).h_full().py(12.0).child(el().w(LINE).grow(1.0).fill(a(l.border, 0.55)));
-    let mut r = row().w_full().h_full().fill(l.view).radius(14.0);
+    let mut r = row().key("card").w_full().h_full().fill(l.view).radius(14.0).on_press(Act::Around);
+    // Made first, as its previews are wanted before those of the folder above.
+    let right = s.ui.pane.map(|p| right(s, l, p));
     if let Some(e) = left(s, l) { r = r.child(e).child(line()); }
     r = r.child(middle.w(s.ui.area[2]).h_full());
-    if let Some(p) = s.ui.pane { r = r.child(line()).child(right(s, l, p)); }
+    if let Some(e) = right { r = r.child(line()).child(e); }
     r.child(corners(l))
 }
 
@@ -623,14 +634,13 @@ fn left(s: &App, l: &Look) -> Option<El> {
     let (u, at) = (&s.above, s.ui.scrolls.get("above").copied().unwrap_or(0.0));
     let rows = preview::rows("above".into(), at, h, u.shown.len(), ROW, EDGE, |i| {
         let Some(e) = u.entry(i) else { return el() };
-        line(l, format!("above-{i}"), Some(Act::Above(i)), picture(s.file_icon(e, 20.0), 20.0, [255, 255, 255, if e.hidden() { 128 } else { 255 }]), e.name.clone(), !s.usable(e), None, Lit { way: u.at == Some(i), ..Lit::default() })
+        line(l, format!("above-{i}"), Some(Act::Above(i)), row_picture(s, e, Turn::Later), e.name.clone(), !s.usable(e), None, Lit { way: u.at == Some(i), ..s.lit_beside(&e.path) })
     });
     Some(col().key("above-card").label("上一级").size(w, h).child(rows).children(strip(s, l, Strip::Above)))
 }
 
 fn right(s: &App, l: &Look, [_, _, w, h]: [f32; 4]) -> El {
-    let e = if s.tab().shown.is_empty() { preview::hint(l, [w, h], None, if s.tab().loading { "" } else { "没有可以预览的" }) } else { preview::draw(s, l, [w, h]) };
-    col().size(w, h).child(e).children(strip(s, l, Strip::Under))
+    col().size(w, h).child(preview::draw(s, l, [w, h])).children(strip(s, l, Strip::Under))
 }
 
 /// The field at the bottom of the middle column to find something with.

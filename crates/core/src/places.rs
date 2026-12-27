@@ -33,7 +33,8 @@ impl Place {
             (_, Target::Dir(p)) => crate::to_uri(p),
             (_, Target::Trash) => "trash:///".into(),
             (_, Target::Recent) => "recent:///".into(),
-            (_, Target::Remote(u) | Target::Device(u)) => u.clone(),
+            (_, Target::Remote(u)) => crate::remote::address(u).uri,
+            (_, Target::Device(u)) => u.clone(),
         }
     }
 }
@@ -88,17 +89,20 @@ pub fn places(special: &[(PathBuf, &'static str, &'static str)]) -> Vec<Place> {
                 let icon = special.iter().find(|d| d.0 == p).map_or("folder-symbolic", |d| d.2);
                 v.push(place(label, icon, Target::Dir(p)));
             }
-            None => v.push(place(label.unwrap_or(uri), "folder-remote-symbolic", Target::Remote(uri.into()))),
+            None => v.push(place(label.map_or_else(|| crate::remote::address(uri).uri, str::to_owned), "folder-remote-symbolic", Target::Remote(uri.into()))),
         }
     }
     v
 }
 
+/// Whether this bookmark is for `uri`, which has no password. Another program may have put one in the bookmark.
+fn is_for(line: &str, uri: &str) -> bool { line.split(' ').next().is_some_and(|u| u == uri || u.contains('@') && crate::remote::address(u).uri == uri) }
+
 pub fn add_bookmark(p: &Path) -> std::io::Result<()> {
     let file = bookmarks_file();
     let mut s = std::fs::read_to_string(&file).unwrap_or_default();
     let uri = crate::to_uri(p);
-    if s.lines().any(|l| l.split(' ').next() == Some(&uri)) { return Ok(()); }
+    if s.lines().any(|l| is_for(l, &uri)) { return Ok(()); }
     if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
     s.push_str(&uri);
     s.push('\n');
@@ -108,17 +112,17 @@ pub fn add_bookmark(p: &Path) -> std::io::Result<()> {
 pub fn remove_bookmark(uri: &str) -> std::io::Result<()> {
     let file = bookmarks_file();
     let s = std::fs::read_to_string(&file)?;
-    let kept: String = s.lines().filter(|l| l.split(' ').next() != Some(uri)).flat_map(|l| [l, "\n"]).collect();
+    let kept: String = s.lines().filter(|l| !is_for(l, uri)).flat_map(|l| [l, "\n"]).collect();
     std::fs::write(file, kept)
 }
 
-pub fn is_bookmark(uri: &str) -> bool { std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines().any(|l| l.split(' ').next() == Some(uri)) }
+pub fn is_bookmark(uri: &str) -> bool { std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines().any(|l| is_for(l, uri)) }
 
 /// Rewrites the bookmarks as whole lines, so labels and unknown entries survive.
 fn edit_bookmarks(uri: &str, f: impl FnOnce(&mut Vec<String>, usize)) -> std::io::Result<()> {
     let file = bookmarks_file();
     let mut v: Vec<String> = std::fs::read_to_string(&file)?.lines().map(str::to_owned).collect();
-    if let Some(i) = v.iter().position(|l| l.split(' ').next() == Some(uri)) { f(&mut v, i); }
+    if let Some(i) = v.iter().position(|l| is_for(l, uri)) { f(&mut v, i); }
     std::fs::write(file, v.iter().flat_map(|l| [l.as_str(), "\n"]).collect::<String>())
 }
 pub fn rename_bookmark(uri: &str, label: &str) -> std::io::Result<()> {

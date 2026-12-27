@@ -21,8 +21,8 @@ use bowu_ui::paint::{Painter, Pixels};
 use crate::columns;
 use crate::input::Act;
 use crate::pictures::{Got, Pictures, Want};
-use crate::state::{App, Loc, Msg};
-use crate::view::{El, Look, a, when};
+use crate::state::{App, Loc, Msg, Turn};
+use crate::view::{El, Look, a, note, row_picture, shut, when};
 
 /// Someone who has moved on again within this moves through the files, and doesn't stop at each.
 const QUICK: Duration = Duration::from_millis(120);
@@ -38,9 +38,9 @@ const ICON: f32 = 96.0;
 const HIGH: f32 = 1900.0;
 
 /// What another thread made of a file.
-pub enum Loaded { /** Nothing but its icon. */ Plain, /** Why there's nothing to see. */ Note(&'static str), Text(Text), Folder(Folder), Picture(Got) }
+pub enum Loaded { /** Nothing but its icon. */ Plain, /** Why there's nothing to see. */ Note(&'static str), /** A folder that can't be opened, and why. */ Shut(String), Text(Text), Folder(Folder), Picture(Got) }
 
-enum Content { /** Not known yet. */ Wait, Plain, Note(&'static str), Text { text: Text, rows: Vec<(u32, u32)>, /** The room and size those are for. */ of: [u32; 2], line: f32 }, Folder(Folder), Picture(Rc<Pixels>, (u32, u32)) }
+enum Content { /** Not known yet. */ Wait, Plain, Note(&'static str), Shut(String), Text { text: Text, rows: Vec<(u32, u32)>, /** The room and size those are for. */ of: [u32; 2], line: f32 }, Folder(Folder), Picture(Rc<Pixels>, (u32, u32)) }
 
 /// What's on screen. It may be of the file before, for a moment.
 struct Shown { entry: Entry, content: Content, /** Tells one file from the next, so each starts at its top. */ turn: u64, /** How high the facts below are, and for which width and size. */ foot: f32, of: [u32; 2] }
@@ -70,6 +70,10 @@ pub struct Preview {
 impl Preview {
     /// What was asked for last.
     pub fn wanted(&self) -> Option<&Entry> { self.want.as_ref().map(|w| &w.1) }
+    #[cfg(test)]
+    pub fn moved(&mut self) { self.turned = Some(Instant::now()); }
+    /// When the cursor will have been where it is for long enough to look around.
+    pub fn rests_at(&self) -> Option<Instant> { self.turned.map(|t| t + QUICK) }
     /// When there's something to do even if nothing happens.
     pub fn next(&self) -> Option<Instant> { self.due.into_iter().chain(self.late.map(|t| t + HOLD)).min() }
 }
@@ -118,12 +122,12 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     let stop = &q.stop;
     let old = &q.entry;
     // It may have changed since it was listed. In the trash it has another name than on screen.
-    let e = match Entry::read(old.path.clone()) { Ok(e) => Entry { name: old.name.clone(), ..e }, Err(x) => return Some((old.clone(), Loaded::Note(why(x)))) };
+    let e = match Entry::read(old.path.clone()) { Ok(e) => Entry { name: old.name.clone(), ..e }, Err(x) => return Some((old.clone(), if old.is_dir { Loaded::Shut(x.to_string()) } else { Loaded::Note(why(x)) })) };
     let far = is_remote(&e.path);
     let one = |l| Some((e.clone(), l));
     if e.is_dir {
         let (by, down, hidden) = q.order;
-        return match peek::folder(&e.path, by, down, hidden, MOST, stop) { Ok(f) => one(Loaded::Folder(f?)), Err(x) => one(Loaded::Note(why(x))) };
+        return match peek::folder(&e.path, by, down, hidden, MOST, stop) { Ok(f) => one(Loaded::Folder(f?)), Err(x) => one(Loaded::Shut(x.to_string())) };
     }
     match kind(&e) { FILE => {} LINK => return one(Loaded::Note("链接指向的位置不存在")), _ => return one(Loaded::Plain) }
     // Closed again at once: the picture may take a while, and is read by someone else.
@@ -214,6 +218,7 @@ impl App {
         self.preview.show(e, match l {
             Loaded::Plain => Content::Plain,
             Loaded::Note(s) => Content::Note(s),
+            Loaded::Shut(s) => Content::Shut(s),
             Loaded::Text(text) => Content::Text { text, rows: vec![], of: [0; 2], line: 0.0 },
             Loaded::Folder(f) => Content::Folder(f),
             Loaded::Picture(g) => Content::Picture(Rc::new(Pixels { id, w: g.w, h: g.h, mask: false, data: g.data }), g.full),
@@ -338,6 +343,10 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
         let c = col().w_full().h(high).px(EDGE).gap(14.0).center().child(picture(s.file_icon(e, ICON), ICON, [255; 4]));
         if note.is_empty() { c } else { c.child(l.s(note).text_center().cut(Cut::Wrap(3))) }
     };
+    // As it's said in the folder itself, and in the same place.
+    let words = |t: &str| col().w_full().h(high).child(note(l, t));
+    // The old one may still be here while the cursor moves on.
+    let ask = if s.preview.late.is_none() { Turn::Later } else { Turn::Never };
     let quiet = |n: usize, line: f32, t: String| row().h(line).w_full().px(EDGE).center_y().child(l.s(t)).key(format!("rest-{n}"));
     let body = match &v.content {
         Content::Wait | Content::Plain => plain(""),
@@ -347,13 +356,14 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
             Some(&(a, b)) => row().h(*line).w_full().pl(EDGE).child(text(&t.text[a as usize..b as usize], l.small, l.text).mono()),
             None => quiet(i, *line, "只显示了开头".into()),
         }),
-        Content::Folder(f) if f.entries.is_empty() => plain("空文件夹"),
+        Content::Shut(e) => words(&shut(e)),
+        Content::Folder(f) if f.entries.is_empty() => words(crate::view::EMPTY),
         Content::Folder(f) if s.columns() => rows(key, at, high, f.entries.len() + (f.more > 0) as usize, columns::ROW, columns::EDGE, |i| match f.entries.get(i) {
-            Some(e) => columns::line(l, format!("under-{i}"), Some(Act::Under(i)), picture(s.file_icon(e, 20.0), 20.0, [255, 255, 255, if e.hidden() { 128 } else { 255 }]), e.name.clone(), !s.usable(e), None, Default::default()),
+            Some(e) => columns::line(l, format!("under-{i}"), Some(Act::Under(i)), row_picture(s, e, ask), e.name.clone(), !s.usable(e), None, s.lit_beside(&e.path)),
             None => quiet(i, columns::ROW, format!("还有 {} 项", f.more)),
         }),
         Content::Folder(f) => rows(key, at, high, f.entries.len() + (f.more > 0) as usize, 28.0, EDGE, |i| match f.entries.get(i) {
-            Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(picture(s.file_icon(e, 18.0), 18.0, [255, 255, 255, if e.hidden() { 128 } else { 255 }])).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)),
+            Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, ask)).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)),
             None => quiet(i, 28.0, format!("还有 {} 项", f.more)),
         }),
         Content::Picture(p, _) => {
@@ -426,6 +436,11 @@ mod tests {
         assert!(matches!(look("bin.txt"), Loaded::Plain) && matches!(look("data.zip"), Loaded::Plain));
         assert!(matches!(look("dir"), Loaded::Folder(f) if f.entries.len() == 1 && f.more == 0));
         assert!(matches!(look("link"), Loaded::Note(_)));
+        // What can't be opened says the same here as once it was entered.
+        let shut = Entry { is_dir: true, ..Entry::read(d.join("dir")).unwrap() };
+        std::fs::remove_dir_all(d.join("dir")).unwrap();
+        let why = bowu_core::list::list(&d.join("dir")).err().unwrap().to_string();
+        assert!(matches!(load(&Ask { entry: shut, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default() }).unwrap().1, Loaded::Shut(e) if e == why));
         let gone = Entry::read(d.join("a.txt")).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
         assert!(matches!(load(&Ask { entry: gone, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default() }).unwrap().1, Loaded::Note(_)));

@@ -28,6 +28,8 @@ impl<S: Clone> Fade<S> {
         if self.left() == 0.0 { self.old = None; }
         self.old.is_some() || self.shown() < 1.0
     }
+    /// Whether this is the first frame of what's open.
+    pub fn fresh(&self) -> bool { self.now.is_some_and(|n| n.1 == 0.0) }
     /// How visible what's open is: quickly at first, then settling.
     pub fn shown(&self) -> f32 {
         // The first frame already shows a little, one screen refresh in.
@@ -81,10 +83,10 @@ mod tests {
         let tree = el().child(el().key("m-1").on_press(()));
         let at = |f: &mut Fade<()>, v| f.update(v, |i| format!("m-{i}"), &tree, "");
         let wait = |ms| std::thread::sleep(std::time::Duration::from_millis(ms));
-        assert!(!at(&mut f, None) && at(&mut f, Some(1)) && f.shown() < 0.5 && f.old().is_none());
+        assert!(!at(&mut f, None) && at(&mut f, Some(1)) && f.shown() < 0.5 && f.old().is_none() && f.fresh());
         // A slow frame doesn't skip it.
         wait(250);
-        assert!(at(&mut f, Some(1)) && f.shown() < 0.6);
+        assert!(at(&mut f, Some(1)) && f.shown() < 0.6 && !f.fresh());
         for _ in 0..9 { wait(26); at(&mut f, Some(1)); }
         assert!(!at(&mut f, Some(1)) && f.shown() == 1.0);
         assert!(at(&mut f, None) && f.left() > 0.8 && f.old().unwrap().action.is_none());
