@@ -3,7 +3,6 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use bowu_core::actions;
@@ -200,7 +199,7 @@ impl App {
             Act::Eject(p) => self.eject(&p, p.drive.is_some()),
             Act::Tab(i) => self.switch(i), Act::CloseTab(i) => self.close_tab(i, w),
             Act::Jobs => self.jobs_open = !self.jobs_open,
-            Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
+            Act::CancelJob(id) => self.cancel_job(id),
             Act::Above(i) => self.press_above(i), Act::Under(i) => self.press_under(i),
             Act::Sort(b) => self.sort_by(b),
             Act::CloseMenu => self.menu = None,
@@ -600,10 +599,7 @@ impl Program for App {
             }
             Event::DragEnd => {}
             Event::Close if self.choose.is_some() => self.leave(),
-            Event::Close => {
-                if self.jobs.is_empty() { self.save_tabs(); w.close(); return; }
-                self.dialog = Some(Dialog::Message("文件操作尚未完成".into(), "完成或取消后才能关闭".into()));
-            }
+            Event::Close => { self.close(w); if self.jobs.is_empty() { return; } }
         }
         if let Some(a) = self.choose.as_mut().and_then(|c| c.answer.take()) {
             use std::io::Write;

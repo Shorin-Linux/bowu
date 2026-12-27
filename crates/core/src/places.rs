@@ -1,7 +1,7 @@
 //! The sidebar: user folders, GTK bookmarks and drives.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::drives::{self, Drive};
 
@@ -186,17 +186,14 @@ fn moved(mut v: Vec<Lined>, bookmarks: &str, what: &Id, behind: Option<&Id>, bef
 /// Where the ones that aren't bookmarks are without an order.
 fn rank(name: &str) -> usize { match name { "*computer:///" => 0, "*recent:///" => 3, "*trash:///" => 4, n if *n == format!("*{}", crate::to_uri(&crate::home())) => 1, _ => 2 } }
 
-/// Writes a file so that it's never seen half done. What's there and may not be written stays.
+/// Writes a file so that it's never seen half done. If that fails, what's there stays as it is.
 fn replace(f: &Path, s: &str) -> std::io::Result<()> {
     // A link stays one.
     let f = f.canonicalize().unwrap_or_else(|_| f.to_owned());
     let mode = match std::fs::OpenOptions::new().write(true).open(&f) { Ok(o) => Some(o.metadata()?.permissions()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e) };
     let part = f.with_file_name(format!(".{}.{}", f.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let made = std::fs::write(&part, s).and_then(|()| mode.map_or(Ok(()), |m| std::fs::set_permissions(&part, m))).and_then(|()| std::fs::rename(&part, &f));
-    if made.is_err() { std::fs::remove_file(&part).ok(); }
-    // Where only the file itself may be written.
-    if made.is_err() && f.exists() { return std::fs::write(&f, s); }
-    made
+    let write = || { let mut o = std::fs::File::create(&part)?; if let Some(m) = mode { o.set_permissions(m)?; } o.write_all(s.as_bytes())?; o.sync_all() };
+    write().and_then(|()| std::fs::rename(&part, &f)).inspect_err(|_| { std::fs::remove_file(&part).ok(); })
 }
 fn write_bookmarks(s: &str) -> std::io::Result<()> { replace(&bookmarks_file(), s) }
 
@@ -246,8 +243,7 @@ fn parse_recent(s: &str) -> Vec<PathBuf> {
 
 /// Drives a user can open, from lsblk. Takes a process, so call it off the UI thread.
 pub fn devices() -> Vec<Place> {
-    let out = Command::new(drives::LSBLK[0]).args(&drives::LSBLK[1..]).output();
-    out.map(|o| from_rows(&drives::rows(&String::from_utf8_lossy(&o.stdout)))).unwrap_or_default()
+    from_rows(&drives::listing())
 }
 
 pub(crate) fn from_rows(all: &[drives::Row]) -> Vec<Place> {
@@ -368,6 +364,15 @@ mod tests {
         assert!(replace(&l, "no").is_err() && std::fs::read_to_string(&f).unwrap() == "new");
         assert_eq!(std::fs::read_dir(d.path().join("real")).unwrap().count(), 1);
         replace(&d.path().join("first"), "x").unwrap();
+        // No room for the new one, or none may be made there: the old one is as it was.
+        mode(0o600);
+        let part = f.with_file_name(format!(".f.{}", std::process::id()));
+        std::os::unix::fs::symlink("/dev/full", &part).unwrap();
+        assert!(replace(&l, "no").is_err() && std::fs::read_to_string(&f).unwrap() == "new" && !part.is_symlink());
+        let dir = |m| std::fs::set_permissions(f.parent().unwrap(), std::fs::Permissions::from_mode(m)).unwrap();
+        dir(0o500);
+        assert!(replace(&l, "no").is_err() && std::fs::read_to_string(&f).unwrap() == "new");
+        dir(0o700);
     }
     #[test]
     fn labels_come_back_from_lsblk() {

@@ -15,6 +15,8 @@ pub struct Progress {
     pub done: AtomicU64,
     pub total: AtomicU64,
     pub cancel: AtomicBool,
+    /// It's too late to cancel.
+    pub settled: AtomicBool,
 }
 
 impl Progress {

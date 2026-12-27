@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, SeqCst}};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -492,9 +492,13 @@ impl App {
         self.load(true);
     }
 
+    /// Closes the window, unless something isn't done yet.
+    pub fn close(&mut self, tx: &mut Tx) {
+        if self.jobs.is_empty() { self.save_tabs(); tx.close(); } else { self.dialog = Some(Dialog::Message("文件操作尚未完成".into(), "完成或取消后才能关闭".into())); }
+    }
     pub fn close_tab(&mut self, i: usize, tx: &mut Tx) {
         if self.choose.is_some() { return self.leave(); }
-        if self.tabs.len() == 1 { self.save_tabs(); tx.close(); return; }
+        if self.tabs.len() == 1 { return self.close(tx); }
         let t = self.tabs.remove(i);
         t.stop.store(true, Relaxed);
         self.unwatch(t.watch);
@@ -802,7 +806,7 @@ impl App {
     // Files
 
     fn fail(&mut self, title: &str, body: impl Into<String>) { self.dialog = Some(Dialog::Message(title.into(), body.into())); }
-    fn check(&mut self, title: &str, r: Result<(), String>) { if let Err(e) = r { self.fail(title, e); } }
+    pub fn check(&mut self, title: &str, r: Result<(), String>) { if let Err(e) = r { self.fail(title, e); } }
 
     /// What a double click does. `launch` always hands files to their program, even archives.
     pub fn open(&mut self, e: &Entry, launch: bool) {
@@ -871,8 +875,8 @@ impl App {
 
     /// Unmounts a place, or with `out` has its whole drive ready to be pulled out.
     pub fn eject(&mut self, p: &Place, out: bool) {
-        let drive = p.drive.clone().filter(|_| out);
-        let (device, mounts) = match (drive, &p.eject, &p.target) { (Some(d), ..) => (d.device, d.mounts), (None, Some(d), Target::Dir(m)) if !out => (d.clone(), vec![m.clone()]), _ => return };
+        let drive = p.drive.clone();
+        let (device, mounts) = match (drive.clone().filter(|_| out), &p.eject, &p.target) { (Some(d), ..) => (d.device, d.mounts), (None, Some(d), Target::Dir(m)) if !out => (d.clone(), vec![m.clone()]), _ => return };
         // Pressed twice, or it's a part of what's going already.
         if self.leaving.iter().any(|l| l.0 == device || l.1.iter().any(|m| mounts.contains(m))) { return; }
         let fail = if out { "移除失败" } else { "卸载失败" };
@@ -882,12 +886,19 @@ impl App {
         let (id, progress) = self.job(if out { "正在移除" } else { "正在卸载" });
         let job = self.jobs.last_mut().unwrap();
         (job.what, job.stops) = (p.label.clone(), !device.contains("://"));
-        let (label, key) = (p.label.clone(), p.key());
+        let (label, going) = (p.label.clone(), drives::Going::new());
         let say = out.then_some(if device.starts_with("/dev/sr") { "已弹出" } else { "可以拔出" });
         self.spawn(move || {
-            let r = if out { drives::take_out(&device, &key, &progress) } else { drives::unmount(&device, &label, &progress) };
+            let r = match &drive { Some(d) if out => drives::take_out(d, &label, &progress), d => drives::unmount(&device, &label, d.as_ref(), &progress) };
+            drop(going);
             Some(Msg::Left { id, device, fail, r, say })
         });
+    }
+    pub fn cancel_job(&mut self, id: u64) {
+        let Some(j) = self.jobs.iter_mut().find(|j| j.id == id && !j.progress.settled.load(SeqCst)) else { return };
+        j.progress.cancel.store(true, SeqCst);
+        // What was unmounted by then is mounted again first.
+        if j.stops { (j.label, j.stops) = ("正在取消", false); }
     }
     /// Whether it's on a drive that's being unmounted, so that nothing begins to read it.
     pub fn is_leaving(&self, p: &Path) -> bool { self.leaving.iter().any(|l| l.1.iter().any(|m| p.starts_with(m))) }
@@ -1386,7 +1397,7 @@ impl App {
             }
             Dialog::Unlock { paths, here, password, .. } => { self.extract(paths, here, Some(password.text.clone())); return; }
             Dialog::Select(e) => { if self.unread() { return; } let v = self.shown().filter(|f| custom::matches(&e.text, &f.name)).map(|f| f.path.clone()).collect(); self.tab_mut().selected = v; return; }
-            Dialog::NameBookmark(u, e) => { let r = places::rename_bookmark(&u, &e.text).map_err(|e| e.to_string()); self.report(r); return; }
+            Dialog::NameBookmark(u, e) => { let r = places::rename_bookmark(&u, &e.text).map_err(|e| e.to_string()); self.check("书签保存失败", r); return; }
             Dialog::EditAction { at, mut action, fields, .. } => {
                 let [name, command, patterns, range, submenu] = std::array::from_fn(|i| fields[i].text.trim().to_owned());
                 if name.is_empty() || command.is_empty() { self.dialog = Some(Dialog::EditAction { at, action, fields, error: "名称和命令不能为空" }); return; }
@@ -2230,7 +2241,7 @@ pub mod tests {
     /// A place on a stick with two partitions, there or not.
     fn stick(d: &Path, mounted: bool) -> Place {
         let m = d.join("stick");
-        Place { label: "stick".into(), icon: "", target: if mounted { Target::Dir(m.clone()) } else { Target::Device("/dev/no-such1".into()) }, eject: mounted.then(|| "/dev/no-such1".into()), drive: Some(drives::Drive { device: "/dev/no-such".into(), mounts: if mounted { vec![m, d.join("other")] } else { vec![] } }) }
+        Place { label: "stick".into(), icon: "", target: if mounted { Target::Dir(m.clone()) } else { Target::Device("/dev/no-such1".into()) }, eject: mounted.then(|| "/dev/no-such1".into()), drive: Some(drives::Drive { device: "/dev/no-such".into(), id: "1".into(), mounts: if mounted { vec![m, d.join("other")] } else { vec![] } }) }
     }
     #[test]
     fn places_move_past_hidden_ones() {
@@ -2300,6 +2311,22 @@ pub mod tests {
         s.dialog = Some(Dialog::NewDir(TextEdit::new("x")));
         wait(&mut s);
         assert!(s.leaving.is_empty() && matches!(s.dialog, Some(Dialog::NewDir(_))) && matches!(s.unsaid.pop_front(), Some(Msg::Error(t, b)) if t == "移除失败" && !b.is_empty()));
+    }
+
+    #[test]
+    fn a_drive_is_cancelled_only_in_time() {
+        let (mut s, d) = app("cancel", "stick/x");
+        s.eject(&stick(&d, true), true);
+        let (id, p) = (s.jobs[0].id, s.jobs[0].progress.clone());
+        // It's being turned off.
+        p.settled.store(true, SeqCst);
+        s.cancel_job(id);
+        assert!(!p.cancel.load(SeqCst) && s.jobs[0].label == "正在移除" && s.jobs[0].stops);
+        p.settled.store(false, SeqCst);
+        s.cancel_job(id);
+        assert!(p.cancel.load(SeqCst) && s.jobs[0].label == "正在取消" && !s.jobs[0].stops);
+        wait(&mut s);
+        assert!(s.jobs.is_empty());
     }
 
     #[test]

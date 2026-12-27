@@ -335,7 +335,7 @@ fn done(j: &Job) -> Option<f32> {
 }
 fn bar(l: &Look, f: f32, w: f32) -> El { el().size(w, 5.0).radius(2.5).fill(l.field).child(el().size(w * f, 5.0).radius(2.5).fill(l.accent)) }
 fn stop(s: &App, l: &Look, j: &Job) -> El {
-    if done(j).is_none() && !j.stops { return el().size(22.0, 22.0); }
+    if j.progress.settled.load(Relaxed) || done(j).is_none() && !j.stops { return el().size(22.0, 22.0); }
     row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
 }
 

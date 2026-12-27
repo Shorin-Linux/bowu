@@ -36,5 +36,7 @@ fn main() {
     let parent = choose.as_ref().and_then(|c| c.request.parent.strip_prefix("wayland:")).filter(|p| !p.is_empty()).map(str::to_owned);
     let (id, title, size) = match &choose { Some(c) => ("bowu-chooser", c.title(), (980, 680)), None => ("bowu", "bowu".into(), (1000, 740)) };
     let r = bowu_ui::window::run(id, &title, parent.as_deref(), size, (480, 320), &family, |w| { if choose.is_none() { cli::listen(w.waker()); } state::App::new(theme, w.waker(), choose, places) });
+    // The window may have gone without asking.
+    bowu_core::drives::finish();
     if let Err(e) = r { eprintln!("bowu: {e}"); std::process::exit(1); }
 }
