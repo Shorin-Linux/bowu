@@ -220,6 +220,8 @@ pub struct App {
     pub frame: u64,
     thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
+    /// When to look again at files on screen that were still being written.
+    pub settle: Cell<Option<Instant>>,
     /// Icons by file type, whether it's a program, and size. Saves most lookups while scrolling.
     quick: RefCell<HashMap<(&'static str, bool, u32), Rc<Pic>>>,
     previewed: RefCell<HashMap<&'static str, bool>>,
@@ -272,7 +274,7 @@ impl App {
             places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), quick: RefCell::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+            thumb_queue: Arc::default(), settle: Cell::default(), quick: RefCell::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
@@ -1111,6 +1113,16 @@ impl App {
         p
     }
 
+    /// Whether a file was written just now. A new preview for each write of a long download would keep
+    /// the machine busy, so the old one stays until it's been left alone for a moment.
+    fn busy(&self, e: &Entry) -> bool {
+        const QUIET: Duration = Duration::from_secs(2);
+        let Some(left) = e.modified.and_then(|m| m.elapsed().ok()).and_then(|t| QUIET.checked_sub(t)) else { return false };
+        let at = Instant::now() + left;
+        self.settle.set(Some(self.settle.get().map_or(at, |o| o.min(at))));
+        true
+    }
+
     /// A preview once there is one. Asking starts making it.
     pub fn thumb(&self, e: &Entry, size: f32) -> Option<Rc<Pixels>> {
         // Every byte of a remote file comes over the wire.
@@ -1118,7 +1130,7 @@ impl App {
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
         if !e.mime.starts_with("image/") && !*self.previewed.borrow_mut().entry(e.mime).or_insert_with(|| thumbs::supported(e.mime)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
-            Some((m, t)) if *m == e.modified => return if let Thumb::File(f) = t { self.pic(f.clone(), (size * self.scale.get()).round() as u32, false, false) } else { None },
+            Some((m, t)) if *m == e.modified || self.busy(e) => return if let Thumb::File(f) = t { self.pic(f.clone(), (size * self.scale.get()).round() as u32, false, false) } else { None },
             _ => {}
         }
         self.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::Wait));
@@ -1148,6 +1160,7 @@ impl App {
         let mut any = !self.jobs.is_empty();
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
+        if let Some(t) = self.settle.get() { if t > now { tx.wake_after(t - now); } else { self.settle.set(None); any = true; } }
         if let Some((_, until)) = self.said { if until > now { tx.wake_after(until - now); } else { self.said = None; any = true; } }
         for i in 0..self.tabs.len() {
             // Others are read when they're shown.
@@ -1197,7 +1210,7 @@ impl App {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
                     self.reload_theme();
-                    // Every program's settings are in there, and asking for ours takes three processes.
+                    // Every program's settings are in there, and asking for ours takes a process.
                     let c = self.checking.clone();
                     if !c.swap(true, Relaxed) { self.spawn(move || { std::thread::sleep(Duration::from_millis(250)); c.store(false, Relaxed); theme::refresh_interface().then_some(Msg::Interface) }); }
                 }

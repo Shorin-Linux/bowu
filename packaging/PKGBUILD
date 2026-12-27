@@ -1,6 +1,6 @@
 # Maintainer: shorin
 pkgname=bowu
-pkgver=0.1.0.r36.g0764ed4
+pkgver=0.1.0.r39.g2e23e73
 pkgrel=1
 pkgdesc='Fast, Thunar-like file manager that follows your GTK theme'
 arch=('x86_64')

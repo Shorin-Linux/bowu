@@ -155,7 +155,7 @@ impl App {
             Act::CancelJob(id) => if let Some(j) = self.jobs.iter().find(|j| j.id == id) { j.progress.cancel.store(true, Relaxed); },
             Act::Sort(b) => self.sort_by(b),
             Act::CloseMenu => self.menu = None,
-            Act::OpenUrl(url) => { let _ = std::process::Command::new("xdg-open").arg(url).spawn(); }
+            Act::OpenUrl(url) => { let r = bowu_core::apps::spawn(std::process::Command::new("xdg-open").arg(url)); self.report(r); }
             Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => self.set_prefs(|p| p.list = !p.list),
             Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_over("filters", v); },
             Act::Options(i) => if let Some(q) = self.choose.as_ref().and_then(|c| c.request.choices.get(i)) { let v = q.options.iter().enumerate().map(|(n, o)| menu::tick(&o.1, o.0 == q.value, menu::Cmd::Option(i, n))).collect(); self.menu_over(&format!("choice-{i}"), v); },
@@ -446,6 +446,7 @@ impl Program for App {
         tree.paint(p, k, &self.ui.hot, matches!(self.ui.held, Held::On(_)));
         w.set_ime(tree.find(&|e| e.field.as_ref().is_some_and(|f| f.focused && !f.secret)).and_then(|e| e.field.as_ref()).map(|f| f.caret));
         self.ui.tree = tree;
+        if let Some(t) = self.settle.get() { w.wake_after(t.saturating_duration_since(Instant::now())); }
         self.trim_pictures(12 << 20);
     }
 

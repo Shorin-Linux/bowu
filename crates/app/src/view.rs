@@ -604,8 +604,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             let item = |desc: &str, parts: &[&str]| row().w_full().h(28.0).gap(10.0).center_y()
                 .child(text(desc, l.small, a(l.text, 0.88)).grow(1.0).cut(Cut::End))
                 .child(keys(parts));
-            let group = |title: &str, rows: Vec<El>| col().w_full().gap(4.0)
-                .child(row().w_full().pb(2.0).child(l.t(title).bold()))
+            let group = |title: &str, rows: Vec<El>| col().w_full()
+                .child(row().w_full().pb(6.0).child(l.t(title).bold()))
                 .children(rows);
 
             let left_col = col().grow(1.0).gap(16.0)
@@ -643,7 +643,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                     item("重命名 / 批量改名", &["F2"]),
                     item("移入回收站", &["Del"]),
                     item("永久删除", &["Shift", "Del"]),
-                    item("撤销 / 重做", &["Ctrl", "Z"]),
+                    item("撤销", &["Ctrl", "Z"]),
+                    item("重做", &["Ctrl", "Shift", "Z"]),
                     item("属性", &["Alt", "Enter"]),
                     item("在此打开终端", &["Alt", "T"]),
                 ]));
@@ -652,7 +653,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                 .child(left_col)
                 .child(el().w(1.0).h_full().fill(a(l.border, 0.45)))
                 .child(right_col);
-            let sc = list("shortcuts", 480.0).child(grid);
+            // All of it, as far as the window has room beside the title and the button.
+            let sc = list("shortcuts", (s.ui.area[1] + s.ui.area[3] + foot(s) - 160.0).clamp(100.0, 560.0)).child(grid);
             ("快捷键".into(), vec![sc], vec![push("ok", "关闭", true, Act::Cancel)])
         }
         Dialog::About => {
@@ -662,7 +664,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                 col().w_full().py(6.0).gap(8.0).center_x()
                     .child(icon)
                     .child(text("博物", l.size * 1.2, l.text).bold())
-                    .child(row().px(10.0).py(2.0).radius(999.0).fill(l.field).child(l.s(format!("v{}", env!("CARGO_PKG_VERSION")))))
+                    .child(row().px(10.0).py(2.0).radius(999.0).fill(l.field).child(l.s(format!("v{}", crate::cli::VERSION))))
                     .child(text("由 Rust 原生编写的极速文件管理器。", l.size, a(l.text, 0.78)).text_center().pt(4.0)),
             ];
             left = row().grow(1.0).child(

@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use bowu_ui::window::Waker;
 
+/// Packages give the exact one.
+pub const VERSION: &str = match option_env!("BOWU_VERSION") { Some(v) => v, None => env!("CARGO_PKG_VERSION") };
+
 const HELP: &str = "\
 bowu，极速文件管理器
 
@@ -51,7 +54,7 @@ pub fn run() -> Result<Vec<OsString>, i32> {
     match parse(std::env::args_os().skip(1)) {
         Command::Open(v) => Ok(v),
         Command::Help => say(HELP),
-        Command::Version => say(&format!("bowu {}\n", option_env!("BOWU_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))),
+        Command::Version => say(&format!("bowu {}\n", VERSION)),
         Command::Quit => Err(quit()),
         Command::Unknown(a) => { eprintln!("bowu: 没有这个选项：{a}\n用 bowu --help 查看用法。"); Err(2) }
     }
