@@ -1,0 +1,348 @@
+//! What plays films, pages through documents and moves pictures, in a helper process of its own.
+//!
+//! The helper is this program run with `--show` and what it's for. A broken file can only take the helper down. It gets
+//! commands as lines, and `live` is the other side of all this. Documents and moving pictures answer each command with
+//! a header and pixels, as in `pictures`. A film goes on by itself: it draws into memory shared with bowu, where there's
+//! room for a few frames, and says when one is ready. bowu gives each back once another one is on screen.
+
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::io::{BufRead, Read, Write};
+use std::os::fd::IntoRawFd;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+
+use bowu_core::peek;
+
+use crate::pictures::{Drawn, Lib, P, bytes, call, confine, give, surface, unhex};
+
+/// The frames there's room for: one on screen, one that's next and one being drawn.
+pub const SLOTS: usize = 3;
+/// The most bytes in one. The kernel only sets aside what's used.
+pub const SLOT: usize = 3840 * 2400 * 4;
+/// Pixels from one row of a frame to the next. The scaler wants its rows on even addresses.
+pub fn stride(w: u32) -> u32 { w.div_ceil(16) * 16 }
+
+/// What a film's helper says: a number for what it is, three more, and two times in seconds.
+pub const SAID: usize = 32;
+pub const LACKS: u32 = 1;
+pub const FAILED: u32 = 2;
+/// Width, height, and 1 if it has sound plus 2 if the picture is only a cover. Then how long it is.
+pub const SIZE: u32 = 3;
+/// Which slot, its width and height. Then where in the film that is.
+pub const FRAME: u32 = 4;
+pub const TIME: u32 = 5;
+/// Whether it's paused, and whether that's because it ended.
+pub const STATE: u32 = 6;
+
+/// How a document is, in place of a height in the first answer.
+pub const FINE: u32 = 0;
+pub const LOCKED: u32 = 1;
+pub const BROKEN: u32 = 2;
+pub const NO_LIB: u32 = 3;
+/// As many pages as there are sizes sent for. The rest is taken to be like the last of them.
+const SIZES: i32 = 3000;
+/// How long a picture stays that nothing follows.
+pub const FOR_EVER: u32 = u32::MAX;
+
+/// A film that gets nowhere in this time is given up.
+const STUCK: Duration = Duration::from_secs(12);
+/// One shorter than this starts over at its end.
+const SHORT: f64 = 30.0;
+
+pub fn serve() {
+    confine();
+    let mut a = std::env::args().skip(2);
+    match (a.next().as_deref(), a.next().and_then(|n| n.parse().ok())) {
+        (Some("film"), Some(fd)) => { shut_in(); if film(fd).is_none() { say(LACKS, [0; 3], [0.0; 2]); } }
+        (Some("pages"), _) => { shut_in(); pages(); }
+        // Its decoders are programs that shut themselves in.
+        (Some("moves"), _) => { moves(); }
+        _ => {}
+    }
+}
+
+/// From here on, neither this nor any library can start a program or reach the network.
+#[cfg(target_arch = "x86_64")]
+fn shut_in() {
+    let f = |code, k, jt, jf| libc::sock_filter { code, jt, jf, k };
+    let load = |at| f(0x20, at, 0, 0);
+    // Jumps to the refusal at the end if it's this.
+    const NO: [libc::c_long; 6] = [libc::SYS_execve, libc::SYS_execveat, libc::SYS_ptrace, libc::SYS_process_vm_writev, libc::SYS_io_uring_setup, libc::SYS_bpf];
+    let mut v = vec![load(4), f(0x15, 0xc000_003e, 0, 0), load(0), f(0x35, 0x4000_0000, 0, 0)];
+    v.extend(NO.map(|n| f(0x15, n as u32, 0, 0)));
+    // Sound goes through sockets on this machine.
+    v.extend([f(0x15, libc::SYS_socket as u32, 0, 2), load(16), f(0x15, libc::AF_UNIX as u32, 0, 1), f(0x06, 0x7fff_0000, 0, 0), f(0x06, 0x0005_0000 | libc::EPERM as u32, 0, 0)]);
+    let end = v.len() - 1;
+    v[1].jf = (end - 2) as u8;
+    for (i, s) in v.iter_mut().enumerate().take(4 + NO.len()).skip(3) { s.jt = (end - i - 1) as u8; }
+    let p = libc::sock_fprog { len: v.len() as u16, filter: v.as_mut_ptr() };
+    // SAFETY: the kernel copies the filter, which is complete.
+    unsafe { libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); libc::prctl(libc::PR_SET_SECCOMP, libc::SECCOMP_MODE_FILTER, &p); }
+}
+#[cfg(not(target_arch = "x86_64"))]
+fn shut_in() {}
+
+fn lines() -> impl Iterator<Item = String> { std::io::stdin().lock().lines().map_while(Result::ok) }
+/// The numbers in a command.
+fn numbers(l: &str) -> Vec<u32> { l.split(' ').filter_map(|n| n.parse().ok()).collect() }
+
+// Documents
+
+#[repr(C)]
+struct GError { domain: u32, code: c_int, message: *const c_char }
+
+/// The first line is the file, and each one after it a page and the size it's wanted in.
+fn pages() -> Option<()> {
+    let (mut out, mut lines) = (std::io::stdout().lock(), lines());
+    let file = unhex(&lines.next()?);
+    let fail = |how| { give(&mut std::io::stdout(), &(0, how, (0, 0), vec![])).ok(); None };
+    drop(out);
+    let (Some(p), Some(c), Some(g)) = (Lib::open(c"libpoppler-glib.so.8"), Lib::open(c"libcairo.so.2"), Lib::open(c"libgobject-2.0.so.0")) else { return fail(NO_LIB) };
+    let Ok(f) = peek::open(&file) else { return fail(BROKEN) };
+    // SAFETY: the types are those in poppler's and cairo's headers, and results are checked before use.
+    unsafe {
+        let mut e: *mut GError = null_mut();
+        let doc = call!(p, c"poppler_document_new_from_fd", (c_int, *const c_char, *mut *mut GError) -> P, f.into_raw_fd(), null(), &mut e);
+        if doc.is_null() { return fail(if e.as_ref().is_some_and(|e| e.code == 1) { LOCKED } else { BROKEN }); }
+        let n = call!(p, c"poppler_document_get_n_pages", (P) -> c_int, doc);
+        if n <= 0 { return fail(BROKEN); }
+        let page = |i: c_int| -> Option<(P, f64, f64)> {
+            let (at, mut w, mut h) = (call!(p, c"poppler_document_get_page", (P, c_int) -> P, doc, i), 0.0, 0.0);
+            if at.is_null() { return None; }
+            call!(p, c"poppler_page_get_size", (P, *mut f64, *mut f64), at, &mut w, &mut h);
+            Some((at, w, h))
+        };
+        let mut sizes = vec![];
+        for i in 0..n.min(SIZES) {
+            let (at, w, h) = page(i).unwrap_or((null_mut(), 0.0, 0.0));
+            if !at.is_null() { call!(g, c"g_object_unref", (P), at); }
+            for v in [w, h] { sizes.extend((v as f32).to_ne_bytes()); }
+        }
+        out = std::io::stdout().lock();
+        give(&mut out, &(n as u32, FINE, (0, 0), sizes)).ok()?;
+        for l in lines {
+            let [i, w, h] = numbers(&l)[..] else { return None };
+            let draw = || -> Option<Drawn> {
+                let (at, pw, ph) = page(i as c_int)?;
+                let s = call!(c, c"cairo_image_surface_create", (c_int, c_int, c_int) -> P, 1, w as c_int, h as c_int);
+                let cr = call!(c, c"cairo_create", (P) -> P, s);
+                call!(c, c"cairo_set_source_rgb", (P, f64, f64, f64), cr, 1.0, 1.0, 1.0);
+                call!(c, c"cairo_paint", (P), cr);
+                if pw > 0.0 && ph > 0.0 {
+                    call!(c, c"cairo_scale", (P, f64, f64), cr, w as f64 / pw, h as f64 / ph);
+                    call!(p, c"poppler_page_render", (P, P), at, cr);
+                }
+                call!(c, c"cairo_surface_flush", (P), s);
+                let d = surface(&c, s, w, h);
+                call!(c, c"cairo_destroy", (P), cr);
+                call!(c, c"cairo_surface_destroy", (P), s);
+                call!(g, c"g_object_unref", (P), at);
+                Some((w, h, (0, 0), d?))
+            };
+            give(&mut out, &draw().unwrap_or_default()).ok()?;
+        }
+    }
+    Some(())
+}
+
+// Moving pictures
+
+/// The first line is the file. Each one after it asks for the next picture in a size. Its own size in the answer is
+/// how many thousandths of a second it stays. Nothing comes back if the file has only one.
+fn moves() -> Option<()> {
+    let (mut out, mut lines) = (std::io::stdout().lock(), lines());
+    let f = peek::open(&unhex(&lines.next()?)).ok()?.into_raw_fd();
+    let path = CString::new(format!("/proc/self/fd/{f}")).ok()?;
+    let (p, g) = (Lib::open(c"libgdk_pixbuf-2.0.so.0")?, Lib::open(c"libgobject-2.0.so.0")?);
+    // SAFETY: as above, for gdk-pixbuf. The two numbers are a GTimeVal.
+    unsafe {
+        let a = call!(p, c"gdk_pixbuf_animation_new_from_file", (*const c_char, P) -> P, path.as_ptr(), null_mut());
+        if a.is_null() || call!(p, c"gdk_pixbuf_animation_is_static_image", (P) -> c_int, a) != 0 { return None; }
+        // Its clock is only ours, so a slow machine leaves nothing out.
+        let mut now = [1i64, 0];
+        let it = call!(p, c"gdk_pixbuf_animation_get_iter", (P, *const i64) -> P, a, now.as_ptr());
+        if it.is_null() { return None; }
+        for l in lines {
+            let [w, h] = numbers(&l)[..] else { return None };
+            let b = call!(p, c"gdk_pixbuf_animation_iter_get_pixbuf", (P) -> P, it);
+            if b.is_null() { return None; }
+            let (bw, bh) = (call!(p, c"gdk_pixbuf_get_width", (P) -> c_int, b), call!(p, c"gdk_pixbuf_get_height", (P) -> c_int, b));
+            let small = if (bw as u32, bh as u32) == (w, h) { null_mut() } else { call!(p, c"gdk_pixbuf_scale_simple", (P, c_int, c_int, c_int) -> P, b, w as c_int, h as c_int, 2) };
+            let d = bytes(&p, if small.is_null() { b } else { small });
+            if !small.is_null() { call!(g, c"g_object_unref", (P), small); }
+            let wait = call!(p, c"gdk_pixbuf_animation_iter_get_delay_time", (P) -> c_int, it);
+            let (w, h, d) = d?;
+            give(&mut out, &(w, h, (u32::try_from(wait).unwrap_or(FOR_EVER), 0), d)).ok()?;
+            let us = now[1] + wait.max(0) as i64 * 1000;
+            now = [now[0] + us / 1_000_000, us % 1_000_000];
+            call!(p, c"gdk_pixbuf_animation_iter_advance", (P, *const i64) -> c_int, it, now.as_ptr());
+        }
+    }
+    Some(())
+}
+
+// Films and music
+
+fn say(what: u32, n: [u32; 3], t: [f64; 2]) -> bool {
+    let mut b = [0; SAID];
+    for (i, v) in [what, n[0], n[1], n[2]].iter().enumerate() { b[i * 4..][..4].copy_from_slice(&v.to_ne_bytes()); }
+    for (i, v) in t.iter().enumerate() { b[16 + i * 8..][..8].copy_from_slice(&v.to_ne_bytes()); }
+    let mut out = std::io::stdout().lock();
+    out.write_all(&b).and_then(|()| out.flush()).is_ok()
+}
+
+#[repr(C)]
+struct MpvEvent { id: c_int, error: c_int, user: u64, data: P }
+#[repr(C)]
+struct MpvProperty { name: *const c_char, format: c_int, data: P }
+#[repr(C)]
+struct MpvParam { kind: c_int, data: P }
+
+/// How mpv is set up. It reads none of the user's settings, opens nothing but the one file, and shows nothing itself.
+const OPTIONS: &[(&CStr, &CStr)] = &[
+    (c"config", c"no"), (c"load-scripts", c"no"), (c"ytdl", c"no"), (c"terminal", c"no"), (c"input-default-bindings", c"no"), (c"osd-level", c"0"), (c"vo", c"libmpv"), (c"idle", c"yes"), (c"keep-open", c"yes"),
+    // Lists of other files and films made of several aren't followed. The one file is already open when mpv gets it.
+    (c"demuxer", c"lavf"), (c"demuxer-lavf-o", c"protocol_whitelist=fd"), (c"access-references", c"no"), (c"load-unsafe-playlists", c"no"), (c"ordered-chapters", c"no"), (c"autoload-files", c"no"), (c"sub-auto", c"no"), (c"audio-file-auto", c"no"), (c"cover-art-auto", c"no"), (c"embeddedfonts", c"no"),
+    (c"save-position-on-quit", c"no"), (c"resume-playback", c"no"), (c"stop-screensaver", c"no"),
+    // The graphics card's decoder saves a fifth of the work at most, but takes five times as long to start and may wake a sleeping card.
+    (c"hwdec", c"no"), (c"vd-lavc-threads", c"4"), (c"demuxer-max-bytes", c"32MiB"), (c"demuxer-max-back-bytes", c"4MiB"), (c"sws-scaler", c"bicubic"), (c"audio-fallback-to-null", c"yes"), (c"audio-client-name", c"bowu"),
+];
+
+fn film(shared: c_int) -> Option<()> {
+    let mut input = Input { rest: vec![], open: true };
+    let m = Lib::open(c"libmpv.so.2")?;
+    // SAFETY: the types are those in mpv's headers, and results are checked before use. The shared memory is as big as `live` makes it.
+    unsafe {
+        let h = call!(m, c"mpv_create", () -> P,);
+        if h.is_null() { return None; }
+        for (k, v) in OPTIONS { call!(m, c"mpv_set_option_string", (P, *const c_char, *const c_char) -> c_int, h, k.as_ptr(), v.as_ptr()); }
+        // Until there's something to hear, nobody has to open the speakers.
+        let set = |k: &CStr, v: &CStr| -> Option<c_int> { Some(call!(m, c"mpv_set_property_string", (P, *const c_char, *const c_char) -> c_int, h, k.as_ptr(), v.as_ptr())) };
+        let get = |k: &CStr| -> Option<f64> { let mut v = 0.0f64; (call!(m, c"mpv_get_property", (P, *const c_char, c_int, *mut c_void) -> c_int, h, k.as_ptr(), 5, (&raw mut v).cast()) >= 0).then_some(v) };
+        let flag = |k: &CStr| -> Option<bool> { let mut v: c_int = 0; (call!(m, c"mpv_get_property", (P, *const c_char, c_int, *mut c_void) -> c_int, h, k.as_ptr(), 3, (&raw mut v).cast()) >= 0).then_some(v != 0) };
+        let run = |a: &[&str]| -> Option<()> {
+            let a: Vec<CString> = a.iter().filter_map(|s| CString::new(*s).ok()).collect();
+            let v: Vec<*const c_char> = a.iter().map(|s| s.as_ptr()).chain([null()]).collect();
+            call!(m, c"mpv_command_async", (P, u64, *const *const c_char) -> c_int, h, 0, v.as_ptr());
+            Some(())
+        };
+        // From here on nothing may wait for mpv, which itself waits for its frames to be drawn.
+        let hear = |on: bool| { run(&["set", "ao", if on { "" } else { "null" }]); run(&["set", "mute", if on { "no" } else { "yes" }]); };
+        (set(c"ao", c"null"), set(c"mute", c"yes"));
+        if call!(m, c"mpv_initialize", (P) -> c_int, h) < 0 { return None; }
+        let wake = libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC);
+        unsafe extern "C" fn ring(fd: P) { let n = 1u64; unsafe { libc::write(fd as usize as c_int, (&raw const n).cast(), 8); } }
+        call!(m, c"mpv_set_wakeup_callback", (P, unsafe extern "C" fn(P), P), h, ring, wake as usize as P);
+        let (mut r, api) = (null_mut(), [MpvParam { kind: 1, data: c"sw".as_ptr() as P }, MpvParam { kind: 0, data: null_mut() }]);
+        if call!(m, c"mpv_render_context_create", (*mut P, P, *const MpvParam) -> c_int, &mut r, h, api.as_ptr()) < 0 { return None; }
+        call!(m, c"mpv_render_context_set_update_callback", (P, unsafe extern "C" fn(P), P), r, ring, wake as usize as P);
+        for (k, format) in [(c"time-pos", 5), (c"pause", 3), (c"eof-reached", 3), (c"dwidth", 5), (c"dheight", 5)] { call!(m, c"mpv_observe_property", (P, u64, *const c_char, c_int) -> c_int, h, 0, k.as_ptr(), format); }
+        let at = libc::mmap(null_mut(), SLOT * SLOTS, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, shared, 0);
+        if at == libc::MAP_FAILED { say(FAILED, [0; 3], [0.0; 2]); return Some(()); }
+
+        let (mut busy, mut size, mut due, mut fresh, mut hidden) = ([false; SLOTS], [0u32; 2], false, false, false);
+        let (mut pos, mut long, mut paused, mut ended, mut loaded, mut dims, mut told) = (0.0f64, 0.0f64, false, false, false, [0.0f64; 2], (0u32, 0u32, 0u32));
+        let (mut film, mut cover, mut sound) = (false, false, false);
+        let (mut moved, mut spoke) = (Instant::now(), Instant::now());
+        loop {
+            let going = !(loaded && paused);
+            input.wait(wake, if going { Some(Duration::from_secs(1)) } else { None });
+            // Of many places asked for while a hand drags along, only the last one counts.
+            let mut seek = None;
+            while let Some(l) = input.line() {
+                let (word, rest) = l.split_once(' ').unwrap_or((&l, ""));
+                let on = rest == "1";
+                match word {
+                    "open" => { let Ok(f) = peek::open(&unhex(rest)) else { say(FAILED, [0; 3], [0.0; 2]); return Some(()) }; moved = Instant::now(); run(&["loadfile", &format!("fd://{}", f.into_raw_fd())]); }
+                    "size" => if let [w, h] = numbers(rest)[..] && w > 0 && h > 0 && stride(w) as usize * h as usize * 4 <= SLOT { size = [w, h]; due = true; },
+                    "free" => if let Some(b) = rest.parse().ok().and_then(|i: usize| busy.get_mut(i)) { *b = false; },
+                    "pause" => { if ended && !on { seek = Some(["0".to_owned(), "absolute".into()]); } run(&["set", "pause", if on { "yes" } else { "no" }]); }
+                    // The sound comes back where the film is now.
+                    "sound" => { hear(on); run(&["ao-reload"]); }
+                    "hide" => { hidden = on; due |= !on; }
+                    "to" | "near" | "by" => { if ended { run(&["set", "pause", "no"]); } seek = Some([rest.to_owned(), if word == "to" { "absolute+exact" } else if word == "near" { "absolute+keyframes" } else { "relative+exact" }.into()]); }
+                    _ => {}
+                }
+            }
+            if !input.open { return Some(()); }
+            if let Some([t, how]) = seek { run(&["seek", &t, &how]); }
+            let mut state = false;
+            loop {
+                let e = call!(m, c"mpv_wait_event", (P, f64) -> *const MpvEvent, h, 0.0);
+                match (*e).id {
+                    0 => break,
+                    1 => return Some(()),
+                    // The end of a file: whether it went wrong comes first in what there's to know.
+                    7 => if *((*e).data as *const c_int) == 4 { say(FAILED, [0; 3], [0.0; 2]); return Some(()); },
+                    8 => {
+                        (loaded, moved) = (true, Instant::now());
+                        // It hasn't got to the first frame yet, so these are answered at once.
+                        long = get(c"duration").unwrap_or(0.0);
+                        (film, cover, sound) = (get(c"current-tracks/video/id").is_some(), flag(c"current-tracks/video/albumart") == Some(true), get(c"current-tracks/audio/id").is_some());
+                        // A cover takes its time, but its size is known.
+                        if cover { dims = [c"current-tracks/video/demux-w", c"current-tracks/video/demux-h"].map(|k| get(k).unwrap_or(0.0)); }
+                        if long > 0.0 && long < SHORT { run(&["set", "loop-file", "inf"]); }
+                    }
+                    22 => {
+                        let v = &*((*e).data as *const MpvProperty);
+                        let name = CStr::from_ptr(v.name).to_bytes();
+                        let number = if v.format == 5 { *(v.data as *const f64) } else { 0.0 };
+                        let yes = v.format == 3 && *(v.data as *const c_int) != 0;
+                        match name { b"time-pos" => if v.format == 5 { if number != pos { moved = Instant::now(); } pos = number; }, b"pause" => { state |= paused != yes; paused = yes; } b"eof-reached" => { state |= ended != yes; ended = yes; } b"dwidth" => dims[0] = number, b"dheight" => dims[1] = number, _ => {} }
+                    }
+                    _ => {}
+                }
+            }
+            if state { moved = Instant::now(); if !say(STATE, [paused as u32, ended as u32, 0], [pos, long]) { return Some(()); } }
+            if loaded {
+                let now = (dims[0] as u32, dims[1] as u32, sound as u32 | (cover as u32) << 1);
+                if !film && !sound { say(FAILED, [0; 3], [0.0; 2]); return Some(()); }
+                if now != told && (!film || now.0 > 0 && now.1 > 0) { told = now; if !say(SIZE, [now.0, now.1, now.2], [long, 0.0]) { return Some(()); } }
+            }
+            if call!(m, c"mpv_render_context_update", (P) -> u64, r) & 1 != 0 { (due, fresh) = (true, true); }
+            // Out of sight the film goes on, but nobody draws it. Neither does it wait to be told how large it should be.
+            let free = busy.iter().position(|b| !b);
+            let blind = hidden || size[0] == 0 || told.0 == 0;
+            if if blind { fresh } else { due && free.is_some() } {
+                let [w, high] = if blind { [16; 2] } else { size };
+                let i = free.unwrap_or(0);
+                let (mut area, mut row) = ([w as c_int, high as c_int], stride(w) as usize * 4);
+                // A new one waits for its time, one that's only drawn again doesn't.
+                let (mut skip, mut wait) = (blind as c_int, fresh as c_int);
+                let v = [MpvParam { kind: 17, data: area.as_mut_ptr().cast() }, MpvParam { kind: 18, data: c"bgr0".as_ptr() as P }, MpvParam { kind: 19, data: (&raw mut row).cast() }, MpvParam { kind: 20, data: at.add(i * SLOT) },
+                    MpvParam { kind: 13, data: (&raw mut skip).cast() }, MpvParam { kind: 12, data: (&raw mut wait).cast() }, MpvParam { kind: 0, data: null_mut() }];
+                let ok = call!(m, c"mpv_render_context_render", (P, *const MpvParam) -> c_int, r, v.as_ptr()) >= 0;
+                (due, fresh) = (blind, false);
+                if ok && !blind { busy[i] = true; spoke = Instant::now(); if !say(FRAME, [i as u32, w, high], [pos, long]) { return Some(()); } }
+            }
+            // Between frames that stay for long, and in music.
+            if loaded && spoke.elapsed() > Duration::from_millis(200) && !hidden { spoke = Instant::now(); if !say(TIME, [0; 3], [pos, long]) { return Some(()); } }
+            if going && moved.elapsed() > STUCK { say(FAILED, [0; 3], [0.0; 2]); return Some(()); }
+        }
+    }
+}
+
+/// Commands, read without waiting for them alone.
+struct Input { rest: Vec<u8>, open: bool }
+impl Input {
+    /// Until there's a command or mpv has something to say.
+    fn wait(&mut self, wake: c_int, most: Option<Duration>) {
+        if self.rest.contains(&b'\n') { return; }
+        let mut f = [0, wake].map(|fd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 });
+        // SAFETY: two descriptors, both open. The counter behind the second is eight bytes.
+        unsafe {
+            libc::poll(f.as_mut_ptr(), 2, most.map_or(-1, |t| t.as_millis() as c_int));
+            if f[1].revents != 0 { let mut n = 0u64; libc::read(wake, (&raw mut n).cast(), 8); }
+        }
+        if f[0].revents != 0 {
+            let mut b = [0; 4096];
+            // Not through the standard library's buffer, which `poll` knows nothing of.
+            match (&mut std::mem::ManuallyDrop::new(unsafe { <std::fs::File as std::os::fd::FromRawFd>::from_raw_fd(0) }) as &mut std::fs::File).read(&mut b) { Ok(n) if n > 0 => self.rest.extend(&b[..n]), _ => self.open = false }
+        }
+    }
+    fn line(&mut self) -> Option<String> {
+        let n = self.rest.iter().position(|b| *b == b'\n')?;
+        let l = self.rest.drain(..=n).take(n).collect();
+        String::from_utf8(l).ok()
+    }
+}

@@ -5,11 +5,14 @@ mod columns;
 mod fade;
 mod input;
 mod keys;
+mod live;
 mod menu;
 mod pictures;
 mod portal;
+mod player;
 mod prefs;
 mod preview;
+mod quick;
 mod request;
 mod state;
 mod view;
@@ -18,6 +21,7 @@ fn main() {
     let mut request = None;
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--pictures") => return pictures::serve(),
+        Some("--show") => return player::serve(),
         Some("--portal") => return portal::serve(),
         // What to choose comes in on stdin and the answer goes out on stdout.
         Some("--choose") => request = Some(request::Request::read(&std::io::read_to_string(std::io::stdin()).unwrap_or_default())),

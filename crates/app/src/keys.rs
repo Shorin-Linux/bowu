@@ -31,6 +31,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         if *key == Key::Escape { s.menu = None; return true; }
         return false;
     }
+    if s.large.is_some() { s.quick_key(key, tx.mods(), tx.is_repeat()); return true; }
     if s.columns() && crate::columns::on_key(s, key, tx) { return true; }
     let (m, cols) = (tx.mods(), if s.prefs.view.rows() { 1 } else { s.cols.get().max(1) as isize });
     match key {
@@ -85,6 +86,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() && s.allows(&Cmd::Tool(bowu_core::actions::Tool::Terminal)) { if !s.columns() { s.tab_mut().selected.clear(); } s.aim = Some(vec![]); s.tool(bowu_core::actions::Tool::Terminal); s.aim = None; },
         Key::Text(t) if m.alt && !m.ctrl && t.eq_ignore_ascii_case("p") => s.toggle_preview(),
         Key::Text(t) if m.ctrl && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
+        Key::Text(t) if t == " " && !m.alt && !m.ctrl && !m.shift && !m.logo && !tx.is_repeat() => return s.open_quick(),
         Key::Text(t) if !m.alt && !m.ctrl && !t.trim().is_empty() => s.type_ahead(t),
         _ => return false,
     }

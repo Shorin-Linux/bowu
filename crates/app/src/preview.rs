@@ -1,7 +1,8 @@
 //! A look at one file or folder in a given space: its picture, its text or what's in it, and a few facts.
 //!
 //! Whoever has a place for it calls `App::look_at` once a frame, before anything is drawn, and `draw` then
-//! gives what goes there. Reading and decoding happen on other threads. Only one thing is previewed at a time.
+//! gives what goes there. Reading and decoding happen on other threads. There's one for beside the files, and one for
+//! the large preview over the window, which `quick` draws: each previews one thing at a time.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -21,7 +22,8 @@ use bowu_ui::paint::{Painter, Pixels};
 use crate::columns;
 use crate::input::Act;
 use crate::pictures::{Got, Pictures, Want};
-use crate::state::{App, Loc, Msg, Turn};
+use crate::live::{self, Sort};
+use crate::state::{App, Loc, Msg, Turn, Watcher};
 use crate::view::{El, Look, a, note, row_picture, shut, when};
 
 /// Someone who has moved on again within this moves through the files, and doesn't stop at each.
@@ -32,18 +34,21 @@ const HOLD: Duration = Duration::from_millis(220);
 const AGAIN: Duration = Duration::from_millis(200);
 /// As many of a folder's entries as are listed.
 pub const MOST: usize = 500;
-const EDGE: f32 = 12.0;
+pub const EDGE: f32 = 12.0;
 const ICON: f32 = 96.0;
 /// A picture higher than this many pixels would need four times the room in the atlas.
 const HIGH: f32 = 1900.0;
 
 /// What another thread made of a file.
-pub enum Loaded { /** Nothing but its icon. */ Plain, /** Why there's nothing to see. */ Note(&'static str), /** A folder that can't be opened, and why. */ Shut(String), Text(Text), Folder(Folder), Picture(Got) }
+pub enum Loaded { /** Nothing but its icon. */ Plain, /** Why there's nothing to see. */ Note(&'static str), /** A folder that can't be opened, and why. */ Shut(String), Text(Text), Folder(Folder), Picture(Got), /** A picture of which there are more to come. */ Moving(Got), /** Something `live` shows, page by page or as it plays. */ Live(Sort) }
+/// The two places something is previewed in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Spot { Side, Over }
 
-enum Content { /** Not known yet. */ Wait, Plain, Note(&'static str), Shut(String), Text { text: Text, rows: Vec<(u32, u32)>, /** The room and size those are for. */ of: [u32; 2], line: f32 }, Folder(Folder), Picture(Rc<Pixels>, (u32, u32)) }
+pub enum Content { /** Not known yet. */ Wait, Plain, Note(&'static str), Shut(String), Text { text: Text, rows: Vec<(u32, u32)>, /** The room and size those are for. */ of: [u32; 2], line: f32 }, Folder(Folder), Picture(Rc<Pixels>, /** Its own size, if known. */ (u32, u32), /** Whether it moves. */ bool), Live(Sort) }
 
 /// What's on screen. It may be of the file before, for a moment.
-struct Shown { entry: Entry, content: Content, /** Tells one file from the next, so each starts at its top. */ turn: u64, /** How high the facts below are, and for which width and size. */ foot: f32, of: [u32; 2] }
+pub struct Shown { pub entry: Entry, pub content: Content, /** Tells one file from the next, so each starts at its top. */ pub turn: u64, /** How high the facts below are, and for which width and size. */ foot: f32, of: [u32; 2] }
 
 /// Everything a preview depends on.
 #[derive(Clone, PartialEq)]
@@ -52,7 +57,7 @@ struct Key { path: PathBuf, modified: Option<SystemTime>, size: u64, mode: u32, 
 #[derive(Default)]
 pub struct Preview {
     want: Option<(Key, Entry)>,
-    shown: Option<Shown>,
+    pub shown: Option<Shown>,
     /// When to start loading, when the file being shown stopped being the right one, and when the last one was turned to.
     due: Option<Instant>, late: Option<Instant>, turned: Option<Instant>,
     /// The load going on: older answers are dropped, and it ends early once `stop` is set.
@@ -65,9 +70,13 @@ pub struct Preview {
     pub watch: Option<i32>, pub stale: bool,
     /// The tab and arrangement the entry is from.
     pub at: (u64, u64),
+    /// Why the file can't be played or paged through, so that something simpler is shown.
+    pub poor: Option<&'static str>,
 }
 
 impl Preview {
+    /// Shows something simpler from now on, and says why.
+    pub fn settle_for(&mut self, why: Option<&'static str>) { (self.poor, self.due) = (why, Some(Instant::now())); if let Some(s) = &mut self.shown { s.content = Content::Wait; } }
     /// What was asked for last.
     pub fn wanted(&self) -> Option<&Entry> { self.want.as_ref().map(|w| &w.1) }
     #[cfg(test)]
@@ -98,7 +107,7 @@ impl Eyes {
     }
 }
 
-struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Eyes, stop: Arc<AtomicBool> }
+struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Eyes, stop: Arc<AtomicBool>, /** Whether there's room for more than a first look. */ live: bool }
 
 fn why(e: std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
@@ -134,8 +143,10 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     if let Err(x) = peek::open(&e.path) { return one(Loaded::Note(why(x))); }
     let image = e.mime.starts_with("image/");
     if e.size > 0 {
+        // What would play has to be read from end to end. Not all that's called ".ts" is a film, nor is a playlist.
+        if q.live && !far && let Some(s) = live::sort(e.mime) && (s == Sort::Pages || !peek::open(&e.path).and_then(|f| peek::text(f, false)).is_ok_and(|t| t.is_some())) { return one(Loaded::Live(s)); }
         // Every byte of a remote file comes over the wire, so there it's only pictures that aren't too big, as in the folder.
-        if image && e.size <= if far { 20 << 20 } else { 64 << 20 } && let Some(g) = q.eyes.see(&e.path, q.room, stop) { return one(Loaded::Picture(g)); }
+        if image && e.size <= if far { 20 << 20 } else { 64 << 20 } && let Some(g) = q.eyes.see(&e.path, q.room, stop) { return one(if q.live && live::moves(&e.path) { Loaded::Moving(g) } else { Loaded::Picture(g) }); }
         if stop.load(Relaxed) { return None; }
         if !far && !e.mime.starts_with("text/") && thumbs::supported(e.mime) && let Some(g) = thumbnail(&e, stop).and_then(|t| q.eyes.see(&t, q.room, stop)) { return one(Loaded::Picture(Got { full: (0, 0), ..g })); }
         if stop.load(Relaxed) { return None; }
@@ -148,30 +159,37 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
 
 const FILE: u32 = 0o100000;
 const LINK: u32 = 0o120000;
-fn kind(e: &Entry) -> u32 { e.mode & 0o170000 }
+pub fn kind(e: &Entry) -> u32 { e.mode & 0o170000 }
 
 impl App {
+    pub fn spot(&mut self, at: Spot) -> &mut Preview { match at { Spot::Side => &mut self.preview, Spot::Over => &mut self.over } }
+
     /// Has the preview show `want` in a space this wide and high, in points, or nothing. To be called for every frame.
     pub fn look_at(&mut self, p: &mut Painter, want: Option<Entry>, room: [f32; 2]) {
+        let k = self.scale.get();
+        self.look_in(Spot::Side, p, want, room[0], [(room[0] - EDGE * 2.0) * k, (room[1] * 2.0 * k).min(HIGH)].map(|v| v.max(1.0).round() as u32));
+    }
+    /// The same in either place. `wide` is for text, and `px` for pictures.
+    pub fn look_in(&mut self, at: Spot, p: &mut Painter, want: Option<Entry>, wide: f32, px: [u32; 2]) {
         let Some(e) = want else {
-            if self.preview.want.is_none() && self.preview.shown.is_none() { return; }
-            self.preview.stop.store(true, Relaxed);
-            let watch = self.preview.watch.take();
-            let v = &mut self.preview;
+            let v = self.spot(at);
+            if v.want.is_none() && v.shown.is_none() { return; }
+            v.stop.store(true, Relaxed);
+            let watch = v.watch.take();
             // The next one is turned to from nothing, but as quickly as from another.
-            *v = Preview { serial: v.serial, turns: v.turns, turned: v.turned, eyes: v.eyes.take(), ..Preview::default() };
+            *v = Preview { serial: v.serial, turns: v.turns, turned: v.turned, eyes: v.eyes.take().filter(|_| at == Spot::Side), ..Preview::default() };
             return self.unwatch(watch);
         };
         let (now, k) = (Instant::now(), self.scale.get());
-        let px = [(room[0] - EDGE * 2.0) * k, (room[1] * 2.0 * k).min(HIGH)].map(|v| v.max(1.0).round() as u32);
         let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: e.is_dir.then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
-        let v = &mut self.preview;
+        let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }
         if v.stale || v.want.as_ref().is_none_or(|w| w.0 != key) {
             let same = v.want.as_ref().is_some_and(|w| w.0.path == key.path);
             v.stop.store(true, Relaxed);
             v.due = if same { v.due.or(Some(now + AGAIN.max(v.took * 5))) } else { Some(if v.turned.is_none_or(|t| now - t > QUICK) { now } else { now + QUICK }) };
+            if !same || v.want.as_ref().is_some_and(|w| w.0.modified != key.modified || w.0.size != key.size) { v.poor = None; }
             if !same { v.turned = Some(now); v.took = Duration::ZERO; v.late = v.late.or(Some(now)); }
             (v.want, v.stale) = (Some((key, e.clone())), false);
         }
@@ -181,47 +199,52 @@ impl App {
             v.show(e.clone(), Content::Wait);
         }
         if v.due.is_some_and(|d| d <= now) {
-            let picture = matches!(v.shown, Some(Shown { content: Content::Picture(..), ref entry, .. }) if entry.path == e.path);
+            let picture = matches!(v.shown, Some(Shown { content: Content::Picture(..) | Content::Live(_), ref entry, .. }) if entry.path == e.path);
             // One that's still being written would be decoded over and over.
-            if picture && self.busy(&e) { self.preview.due = Some(now + Duration::from_millis(500)); } else { self.start_look(e, px); }
+            if picture && self.busy(&e) { self.spot(at).due = Some(now + Duration::from_millis(500)); } else { self.start_look(at, e, px); }
         }
-        self.preview.lay(p, room[0], k, crate::view::look(self));
+        let l = crate::view::look(self);
+        self.spot(at).lay(p, wide, k, l);
     }
 
-    fn start_look(&mut self, e: Entry, room: [u32; 2]) {
-        self.preview.due = None;
+    fn start_look(&mut self, at: Spot, e: Entry, room: [u32; 2]) {
+        self.spot(at).due = None;
         // The addresses of a place only gvfs can list aren't files.
-        if matches!(self.tab().loc, Loc::Net(_)) { return self.preview.show(e, Content::Plain); }
+        if matches!(self.tab().loc, Loc::Net(_)) { return self.spot(at).show(e, Content::Plain); }
         // The folder on screen is watched already.
         let watch = !is_remote(&e.path) && (e.is_dir || e.path.parent() != self.dir().as_deref() || self.tab().search.is_some());
         // Otherwise the old one goes when the new one is there.
-        if !watch { let old = self.preview.watch.take(); self.unwatch(old); }
+        if !watch { let old = self.spot(at).watch.take(); self.unwatch(old); }
         let (watcher, send) = (self.watcher.clone(), self.sender());
         let order = (self.prefs.sort, self.prefs.desc, self.prefs.hidden);
-        let v = &mut self.preview;
+        let v = self.spot(at);
         v.serial += 1;
         v.stop = Arc::default();
         v.began = Some(Instant::now());
-        let (serial, q) = (v.serial, Ask { entry: e, room, order, eyes: v.eyes.get_or_insert_with(Eyes::new).clone(), stop: v.stop.clone() });
+        let (serial, q) = (v.serial, Ask { entry: e, room, order, eyes: v.eyes.get_or_insert_with(Eyes::new).clone(), stop: v.stop.clone(), live: at == Spot::Over && v.poor.is_none() });
         self.spawn(move || {
             // Even this waits for ever on a drive that's gone.
-            if watch { send(Msg::Watched { wd: watcher.add(&q.entry.path), path: q.entry.path.clone(), above: false }); }
-            load(&q).map(|(e, l)| Msg::Preview(serial, e, l))
+            if watch { send(Msg::Watched { wd: watcher.add(&q.entry.path), path: q.entry.path.clone(), by: if at == Spot::Side { Watcher::Side } else { Watcher::Over } }); }
+            load(&q).map(|(e, l)| Msg::Preview(at, serial, e, l))
         });
     }
 
     /// Another thread's answer.
-    pub fn looked(&mut self, serial: u64, e: Entry, l: Loaded) {
-        if self.preview.serial != serial || self.preview.stop.load(Relaxed) { return; }
+    pub fn looked(&mut self, at: Spot, serial: u64, e: Entry, l: Loaded) {
         let id = self.ui.next_id();
-        self.preview.took = self.preview.began.map_or(Duration::ZERO, |t| t.elapsed());
-        self.preview.show(e, match l {
+        let v = self.spot(at);
+        if v.serial != serial || v.stop.load(Relaxed) { return; }
+        v.took = v.began.map_or(Duration::ZERO, |t| t.elapsed());
+        let picture = |g: Got| Rc::new(if at == Spot::Over { Pixels::apart(id, g.w, g.h, g.data) } else { Pixels { id, w: g.w, h: g.h, mask: false, data: g.data.into(), apart: None } });
+        v.show(e, match l {
             Loaded::Plain => Content::Plain,
             Loaded::Note(s) => Content::Note(s),
             Loaded::Shut(s) => Content::Shut(s),
             Loaded::Text(text) => Content::Text { text, rows: vec![], of: [0; 2], line: 0.0 },
             Loaded::Folder(f) => Content::Folder(f),
-            Loaded::Picture(g) => Content::Picture(Rc::new(Pixels { id, w: g.w, h: g.h, mask: false, data: g.data }), g.full),
+            Loaded::Picture(g) => { let full = g.full; Content::Picture(picture(g), full, false) }
+            Loaded::Moving(g) => { let full = g.full; Content::Picture(picture(g), full, true) }
+            Loaded::Live(s) => Content::Live(s),
         });
     }
 }
@@ -296,7 +319,7 @@ fn facts(s: &Shown) -> Vec<(&'static str, String)> {
         _ if e.is_dir || e.modified.is_none() => {}
         _ => v.push(("大小", human_size(e.size))),
     }
-    if let Content::Picture(_, (w, h)) = s.content && w > 0 { v.push(("尺寸", format!("{w} × {h}"))); }
+    if let Content::Picture(_, (w, h), _) = s.content && w > 0 { v.push(("尺寸", format!("{w} × {h}"))); }
     if e.modified.is_some() { v.push(("修改", when(e))); }
     v
 }
@@ -322,7 +345,7 @@ pub fn extent(s: &App, [w, h]: [f32; 2]) -> Option<(String, f32, f32, f32)> {
     let total = match &v.content {
         Content::Text { text, rows, line, .. } => (rows.len() + text.more as usize) as f32 * line + EDGE * 2.0,
         Content::Folder(f) => { let n = (f.entries.len() + (f.more > 0) as usize) as f32; if s.columns() { n * columns::ROW + columns::EDGE * 2.0 } else { n * 28.0 + EDGE * 2.0 } }
-        Content::Picture(p, _) => p.h as f32 / fit(s, p, w) + EDGE * 2.0,
+        Content::Picture(p, ..) => p.h as f32 / fit(s, p, w) + EDGE * 2.0,
         _ => 0.0,
     };
     let at = s.ui.scrolls.get(&key).copied().unwrap_or(0.0).clamp(0.0, (total - high).max(0.0));
@@ -349,7 +372,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
     let ask = if s.preview.late.is_none() { Turn::Later } else { Turn::Never };
     let quiet = |n: usize, line: f32, t: String| row().h(line).w_full().px(EDGE).center_y().child(l.s(t)).key(format!("rest-{n}"));
     let body = match &v.content {
-        Content::Wait | Content::Plain => plain(""),
+        Content::Wait | Content::Plain | Content::Live(_) => plain(""),
         Content::Note(t) => plain(t),
         Content::Text { text, .. } if text.text.is_empty() => plain("空文件"),
         Content::Text { text: t, rows: r, line, .. } => rows(key, at, high, r.len() + t.more as usize, *line, EDGE, |i| match r.get(i) {
@@ -366,7 +389,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
             Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, ask)).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)),
             None => quiet(i, 28.0, format!("还有 {} 项", f.more)),
         }),
-        Content::Picture(p, _) => {
+        Content::Picture(p, ..) => {
             let k = fit(s, p, w);
             col().key(key).w_full().h(high).py(EDGE).scroll(at).center().child(picture(Some(p.clone()), 0.0, [255; 4]).size(p.w as f32 / k, p.h as f32 / k))
         }
@@ -430,7 +453,7 @@ mod tests {
         std::fs::create_dir_all(d.join("dir")).unwrap();
         for (n, b) in [("a.txt", &b"x\r\ny"[..]), ("bin.txt", b"\0\x01"), ("empty.zip", b""), ("data.zip", b"PK\x03\x04\0"), ("dir/in", b"")] { std::fs::write(d.join(n), b).unwrap(); }
         std::os::unix::fs::symlink("nowhere", d.join("link")).ok();
-        let look = |n: &str| load(&Ask { entry: Entry::read(d.join(n)).unwrap(), room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default() }).unwrap().1;
+        let look = |n: &str| load(&Ask { entry: Entry::read(d.join(n)).unwrap(), room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false }).unwrap().1;
         assert!(matches!(look("a.txt"), Loaded::Text(t) if t.text == "x\ny"));
         assert!(matches!(look("empty.zip"), Loaded::Text(t) if t.text.is_empty()));
         assert!(matches!(look("bin.txt"), Loaded::Plain) && matches!(look("data.zip"), Loaded::Plain));
@@ -440,9 +463,9 @@ mod tests {
         let shut = Entry { is_dir: true, ..Entry::read(d.join("dir")).unwrap() };
         std::fs::remove_dir_all(d.join("dir")).unwrap();
         let why = bowu_core::list::list(&d.join("dir")).err().unwrap().to_string();
-        assert!(matches!(load(&Ask { entry: shut, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default() }).unwrap().1, Loaded::Shut(e) if e == why));
+        assert!(matches!(load(&Ask { entry: shut, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false }).unwrap().1, Loaded::Shut(e) if e == why));
         let gone = Entry::read(d.join("a.txt")).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
-        assert!(matches!(load(&Ask { entry: gone, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default() }).unwrap().1, Loaded::Note(_)));
+        assert!(matches!(load(&Ask { entry: gone, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false }).unwrap().1, Loaded::Note(_)));
     }
 }

@@ -14,7 +14,7 @@ use bowu_core::places::{self, Place, Target};
 use bowu_core::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
-use bowu_core::{archive, custom, thumbs, watch::Watcher};
+use bowu_core::{archive, custom, thumbs, watch};
 use bowu_ui::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
 use crate::pictures::{Got, Pictures, Want};
@@ -23,7 +23,9 @@ use crate::choose::Choose;
 use crate::columns::{self, Above, Counts, Visual};
 use crate::input::Act;
 use crate::menu::Menu;
-use crate::preview::{Loaded, Preview};
+use crate::live;
+use crate::preview::{Loaded, Preview, Spot};
+use crate::quick::Quick;
 use crate::prefs::{Prefs, View, ZOOM};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -177,8 +179,8 @@ pub enum Dialog {
 }
 
 pub enum Msg {
-    /// A folder beside the one on screen is watched now: the one above, or the one in the preview.
-    Watched { path: PathBuf, wd: Option<i32>, above: bool },
+    /// A folder other than the one on screen is watched now.
+    Watched { path: PathBuf, wd: Option<i32>, by: Watcher },
     /// The last part says how the files marked elsewhere are now, if they still are.
     List(u64, u64, Result<(Vec<Entry>, Vec<TrashItem>), String>, Option<u64>, HashMap<PathBuf, Option<Entry>>),
     /// The folder above.
@@ -205,8 +207,13 @@ pub enum Msg {
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
     Pixels(Got),
     /// What the preview shows of a file, for its newest question.
-    Preview(u64, Entry, Loaded),
+    Preview(Spot, u64, Entry, Loaded),
+    /// From what shows the file in the large preview.
+    Live(u64, live::Said),
 }
+/// Who watches it: the folder above, the preview beside the files, or the large one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Watcher { Above, Side, Over }
 
 /// What the clipboard is being read for.
 pub enum Read { Files(PathBuf), Link(PathBuf), Image(PathBuf, &'static str), /** Into the text field being edited. */ Text }
@@ -295,6 +302,8 @@ pub struct App {
     /// Icons by file type, whether it's a program, and size. Saves most lookups while scrolling.
     quick: RefCell<HashMap<(&'static str, bool, u32), Rc<Pic>>>,
     pub preview: Preview,
+    /// The large preview over the window, while it's open, and what it shows.
+    pub large: Option<Box<Quick>>, pub over: Preview,
     previewed: RefCell<HashMap<&'static str, bool>>,
     recount: u64,
     /// Someone is about to look at the desktop's settings.
@@ -304,7 +313,7 @@ pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     waker: Waker,
-    pub watcher: Watcher,
+    pub watcher: watch::Watcher,
     theme_watch: [Option<i32>; 2],
 }
 
@@ -361,7 +370,7 @@ impl App {
     pub fn new(theme: Theme, waker: Waker, choose: Option<Choose>, places: Vec<std::ffi::OsString>) -> Self {
         let (tx, rx) = channel();
         let (w, t) = (waker.clone(), tx.clone());
-        let watcher = Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
+        let watcher = watch::Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
         let config = bowu_core::config_dir();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
@@ -372,7 +381,7 @@ impl App {
             places: places::places(&special), special, devices: vec![], phones: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
@@ -502,7 +511,7 @@ impl App {
 
     /// Two tabs on the same folder share one watch, and so may the preview.
     pub fn unwatch(&self, wd: Option<i32>) {
-        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.preview.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
+        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
     }
 
     pub fn go(&mut self, loc: Loc) {
@@ -537,6 +546,7 @@ impl App {
         let serial = self.next;
         self.tab_mut().stale = false;
         if fresh {
+            self.large = None;
             self.stepped += 1;
             // Previews known from folders long left.
             if self.thumbs.borrow().len() > 5000 { self.thumbs.borrow_mut().clear(); }
@@ -1467,6 +1477,20 @@ impl App {
         p
     }
 
+    /// The largest picture there is of a file so far. Something larger than what's in the folder is made once nothing else is.
+    pub fn best_thumb(&self, e: &Entry) -> Option<Rc<Pixels>> {
+        const LARGE: f32 = 256.0;
+        if let Some(p) = self.thumb(e, LARGE / self.scale.get(), Turn::Later) { return Some(p); }
+        let known = self.thumbs.borrow();
+        let Some((_, Thumb::File(f))) = known.get(&e.path) else { return None };
+        self.pics.borrow().iter().filter(|(k, _)| k.0 == *f).filter_map(|(_, p)| { let q = p.pixels.borrow().clone()?; p.used.set(self.frame); Some(q) }).max_by_key(|p| p.w.max(p.h))
+    }
+    /// Waits a moment for what's just been asked for.
+    pub fn await_over(&mut self, most: Duration, done: impl Fn(&App) -> bool) {
+        let until = Instant::now() + most;
+        while !done(self) && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); }
+    }
+
     /// Whether a file was written just now. A new preview for each write of a long download would keep
     /// the machine busy, so the old one stays until it's been left alone for a moment.
     pub fn busy(&self, e: &Entry) -> bool {
@@ -1566,9 +1590,10 @@ impl App {
         if self.dialog.is_none() && let Some(m) = self.unsaid.pop_front() { self.handle(m); any = true; }
         let (cur, now) = (self.cur, Instant::now());
         if let Some(t) = self.settle.get() { if t > now { tx.wake_after(t - now); } else { self.settle.set(None); any = true; } }
-        for t in [self.preview.next(), self.above.next()].into_iter().flatten() { if t > now { tx.wake_after(t - now); } else { any = true; } }
-        let [a, b] = &mut self.ui.side;
-        for b in [&mut self.ui.bar, a, b] { if b.due(now) { any = true; } else if let Some(t) = b.next() { tx.wake_after(t - now); } }
+        for t in [self.preview.next(), self.over.next(), self.above.next()].into_iter().flatten() { if t > now { tx.wake_after(t - now); } else { any = true; } }
+        self.hide_quick(tx.is_hidden());
+        let [a, b, c] = &mut self.ui.side;
+        for b in [&mut self.ui.bar, a, b, c] { if b.due(now) { any = true; } else if let Some(t) = b.next() { tx.wake_after(t - now); } }
         if let Some((_, until)) = self.said { if until > now { tx.wake_after(until - now); } else { self.said = None; any = true; } }
         for i in 0..self.tabs.len() {
             // Others are read when they're shown.
@@ -1628,7 +1653,7 @@ impl App {
                     let c = self.checking.clone();
                     if !c.swap(true, Relaxed) { self.spawn(move || { std::thread::sleep(Duration::from_millis(250)); c.store(false, Relaxed); theme::refresh_interface().then_some(Msg::Interface) }); }
                 }
-                if self.preview.watch == Some(wd) { self.preview.stale = true; }
+                for v in [&mut self.preview, &mut self.over] { v.stale |= v.watch == Some(wd); }
                 if self.above.watch == Some(wd) { self.above.stale = true; }
                 // `poll` reads it, now or once that makes sense.
                 for i in 0..self.tabs.len() {
@@ -1636,9 +1661,9 @@ impl App {
                     self.tabs[i].stale = true;
                 }
             }
-            Msg::Watched { path, wd, above } => {
-                let here = if above { self.above.dir() == Some(&path) } else { self.preview.wanted().is_some_and(|e| e.path == path) };
-                let slot = if above { &mut self.above.watch } else { &mut self.preview.watch };
+            Msg::Watched { path, wd, by } => {
+                let wants = |v: &Preview| v.wanted().is_some_and(|e| e.path == path);
+                let (here, slot) = match by { Watcher::Above => (self.above.dir() == Some(&path), &mut self.above.watch), Watcher::Side => (wants(&self.preview), &mut self.preview.watch), Watcher::Over => (wants(&self.over), &mut self.over.watch) };
                 // Nobody looks at it any more, or it takes the place of the last one.
                 let old = if here { std::mem::replace(slot, wd) } else { wd };
                 self.unwatch(old);
@@ -1718,10 +1743,11 @@ impl App {
                 if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); }
                 self.thumbs.borrow_mut().insert(p, (m, t.map_or(Thumb::None, Thumb::File)));
             }
-            Msg::Preview(serial, e, l) => self.looked(serial, e, l),
+            Msg::Preview(at, serial, e, l) => self.looked(at, serial, e, l),
+            Msg::Live(serial, m) => self.heard(serial, m),
             Msg::Pixels(g) => {
                 let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
-                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() { *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data })); }
+                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() { *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None })); }
                 self.decode_later();
             }
         }
@@ -2462,5 +2488,67 @@ mod tests {
         assert_eq!(batch_names(&v, "", ""), ["one.jpg", "two.jpg", ".rc"]);
         assert_eq!(batch_names(&v, "", "照片 {n}-{name}"), ["照片 1-one.jpg", "照片 2-two.jpg", "照片 3-.rc"]);
         assert_eq!(batch_names(&v, "o", "0"), ["0ne.jpg", "tw0.jpg", ".rc"]);
+    }
+
+    #[test]
+    fn large_preview() {
+        use bowu_ui::keys::Mods;
+        let (mut s, d) = app("large", "a b c d");
+        let name = |s: &App| s.large.as_ref().map(|q| q.entry.name.clone());
+        let key = |s: &mut App, k: Key| s.quick_key(&k, Mods::default(), false);
+        let t = |k: &str| Key::Text(k.into());
+        // In columns it's about the cursor. Marks stay, and letters that do something to files don't.
+        s.tab_mut().selected.insert(d.join("c"));
+        assert!(s.open_quick() && !s.open_quick());
+        assert_eq!(name(&s).unwrap(), "a");
+        key(&mut s, t("j"));
+        key(&mut s, Key::Down);
+        key(&mut s, t("k"));
+        assert_eq!((name(&s).unwrap(), s.tab().under_cursor().unwrap().name.clone(), s.tab().selected.len()), ("b".into(), "b".into(), 1));
+        for k in [t("d"), t("D"), t("x"), t("r"), t("h"), t("a"), t("v"), Key::Delete, Key::Backspace, Key::Command('x')] { key(&mut s, k); }
+        assert!(name(&s).unwrap() == "b" && s.dialog.is_none() && s.tab().visual.is_none() && s.dir() == Some(d.clone()));
+        key(&mut s, Key::Tab);
+        assert!(s.large.is_none());
+        // The range follows.
+        s.tab_mut().selected.clear();
+        s.tab_mut().start_visual();
+        s.open_quick();
+        key(&mut s, t("j"));
+        key(&mut s, t(" "));
+        assert!(s.large.is_none() && s.tab().visual.is_some() && s.tab().selected.len() == 2);
+
+        // With icons it's about what's selected.
+        s.prefs.view = View::List;
+        s.tab_mut().visual = None;
+        s.tab_mut().selected.clear();
+        assert!(!s.open_quick());
+        s.click(&d.join("b"), false, false);
+        s.open_quick();
+        key(&mut s, t("j"));
+        key(&mut s, Key::Tab);
+        key(&mut s, Key::Right);
+        assert_eq!((name(&s).unwrap(), s.tab().selected.contains(&d.join("c"))), ("c".into(), true));
+        // The next one takes the place of one that's gone.
+        std::fs::remove_file(d.join("c")).unwrap();
+        s.load(false);
+        wait(&mut s);
+        key(&mut s, Key::Right);
+        assert_eq!(name(&s).unwrap(), "d");
+        key(&mut s, Key::Right);
+        assert_eq!(name(&s).unwrap(), "d");
+        // It was held down since it opened this.
+        s.quick_key(&t(" "), Mods::default(), true);
+        assert!(s.large.is_some());
+        key(&mut s, Key::Escape);
+        // Of several, only those, and they stay selected.
+        s.click(&d.join("a"), false, false);
+        s.click(&d.join("d"), true, false);
+        s.open_quick();
+        assert_eq!(name(&s).unwrap(), "d");
+        key(&mut s, Key::Up);
+        assert_eq!((name(&s).unwrap(), s.tab().selected.len()), ("a".into(), 2));
+        // Another folder is no place for it.
+        s.load(true);
+        assert!(s.large.is_none());
     }
 }

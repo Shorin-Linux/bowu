@@ -69,7 +69,7 @@ fn windows() -> Vec<i32> {
         if pid == std::process::id() as i32 || e.metadata().ok()?.uid() != own || std::fs::read(dir.join("comm")).ok()? != b"bowu\n" { return None; }
         let args = std::fs::read(dir.join("cmdline")).ok()?;
         let first = args.split(|b| *b == 0).nth(1).unwrap_or_default();
-        (!args.is_empty() && ![&b"--portal"[..], b"--choose", b"--pictures"].contains(&first)).then_some(pid)
+        (!args.is_empty() && ![&b"--portal"[..], b"--choose", b"--pictures", b"--show"].contains(&first)).then_some(pid)
     }).collect()
 }
 

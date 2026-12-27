@@ -22,7 +22,7 @@ use crate::input::{Act, Strip};
 use crate::menu::{Cmd, run};
 use crate::prefs::View;
 use crate::preview;
-use crate::state::{App, Loc, Msg, Tab, Turn};
+use crate::state::{App, Loc, Msg, Tab, Turn, Watcher};
 use crate::view::{El, Look, a, row_picture, scroll_bar};
 
 pub const ROW: f32 = 30.0;
@@ -145,7 +145,7 @@ impl Tab {
         if let Some(r) = (at..self.shown.len()).find(stays).or_else(|| (0..at).rev().find(stays)) { self.put(r); }
     }
 
-    fn start_visual(&mut self) { if let Some(from) = self.under_cursor().map(|e| e.path.clone()) { self.visual = Some(Visual { from, base: self.selected.clone() }); self.spread(); } }
+    pub fn start_visual(&mut self) { if let Some(from) = self.under_cursor().map(|e| e.path.clone()) { self.visual = Some(Visual { from, base: self.selected.clone() }); self.spread(); } }
     /// Marks from where the range began to the cursor, beside what was marked before.
     fn spread(&mut self) {
         let Some(v) = &self.visual else { return };
@@ -290,7 +290,7 @@ impl App {
         let watch = v.watch.is_none() && !is_remote(&d);
         let (watcher, send, cur) = (self.watcher.clone(), self.sender(), self.dir());
         self.spawn(move || {
-            if watch { send(Msg::Watched { wd: watcher.add(&d), path: d.clone(), above: true }); }
+            if watch { send(Msg::Watched { wd: watcher.add(&d), path: d.clone(), by: Watcher::Above }); }
             let mut v = list::list(&d).unwrap_or_default();
             // A folder above that can't be read still has this one in it.
             if let Some(c) = cur && !v.iter().any(|e| e.path == c) { v.extend(Entry::read(c)); }
@@ -431,7 +431,7 @@ impl App {
     }
 
     /// Opens what's under the cursor. Marks don't matter, or there'd be no way into another folder.
-    fn enter(&mut self, launch: bool) {
+    pub fn enter(&mut self, launch: bool) {
         let Some(e) = self.tab().under_cursor().cloned() else { return };
         if self.choose.is_some() && !e.is_dir && !self.tab().selected.is_empty() { return self.accept(); }
         self.open(&e, launch);
@@ -533,6 +533,7 @@ pub fn on_key(s: &mut App, key: &Key, w: &mut Window) -> bool {
         Key::Right | Key::Enter | Key::Delete if held => {}
         Key::Right => s.enter(true),
         Key::Enter => s.enter(false),
+        Key::Tab if !m.shift && !held => { s.open_quick(); }
         Key::Escape => {
             let t = s.tab_mut();
             if t.visual.take().is_some() {} else if !t.pattern.is_empty() { t.pattern.clear(); } else if t.marks() > 0 { t.clear_marks(); } else { return false; }

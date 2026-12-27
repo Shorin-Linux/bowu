@@ -12,7 +12,7 @@ impl View {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String }
+pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { bowu_core::config_dir().join("bowu/config") }
@@ -33,6 +33,7 @@ impl Prefs {
                 "list" => p.view = if v == "1" { View::List } else { View::Icons },
                 "view" => p.view = View::ALL.into_iter().find(|x| x.key() == v).unwrap_or_default(),
                 "preview" => p.preview = v == "1",
+                "sound" => p.sound = v == "1",
                 "zoom" => p.zoom = v.parse().unwrap_or(4).min(ZOOM.len() - 1),
                 "hidden" => p.hidden = v == "1",
                 "sort" => p.sort = match v { "size" => SortBy::Size, "type" => SortBy::Type, "modified" => SortBy::Modified, _ => SortBy::Name },
@@ -45,7 +46,7 @@ impl Prefs {
         }
     }
 
-    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0, chooser: false, folder: String::new() } }
+    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0, chooser: false, folder: String::new() } }
 
     pub fn load() -> Self {
         let mut p = Self::fresh();
@@ -72,7 +73,7 @@ impl Prefs {
     /// What the window and the chooser both keep.
     fn shared(&self) -> String {
         let sort = match self.sort { SortBy::Name => "name", SortBy::Size => "size", SortBy::Type => "type", SortBy::Modified => "modified" };
-        format!("view={}\npreview={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\n", self.view.key(), self.preview as u8, self.zoom, self.hidden as u8, self.desc as u8)
+        format!("view={}\npreview={}\nsound={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\n", self.view.key(), self.preview as u8, self.sound as u8, self.zoom, self.hidden as u8, self.desc as u8)
     }
 
     pub fn save(&self) {
@@ -98,7 +99,7 @@ mod tests {
     #[test]
     fn what_is_saved_is_read_back() {
         for view in View::ALL {
-            let p = Prefs { view, preview: true, zoom: 6, hidden: true, sort: SortBy::Size, desc: true, ..Prefs::fresh() };
+            let p = Prefs { view, preview: true, sound: true, zoom: 6, hidden: true, sort: SortBy::Size, desc: true, ..Prefs::fresh() };
             assert_eq!(read(&p.shared()), p);
         }
     }

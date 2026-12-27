@@ -19,7 +19,7 @@ use crate::columns;
 use crate::input::{Act, Field, Strip};
 use crate::menu::{self, Item, Menu};
 use crate::prefs::{View, ZOOM};
-use crate::preview;
+use crate::{preview, quick};
 use crate::choose::Choose;
 use crate::request::{Filter, Rule};
 use crate::state::{App, Dialog, Job, Loc, REPO, Turn, answers};
@@ -36,7 +36,7 @@ pub fn a(c: Color, k: f32) -> Color { [c[0], c[1], c[2], (c[3] as f32 * k).round
 
 /// The user's GTK look, ready to draw with.
 #[derive(Clone, Copy)]
-pub struct Look { pub chrome: Color, pub view: Color, pub text: Color, pub dim: Color, pub accent: Color, accent_text: Color, menu: Color, pub border: Color, pub selected: Color, pub hover: Color, pub field: Color, pub size: f32, pub small: f32 }
+pub struct Look { pub chrome: Color, pub view: Color, pub text: Color, pub dim: Color, pub accent: Color, accent_text: Color, pub menu: Color, pub border: Color, pub selected: Color, pub hover: Color, pub field: Color, pub size: f32, pub small: f32 }
 
 pub fn look(s: &App) -> Look {
     let t = &s.theme;
@@ -49,7 +49,7 @@ impl Look {
 }
 
 /// Symbolic icons take the text's colour; an app's own icon keeps its colours.
-fn glyph(s: &App, name: &str, size: f32, tint: Color) -> El {
+pub fn glyph(s: &App, name: &str, size: f32, tint: Color) -> El {
     if name.is_empty() { return el().size(size, size); }
     picture(s.icon(&[name, name.strip_suffix("-symbolic").unwrap_or(name)], size), size, tint)
 }
@@ -75,6 +75,10 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     s.look_above();
     for which in [Strip::Above, Strip::Under] { let (at, on) = (s.strip(which).map(|r| r.0), s.ui.on_strip(which)); let b = &mut s.ui.side[(which == Strip::Under) as usize]; match at { Some(at) => b.update(at, on), None => b.off() } }
     look_at_chosen(s, p);
+    s.look_over(p, w, h);
+    let (at, on) = (s.quick_extent().map(|e| e.0), s.ui.on_strip(Strip::Over));
+    let b = &mut s.ui.side[2];
+    match at { Some(at) => b.update(at, on), None => b.off() }
     let s = &*s;
     let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l)).child(main);
@@ -84,6 +88,11 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     root = root.children(f.menu.old()).children(f.sub.old());
     if let Some(m) = &s.menu { root = root.child(menu_layer(s, &l, m, w, h, (f.menu.shown(), f.sub.shown()))); }
     let whole = || col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+    // The large preview is below the dialogs, and has a veil of its own.
+    let shade = if s.large.is_some() { f.shade.shown().max(f.shade.left()) } else { f.shade.left() };
+    if shade > 0.0 { root = root.child(whole().key("shade").fill([0, 0, 0, (89.0 * shade) as u8])); }
+    if let Some(e) = f.look.old() { root = root.child(whole().center().child(e)); }
+    if s.large.is_some() { root = root.child(whole().key("look-around").center().on_press(Act::Shut).children(quick::draw(s, &l).map(|e| e.shown(f.look.shown())))); }
     let veil = if s.dialog.is_some() { f.veil.shown().max(f.veil.left()) } else { f.veil.left() };
     if veil > 0.0 { root = root.child(whole().key("veil").fill([0, 0, 0, (89.0 * veil) as u8])); }
     if let Some(e) = f.dialog.old() { root = root.child(whole().center().child(e)); }
@@ -777,6 +786,12 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                     item("属性", &["Alt", "Enter"]),
                     item("在此处打开终端", &["Alt", "T"]),
                     item("对话框：确定 / 取消", &["y/n"]),
+                ]))
+                .child(group("快速预览", vec![
+                    item("打开 / 关闭", &["空格"]),
+                    item("暂停", &["P"]),
+                    item("静音", &["M"]),
+                    item("快退 / 快进", &["Ctrl", "←/→"]),
                 ]));
 
             let grid = row().w_full().gap(28.0)
@@ -788,7 +803,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("分栏视图").bold()))
                     .child(row().w_full().gap(28.0).child(half(&[
                         ("下移 / 上移", &["j", "k"]), ("上一级", &["h"]), ("打开", &["l", "o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动预览", &["J", "K"]),
-                        ("选中并下移", &["空格"]), ("可视模式", &["v"]), ("取消选中", &["Esc"]),
+                        ("快速预览", &["Tab"]), ("选中并下移", &["空格"]), ("可视模式", &["v"]), ("取消选中", &["Esc"]),
                     ])).child(el().w(1.0)).child(half(&[
                         ("复制 / 剪切 / 粘贴", &["y", "x", "p"]), ("移到回收站", &["d"]), ("永久删除", &["D"]), ("撤销", &["u"]), ("新建文件（以 / 结尾为文件夹）", &["a"]), ("重命名", &["r"]),
                         ("查找", &["/"]), ("下一个 / 上一个结果", &["n", "N"]), ("显示隐藏文件", &["."]),
