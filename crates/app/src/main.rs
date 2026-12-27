@@ -1,6 +1,7 @@
 mod bus;
 mod choose;
 mod cli;
+mod columns;
 mod fade;
 mod input;
 mod keys;
@@ -8,6 +9,7 @@ mod menu;
 mod pictures;
 mod portal;
 mod prefs;
+mod preview;
 mod request;
 mod state;
 mod view;

@@ -69,7 +69,7 @@ impl App {
     pub fn allows(&self, c: &Cmd) -> bool {
         let Some(k) = &self.choose else { return true };
         match c {
-            Cmd::Open | Cmd::ShowIn | Cmd::Rename | Cmd::NewDir | Cmd::Properties | Cmd::DirProperties | Cmd::Reload | Cmd::Hidden | Cmd::ListView | Cmd::Shortcuts | Cmd::About | Cmd::Sort(_) | Cmd::Reverse | Cmd::Zoom(_)
+            Cmd::Open | Cmd::ShowIn | Cmd::Rename | Cmd::NewDir | Cmd::Properties | Cmd::DirProperties | Cmd::Reload | Cmd::Hidden | Cmd::View(_) | Cmd::Shortcuts | Cmd::About | Cmd::Sort(_) | Cmd::Reverse | Cmd::Zoom(_)
                 | Cmd::Bookmark(_) | Cmd::Unbookmark(_) | Cmd::MoveBookmark(..) | Cmd::NameBookmark(..) | Cmd::Place(_, false) | Cmd::Eject(..) | Cmd::Tool(bowu_core::actions::Tool::CopyPath) | Cmd::Filter(_) | Cmd::Option(..) => true,
             Cmd::SelectAll | Cmd::Invert | Cmd::SelectBy => k.multiple(),
             _ => false,
@@ -94,12 +94,15 @@ impl App {
         out
     }
 
+    /// Whether something is picked, and not only the cursor on it.
+    fn picks(&self) -> bool { let t = self.tab(); !t.selected.is_empty() || self.columns() && t.aimed && t.under_cursor().is_some_and(|e| self.usable(e)) }
+
     /// Whether the main button can do something.
     pub fn ready(&self) -> bool {
         let Some(c) = &self.choose else { return false };
         if c.saves() { self.dir().is_some() && !c.name.text.trim().is_empty() }
-        else if c.folders() { self.dir().is_some() || !self.tab().selected.is_empty() && self.tab().loc == Loc::Recent }
-        else { !self.tab().selected.is_empty() }
+        else if c.folders() { self.dir().is_some() || self.picks() && self.tab().loc == Loc::Recent }
+        else { self.picks() }
     }
 
     /// The main button.

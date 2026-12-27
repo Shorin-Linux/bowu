@@ -24,20 +24,21 @@ fn parse(s: &str) -> Option<Maker> {
 pub fn supported(mime: &str) -> bool { MAKERS.iter().any(|m| m.mimes.iter().any(|x| x == mime)) }
 
 /// A preview no older than the file, from the shared cache or our own, or made now. Can take seconds.
-pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str) -> Option<PathBuf> {
+/// `large` ones are up to 512 pixels wide and high, the others 256.
+pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large: bool) -> Option<PathBuf> {
     let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
     let cache = crate::cache_dir();
     let dir = cache.join("bowu/thumbnails");
-    let f = dir.join(name);
-    if let Some(f) = ["large", "x-large", "xx-large"].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([f.clone()]).find(|f| current(f)) { return Some(f); }
+    let f = dir.join(if large { format!("512-{name}") } else { name.into() });
+    if let Some(f) = ["large", "x-large", "xx-large"][large as usize..].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([f.clone()]).find(|f| current(f)) { return Some(f); }
     std::fs::create_dir_all(&dir).ok()?;
     // Written aside first, so a half-made preview is never picked up.
-    let part = dir.join(format!("{name}.{}.png", std::process::id()));
+    let part = dir.join(format!("{name}.{}{}.png", std::process::id(), if large { "-512" } else { "" }));
     let made = MAKERS.iter().filter(|m| m.mimes.iter().any(|x| x == mime)).any(|m| {
         let mut c = Command::new("timeout");
         c.args(["20", &m.exec[0]]);
         for a in &m.exec[1..] {
-            match a.as_str() { "%i" => c.arg(p), "%o" => c.arg(&part), "%u" => c.arg(crate::to_uri(p)), "%s" => c.arg("256"), a => c.arg(a) };
+            match a.as_str() { "%i" => c.arg(p), "%o" => c.arg(&part), "%u" => c.arg(crate::to_uri(p)), "%s" => c.arg(if large { "512" } else { "256" }), a => c.arg(a) };
         }
         c.stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success()) && part.metadata().is_ok_and(|m| m.len() > 0)
     });

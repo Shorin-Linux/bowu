@@ -1,6 +1,6 @@
 //! Things that open over the window fade in, and what they were fades out.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bowu_ui::el::El;
 
@@ -38,6 +38,39 @@ impl<S: Clone> Fade<S> {
     pub fn old(&self) -> Option<El<S>> { self.old.as_ref().map(|o| o.0.clone().shown(self.left())) }
 }
 
+/// How long a scroll bar stays once nothing keeps it there.
+const REST: Duration = Duration::from_secs(1);
+
+/// Whether a scroll bar is to be seen: while things scroll, and while the pointer is on it. One for each place that scrolls.
+#[derive(Default)]
+pub struct Bar { /** Where it was scrolled to. None when that's about to be somewhere unrelated. */ at: Option<f32>, held: bool, until: Option<Instant>, /** How far it has come in, up to 1. */ shown: f32, last: Option<Instant>, moving: bool }
+
+impl Bar {
+    /// Moves on by a frame. `held` when the pointer is on it or has hold of it.
+    pub fn update(&mut self, at: f32, held: bool) {
+        let now = Instant::now();
+        let by = self.last.replace(now).map_or(0.0, |l| (now - l).as_secs_f32().min(STEP));
+        if held || self.held || self.at.is_some_and(|a| a != at) { self.until = Some(now + REST); }
+        (self.at, self.held) = (Some(at), held);
+        let on = self.until.is_some_and(|t| t > now);
+        if !on { self.until = None; }
+        self.shown = if on { self.shown + by / IN } else { self.shown - by / OUT }.clamp(0.0, 1.0);
+        self.moving = self.shown != on as u8 as f32;
+    }
+    /// How visible it is.
+    pub fn shown(&self) -> f32 { 1.0 - (1.0 - self.shown).powi(3) }
+    pub fn moving(&self) -> bool { self.moving }
+    pub fn held(&self) -> bool { self.held }
+    /// When to start fading, unless something happens first.
+    pub fn next(&self) -> Option<Instant> { self.until.filter(|_| !self.held) }
+    /// Something else is shown now, and its place isn't one that was scrolled to.
+    pub fn turn(&mut self) { self.at = None; }
+    /// There's nothing to scroll any more.
+    pub fn off(&mut self) { *self = Bar::default(); }
+    /// Its time has come. Said only once, so nobody is woken again and again if no frame follows it up.
+    pub fn due(&mut self, now: Instant) -> bool { let due = self.next().is_some_and(|t| t <= now); if due { self.until = None; } due }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -57,5 +90,40 @@ mod tests {
         assert!(at(&mut f, None) && f.left() > 0.8 && f.old().unwrap().action.is_none());
         for _ in 0..8 { wait(26); at(&mut f, None); }
         assert!(!at(&mut f, None) && f.old().is_none());
+    }
+    #[test]
+    fn a_scroll_bar_calls_only_once() {
+        let mut b = Bar::default();
+        b.update(0.0, false);
+        b.update(9.0, false);
+        let end = Instant::now() + REST;
+        assert!(!b.due(Instant::now()) && b.next().is_some());
+        assert!(b.due(end) && !b.due(end) && b.next().is_none());
+        b.update(20.0, false);
+        b.off();
+        assert!(b.next().is_none() && !b.moving() && b.shown() == 0.0);
+    }
+    #[test]
+    fn a_scroll_bar_comes_with_scrolling_and_goes_by_itself() {
+        let mut b = Bar::default();
+        let wait = |ms| std::thread::sleep(Duration::from_millis(ms));
+        let settle = |b: &mut Bar, at, held| for _ in 0..12 { wait(26); b.update(at, held); };
+        // Neither the first look nor another folder counts as scrolling.
+        b.update(0.0, false);
+        b.turn();
+        b.update(50.0, false);
+        assert!(b.shown() == 0.0 && !b.moving() && b.next().is_none());
+        b.update(60.0, false);
+        assert!(b.moving() && b.next().is_some());
+        settle(&mut b, 60.0, false);
+        assert!(b.shown() == 1.0 && !b.moving() && b.next().is_some());
+        // The pointer on it needs no waking up.
+        b.update(60.0, true);
+        assert!(b.next().is_none());
+        b.update(60.0, false);
+        assert!(b.next().is_some_and(|t| t > Instant::now() + REST / 2));
+        wait(1010);
+        settle(&mut b, 60.0, false);
+        assert!(b.shown() == 0.0 && !b.moving() && b.next().is_none());
     }
 }

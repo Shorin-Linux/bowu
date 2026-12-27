@@ -15,14 +15,16 @@ use bowu_ui::el::{Color, Cut, col, el, field, fit, picture, row, text};
 use bowu_ui::font::Style;
 use bowu_ui::paint::{Painter, Pixels};
 
-use crate::input::{Act, Field, Ui};
+use crate::columns;
+use crate::input::{Act, Field, Strip};
 use crate::menu::{self, Item, Menu};
-use crate::prefs::ZOOM;
+use crate::prefs::{View, ZOOM};
+use crate::preview;
 use crate::choose::Choose;
 use crate::request::{Filter, Rule};
 use crate::state::{App, Dialog, Job, Loc};
 
-type El = bowu_ui::el::El<Act>;
+pub type El = bowu_ui::el::El<Act>;
 
 const SIDE: f32 = 188.0;
 pub const PAD: f32 = 8.0;
@@ -30,20 +32,20 @@ const LIST_ROW: f32 = 30.0;
 const NONE: Color = [0; 4];
 
 fn c(v: Rgba) -> Color { v.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u8) }
-fn a(c: Color, k: f32) -> Color { [c[0], c[1], c[2], (c[3] as f32 * k).round() as u8] }
+pub fn a(c: Color, k: f32) -> Color { [c[0], c[1], c[2], (c[3] as f32 * k).round() as u8] }
 
 /// The user's GTK look, ready to draw with.
 #[derive(Clone, Copy)]
-struct Look { chrome: Color, view: Color, text: Color, dim: Color, accent: Color, accent_text: Color, menu: Color, border: Color, selected: Color, hover: Color, field: Color, size: f32, small: f32 }
+pub struct Look { pub chrome: Color, pub view: Color, pub text: Color, pub dim: Color, pub accent: Color, accent_text: Color, menu: Color, pub border: Color, pub selected: Color, pub hover: Color, pub field: Color, pub size: f32, pub small: f32 }
 
-fn look(s: &App) -> Look {
+pub fn look(s: &App) -> Look {
     let t = &s.theme;
     let (text, accent) = (c(t.text), c(t.accent));
     Look { chrome: c(t.chrome), view: c(t.view), text, dim: a(text, 0.6), accent, accent_text: c(t.accent_text), menu: c(t.menu), border: c(t.border), selected: c(t.selected), hover: a(text, 0.07), field: a(text, 0.1), size: t.font_size, small: t.font_size * 0.9 }
 }
 impl Look {
-    fn t(&self, s: impl Into<String>) -> El { text(s, self.size, self.text) }
-    fn s(&self, s: impl Into<String>) -> El { text(s, self.small, self.dim) }
+    pub fn t(&self, s: impl Into<String>) -> El { text(s, self.size, self.text) }
+    pub fn s(&self, s: impl Into<String>) -> El { text(s, self.small, self.dim) }
 }
 
 /// Symbolic icons take the text's colour; an app's own icon keeps its colours.
@@ -66,9 +68,14 @@ fn button(s: &App, l: &Look, key: impl Into<String>, icon: &str, label: &str, on
 pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let l = look(s);
     lay_files(s, p, w, h);
-    if s.ui.status.is_none() { s.ui.status = Some(match &s.choose { Some(c) => picked_text(s, c), None => status_text(s) }); }
+    let on = s.ui.on_bar();
+    s.ui.bar.update(s.ui.scroll, on);
+    if s.ui.status.is_none() { s.ui.status = Some(match &s.choose { Some(c) => picked_text(s, c), None if s.columns() => columns::status(s), None => status_text(s) }); s.ui.many = many_text(s); s.ui.found = columns::found_text(s); }
+    s.look_above();
+    for which in [Strip::Above, Strip::Under] { let (at, on) = (s.strip(which).map(|r| r.0), s.ui.on_strip(which)); let b = &mut s.ui.side[(which == Strip::Under) as usize]; match at { Some(at) => b.update(at, on), None => b.off() } }
+    look_at_chosen(s, p);
     let s = &*s;
-    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(files(s, &l)).child(match &s.choose { Some(c) => footer(s, &l, c), None => status(s, &l) }));
+    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c), None => status(s, &l) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l)).child(main);
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
@@ -83,7 +90,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     root
 }
 
-fn input(l: &Look, e: &TextEdit, at: Field, hint: &str) -> El { field(e, hint, l.size, l.text, l.dim, a(l.accent, 0.35)).key(format!("{at:?}")).label(hint).grow(1.0).on_press(Act::Field(at)) }
+pub fn input(l: &Look, e: &TextEdit, at: Field, hint: &str) -> El { field(e, hint, l.size, l.text, l.dim, a(l.accent, 0.35)).key(format!("{at:?}")).label(hint).grow(1.0).on_press(Act::Field(at)) }
 
 fn toolbar(s: &App, l: &Look) -> El {
     let t = s.tab();
@@ -102,11 +109,14 @@ fn toolbar(s: &App, l: &Look) -> El {
         .child(button(s, l, "up", "go-up-symbolic", "上一级", up, Act::Up))
         .child(button(s, l, "home", "go-home-symbolic", "主目录", true, Act::Home))
         .child(el().w(4.0)).child(path);
-    if let Some(q) = &t.search { bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).border(a(l.accent, 0.5)).child(input(l, q, Field::Search, "在这个文件夹里搜索"))); }
+    if let Some(q) = &t.search { bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, q, Field::Search, "在这个文件夹里搜索"))); }
     bar = bar.child(button(s, l, "find", "edit-find-symbolic", "搜索", true, Act::Find));
-    if s.choose.is_none() { return bar; }
-    let (icon, label) = if s.prefs.list { ("view-grid-symbolic", "图标视图") } else { ("view-list-symbolic", "列表视图") };
-    bar.child(button(s, l, "view", icon, label, true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir))
+    if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
+    // Greyed out where it can't be, but still lit if it comes back later.
+    let can = s.prefs.view != View::Columns && s.ui.roomy;
+    let e = row().key("preview-side").label("预览").size(34.0, 34.0).center().radius(10.0).fill(if s.prefs.preview { a(l.accent, 0.2) } else { NONE })
+        .child(picture(s.icon(&["sidebar-show-right-symbolic", "view-right-pane-symbolic", "view-right-close-symbolic", "view-dual-symbolic"], 16.0), 16.0, if can { l.text } else { a(l.text, 0.35) }));
+    bar.child(if can { e.hover(l.hover).on_press(Act::Preview) } else { e })
 }
 
 fn sidebar(s: &App, l: &Look) -> El {
@@ -186,6 +196,9 @@ fn picked_text(s: &App, c: &Choose) -> String {
     if let Some(j) = s.jobs.first() { return format!("{}…", j.label); }
     if let Some(n) = s.said() { return n.into(); }
     let t = s.tab();
+    if t.visual.is_some() { return format!("可视模式  |  已选 {} 项", t.selected.len()); }
+    // The cursor may do as the choice there, and then it's named.
+    if s.columns() && t.selected.is_empty() && let [e] = &s.chosen()[..] { return if e.is_dir { format!("“{}”", e.name) } else { format!("“{}”，{}", e.name, bowu_core::human_size(e.size)) }; }
     let mut picked = s.shown().filter(|e| t.selected.contains(&e.path));
     match (picked.next(), t.selected.len()) {
         (Some(e), 1) if e.is_dir => format!("“{}”", e.name),
@@ -225,7 +238,8 @@ fn footer(s: &App, l: &Look, c: &Choose) -> El {
 }
 
 fn status(s: &App, l: &Look) -> El {
-    let r = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
+    let mode = s.tab().visual.as_ref().map(|_| row().h(20.0).px(8.0).center().radius(6.0).fill(l.accent).child(text("可视", l.small * 0.95, l.accent_text)));
+    let r = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
     match &s.jobs[..] {
         [] => r,
         [j] => r.child(text(done(j).map_or(j.label.into(), |f| format!("{} {:.0}%", j.label, f * 100.0)), l.small, l.text)).child(bar(l, done(j).unwrap_or(0.0), 90.0)).child(stop(s, l, j)),
@@ -280,20 +294,30 @@ impl Grid {
 
 /// Works out the grid again if anything it depends on changed, and where it's scrolled to.
 fn lay_files(s: &mut App, p: &mut Painter, w: f32, h: f32) {
-    let (list, k) = (s.prefs.list, s.scale.get());
-    let top = 54.0 + if s.tabs.len() > 1 { 42.0 } else { 0.0 } + if list { LIST_ROW } else { 0.0 };
-    let area = [SIDE, top, w - SIDE - PAD, (h - top - foot(s)).max(0.0)];
-    let of = (s.tab().id, s.arranged, [area[2].to_bits(), k.to_bits(), s.theme.font_size.to_bits()], s.prefs.zoom, list);
-    s.ui.area = area;
+    let (list, k, columns) = (s.prefs.view.rows(), s.scale.get(), s.columns());
+    let up = 54.0 + if s.tabs.len() > 1 { 42.0 } else { 0.0 };
+    let top = up + if list && !columns { LIST_ROW } else { 0.0 };
+    let side = pane_width(w);
+    s.ui.roomy = side.is_some();
+    let high = (h - up - foot(s)).max(0.0);
+    let (left, mid, right) = columns::widths(w - SIDE - PAD);
+    let side = if columns { right } else { side.filter(|_| s.prefs.preview) };
+    s.ui.pane = side.map(|n| [w - PAD - n, up, n, high]);
+    s.ui.left = left.map(|n| [SIDE, up, n, high]);
+    let area = if columns { [SIDE + columns::before(left), up, mid, (high - if s.tab().find.is_some() { columns::FIND } else { 0.0 }).max(0.0)] }
+        else { [SIDE, top, w - SIDE - PAD - s.ui.pane.map_or(0.0, |r| r[2] + PAD), (h - top - foot(s)).max(0.0)] };
+    let of = (s.tab().id, s.arranged, [area[2].to_bits(), k.to_bits(), s.theme.font_size.to_bits()], s.prefs.zoom, s.prefs.view);
+    let old = std::mem::replace(&mut s.ui.area, area)[3];
+    if columns && old != area[3] { s.resized(old); }
     if s.ui.grid_of != of {
         s.ui.grid_of = of;
         let (icon, line, n) = (ZOOM[s.prefs.zoom], (s.theme.font_size * 1.3).round(), s.tab().shown.len());
-        s.ui.grid = if list { Grid { cols: 1, cell: area[2], icon: 20.0, line, inset: 0.0, tops: (0..=n).map(|i| i as f32 * LIST_ROW).collect() } } else {
+        s.ui.grid = if columns { Grid { cols: 1, cell: area[2], icon: 20.0, line, inset: 0.0, tops: (0..=n).map(|i| columns::EDGE + i as f32 * columns::ROW).collect() } } else if list { Grid { cols: 1, cell: area[2], icon: 20.0, line, inset: 0.0, tops: (0..=n).map(|i| i as f32 * LIST_ROW).collect() } } else {
             let cell = icon + 72.0;
             let cols = (((area[2] - PAD * 2.0) / cell).floor() as usize).max(1);
             let (mut tops, mut y) = (Vec::with_capacity(n / cols + 2), PAD);
             tops.push(y);
-            let st = Style { size: (s.theme.font_size * k * 64.0) as i32, bold: false };
+            let st = Style { size: (s.theme.font_size * k * 64.0) as i32, bold: false, mono: false };
             let names: Vec<&Entry> = s.shown().collect();
             for r in names.chunks(cols) { y += icon + 14.0 + line * r.iter().map(|e| lines(p, &e.name, (cell - 14.0) * k, st, n < 2000)).max().unwrap_or(1) as f32; tops.push(y); }
             Grid { cols, cell, icon, line, inset: PAD, tops }
@@ -304,9 +328,50 @@ fn lay_files(s: &mut App, p: &mut Painter, w: f32, h: f32) {
     if let Some(i) = s.want_row.take() && let (Some(a), Some(b)) = (s.ui.grid.tops.get(i / s.ui.grid.cols), s.ui.grid.tops.get(i / s.ui.grid.cols + 1)) {
         let (a, b) = (*a, *b);
         s.ui.stop();
-        if a - PAD < s.ui.scroll { s.ui.scroll = a - PAD; } else if b + PAD > s.ui.scroll + area[3] { s.ui.scroll = b + PAD - area[3]; }
+        // In columns the next few rows stay in sight, and a cursor far off comes to the middle.
+        let (row, view, at) = (columns::ROW, area[3], s.ui.scroll);
+        if columns && (a < at - row * 3.0 || b > at + view + row * 3.0) { s.ui.scroll = (a + b - view) / 2.0; }
+        else if columns { let m = (row * 2.0).min((view - row) / 2.0).max(0.0); s.ui.scroll = at.max(b + m - view).min(a - m); }
+        else if a - PAD < s.ui.scroll { s.ui.scroll = a - PAD; } else if b + PAD > s.ui.scroll + area[3] { s.ui.scroll = b + PAD - area[3]; }
     }
     s.ui.scroll = s.ui.scroll.clamp(0.0, most);
+}
+
+/// How wide the preview beside the files is. None if they'd be left with too little.
+fn pane_width(w: f32) -> Option<f32> {
+    let n = ((w - SIDE) * 0.34).clamp(240.0, 420.0).round();
+    (w - SIDE - PAD * 2.0 - n >= 300.0).then_some(n)
+}
+
+/// Has the preview follow the selection.
+fn look_at_chosen(s: &mut App, p: &mut Painter) {
+    let t = s.tab();
+    let one = if s.columns() { s.ui.pane.and_then(|_| t.under_cursor()).cloned() } else if let (Some(_), 1, Some(path)) = (s.ui.pane, t.selected.len(), t.selected.iter().next()) {
+        let at = (t.id, s.arranged);
+        // Looking for it takes a while among thousands.
+        match s.preview.wanted().filter(|e| e.path == *path && s.preview.at == at) { Some(e) => Some(e.clone()), None => { let e = s.shown().find(|e| e.path == *path).cloned(); s.preview.at = at; e } }
+    } else { None };
+    let r = s.ui.pane.unwrap_or_default();
+    s.look_at(p, one, [r[2], r[3]]);
+}
+
+/// What the preview says of several files: how many, and how big.
+fn many_text(s: &App) -> String {
+    let t = s.tab();
+    if s.ui.pane.is_none() || s.columns() || t.selected.len() < 2 || matches!(t.loc, Loc::Net(_)) { return String::new(); }
+    let (mut size, mut dirs, mut far) = (0, false, false);
+    for e in s.shown().filter(|e| t.selected.contains(&e.path)) { if e.is_dir { dirs = true; far |= bowu_core::remote::is_remote(&e.path); } else { size += e.size; } }
+    // Counting over the network would take ages.
+    if far { return String::new(); }
+    match if dirs { s.folder_size() } else { Some((0, 0)) } { Some((b, _)) => format!("共 {}", bowu_core::human_size(b + size)), None => "正在计算大小…".into() }
+}
+
+fn pane(s: &App, l: &Look) -> Option<El> {
+    let [_, _, w, h] = s.ui.pane?;
+    if s.columns() { return None; }
+    let n = s.tab().selected.len();
+    let e = if n > 1 { preview::hint(l, [w, h], Some(&format!("已选中 {n} 项")), &s.ui.many) } else if n == 0 { preview::hint(l, [w, h], None, "选中文件后在这里预览") } else { preview::draw(s, l, [w, h]) };
+    Some(row().w(w + PAD).h_full().child(e.fill(l.view).radius(14.0)))
 }
 
 /// How many lines a name takes, up to three. Folders with thousands of files get a generous guess,
@@ -317,16 +382,23 @@ fn lines(p: &mut Painter, name: &str, width: f32, st: Style, exact: bool) -> usi
 }
 
 /// The scroll bar's handle: its top and height.
-pub fn bar_place(u: &Ui) -> (f32, f32) {
-    let (view, total) = (u.area[3], u.grid.total());
+pub fn handle(at: f32, view: f32, total: f32) -> (f32, f32) {
     let h = (view * view / total).clamp(36.0, view.max(36.0));
-    (u.scroll / (total - view).max(1.0) * (view - h), h)
+    (at / (total - view).max(1.0) * (view - h), h)
+}
+
+/// A scroll bar over the right edge of what scrolls. The strip it's in is always there to be found by the pointer.
+pub fn scroll_bar(l: &Look, key: &str, act: Act, (y, h): (f32, f32), shown: f32) -> El {
+    let e = el().key(key).pin(None, Some(0.0), Some(0.0), Some(0.0)).w(12.0).on_press(act);
+    if shown == 0.0 { return e; }
+    e.child(el().key(key).pin(None, Some(y + 3.0), Some(3.0), None).size(5.0, h - 6.0).radius(2.5).fill(a(l.text, 0.22 * shown)).hover(a(l.text, 0.3 * shown)))
 }
 
 fn files(s: &App, l: &Look) -> El {
     let (t, g, u) = (s.tab(), &s.ui.grid, &s.ui);
-    let mut card = col().key("files").label("文件").grow(1.0).w_full().fill(l.view).radius(14.0);
-    if s.prefs.list { card = card.child(header(s, l)); }
+    let mut card = col().key("files").label("文件").grow(1.0).w_full();
+    if !s.columns() { card = card.fill(l.view).radius(14.0); }
+    if s.prefs.view == View::List { card = card.child(header(s, l)); }
     // Only the rows on screen are made.
     let rows = g.tops.len().saturating_sub(1);
     let first = g.tops.partition_point(|y| *y <= u.scroll).saturating_sub(1).min(rows);
@@ -335,25 +407,25 @@ fn files(s: &App, l: &Look) -> El {
     for r in first..last {
         let (y, h) = (g.tops[r] - u.scroll, g.tops[r + 1] - g.tops[r]);
         let items = t.shown.iter().enumerate().skip(r * g.cols).take(g.cols);
-        area = if s.prefs.list { area.children(items.map(|(i, &e)| list_row(s, l, &t.entries[e], i).pin(Some(0.0), Some(y), Some(0.0), None))) }
+        area = if s.columns() { area.children(items.map(|(i, &e)| columns::file(s, l, &t.entries[e], i).pin(Some(0.0), Some(y), Some(0.0), None))) }
+            else if s.prefs.view.rows() { area.children(items.map(|(i, &e)| list_row(s, l, &t.entries[e], i).pin(Some(0.0), Some(y), Some(0.0), None))) }
             else { area.children(items.enumerate().map(|(n, (i, &e))| cell(s, l, &t.entries[e], i, h).pin(Some(PAD + n as f32 * g.cell), Some(y), None, None))) };
     }
     if let Some([x0, y0, x1, y1]) = s.band { area = area.child(el().pin(Some(x0.min(x1)), Some(y0.min(y1) - u.scroll), None, None).size((x1 - x0).abs(), (y1 - y0).abs()).fill(a(l.accent, 0.2)).border(l.accent)); }
     if g.total() - 40.0 > u.area[3] {
-        let (y, h) = bar_place(u);
-        area = area.child(el().key("bar").pin(None, Some(0.0), Some(0.0), Some(0.0)).w(12.0).on_press(Act::Bar).child(el().key("bar").pin(None, Some(y + 3.0), Some(3.0), None).size(5.0, h - 6.0).radius(2.5).fill(a(l.text, 0.22)).hover(a(l.text, 0.3))));
+        area = area.child(scroll_bar(l, "bar", Act::Bar(Strip::Files), handle(u.scroll, u.area[3], g.total()), u.bar.shown()));
     }
-    card = card.child(area);
+    card = card.child(area).children(columns::find(s, l));
     // Rows reach the card's corners, so what's outside its curve is painted over.
-    if s.prefs.list { card = card.child(el().pin(Some(-6.0), Some(-6.0), Some(-6.0), Some(-6.0)).radius(20.0).ring(l.chrome, 6.0)); }
-    if s.drop_on.is_some() && s.drop_on == s.dir() { card = card.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(14.0).ring(a(l.accent, 0.6), 2.0)); }
+    if s.prefs.view == View::List { card = card.child(columns::corners(l)); }
+    if s.drop_on.is_some() && s.drop_on == s.dir() { let d = if s.columns() { 3.0 } else { 0.0 }; card = card.child(el().pin(Some(d), Some(d), Some(d), Some(d)).radius(14.0 - d).ring(a(l.accent, 0.6), 2.0)); }
     let note = |t: &str| row().pin(Some(20.0), Some(60.0), Some(20.0), None).center_x().child(text(t, l.size, l.dim).cut(Cut::Wrap(6)));
     if let Some(e) = &t.error { card = card.child(note(&format!("打不开这个文件夹：{e}"))); }
     else if t.shown.is_empty() && !t.loading { card = card.child(note(if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if s.choose.as_ref().is_some_and(|c| t.entries.iter().any(|e| !c.shows(e))) { "没有这种类型的文件" } else if t.loc == Loc::Recent { "没有最近访问的文件" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现网络上的电脑。可以在路径栏输入地址，例如 smb://192.168.0.1/" } else { "文件夹是空的" })); }
-    row().w_full().grow(1.0).pr(PAD).child(card.h_full())
+    row().w_full().grow(1.0).pr(PAD).child(if s.columns() { columns::card(s, l, card) } else { card.h_full() })
 }
 
-fn file_picture(s: &App, f: &Entry, size: f32, faded: bool) -> El {
+pub fn file_picture(s: &App, f: &Entry, size: f32, faded: bool) -> El {
     let tint = [255, 255, 255, if faded { 128 } else { 255 }];
     let one = |p: Option<Rc<Pixels>>, size: f32| picture(p, size, tint);
     let pic = one(s.thumb(f, size).or_else(|| s.file_icon(f, size)), size);
@@ -414,7 +486,7 @@ fn header(s: &App, l: &Look) -> El {
     r
 }
 
-fn when(e: &Entry) -> String { e.modified.map(|t| bowu_core::local(t, " ", false)).unwrap_or_default() }
+pub fn when(e: &Entry) -> String { e.modified.map(|t| bowu_core::local(t, " ", false)).unwrap_or_default() }
 
 fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let on = s.tab().selected.contains(&f.path) || s.drop_on.as_ref() == Some(&f.path);
@@ -489,12 +561,18 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
     let cancel = || push("cancel", "取消", false, Act::Cancel);
     let ok = |t: &str| vec![cancel(), push("ok", t, true, Act::Ok)];
     let names = |v: &[PathBuf]| if let [p] = v { format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy()) } else { format!("选中的 {} 项", v.len()) };
+    let away = |v: &[PathBuf]| match s.away_among(v).len() { 0 => String::new(), n => format!("（{n} 项在其他目录）") };
     // What's left of the buttons.
     let mut left = el().grow(1.0);
     let (title, body, buttons): (String, Vec<El>, Vec<El>) = match d {
         Dialog::Message(t, b) => (t.clone(), vec![para(b.clone())], vec![push("ok", "知道了", true, Act::Cancel)]),
-        Dialog::Rename(_, e) => ("重命名".into(), vec![field(e, 0, "名称")], ok("重命名")),
+        Dialog::Rename(p, e) => ("重命名".into(), {
+            let far = !s.away_among(std::slice::from_ref(p)).is_empty();
+            let at = if far { p.parent().map(|d| l.s(format!("在其他目录：{}", d.display())).w_full().cut(Cut::Middle)) } else { None };
+            at.into_iter().chain([field(e, 0, "名称")]).collect()
+        }, ok("重命名")),
         Dialog::NewDir(e) => ("新建文件夹".into(), vec![field(e, 0, "名称")], ok("创建")),
+        Dialog::NewFile(e, None) if s.columns() => ("新建文件".into(), vec![field(e, 0, "名称"), para("名称以 / 结尾时新建的是文件夹。".into())], ok("创建")),
         Dialog::NewFile(e, _) => ("新建文件".into(), vec![field(e, 0, "名称")], ok("创建")),
         Dialog::Batch { paths, find, with } => {
             let new = crate::state::batch_names(paths, &find.text, &with.text);
@@ -503,9 +581,20 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                 let same = old == *n;
                 row().w_full().gap(8.0).child(l.s(old).w(196.0).cut(Cut::Middle)).child(text(n.clone(), l.small, if same { l.dim } else { l.text }).grow(1.0).cut(Cut::Middle))
             }));
-            (format!("重命名 {} 项", paths.len()), vec![field(find, 0, "查找（留空则整个改名）"), field(with, 1, "替换为"), para("可以用 {n} 表示序号；查找留空时，{name} 表示原来的名称，扩展名不变。".into()), v], ok("重命名"))
+            (format!("重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, "查找（留空则整个改名）"), field(with, 1, "替换为"), para("可以用 {n} 表示序号；查找留空时，{name} 表示原来的名称，扩展名不变。".into()), v], ok("重命名"))
         }
-        Dialog::Delete(v) => (format!("永久删除{}？", names(v)), vec![para("删除后无法恢复。".into())], vec![cancel(), danger("永久删除")]),
+        Dialog::Delete(v) => (format!("永久删除{}？", names(v)), {
+            let far = s.away_among(v);
+            let mut b = vec![];
+            if !far.is_empty() {
+                let more = if far.len() > 5 { format!("\n还有 {} 项", far.len() - 5) } else { String::new() };
+                b.push(text(if v.len() == 1 { "它在其他目录：".into() } else { format!("其中 {} 项在其他目录：", far.len()) }, l.size, red).bold());
+                b.extend(far.iter().take(5).map(|p| l.s(p.display().to_string()).w_full().cut(Cut::Middle)));
+                if !more.is_empty() { b.push(l.s(more.trim_start())); }
+            }
+            b.push(para("删除后无法恢复。".into()));
+            b
+        }, vec![cancel(), danger("永久删除")]),
         Dialog::Overwrite(p) => (format!("替换“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![para("这里已经有同名的文件，保存会覆盖它原来的内容。".into())], vec![cancel(), danger("替换")]),
         Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "例如 *.jpg;*.png"), para("* 代表任意文字，? 代表一个字，多个条件用分号隔开。".into())], ok("选择")),
         Dialog::NameBookmark(_, e) => ("改显示名称".into(), vec![field(e, 0, "留空则用文件夹的名称"), para("只改侧栏里显示的名称，文件夹本身不变。".into())], ok("确定")),
@@ -519,7 +608,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
             }));
             let mut v = vec![field(name, 0, "名称"), chips, para(archive::FORMATS[*format].1.into())];
             if archive::FORMATS[*format].2 { v.push(field(password, 1, "密码（可以不填）")); }
-            (format!("把{}打成压缩包", names(paths)), v, ok("创建"))
+            (format!("把{}打成压缩包{}", names(paths), away(paths)), v, ok("创建"))
         }
         Dialog::Actions => {
             let n = s.custom.len();
@@ -595,7 +684,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                     }
                     if !e.is_dir { v.push(row().w_full().pl(96.0).child(check(s, l, "exec".into(), "可以作为程序运行", e.mode & 0o111 != 0, Act::Exec))); }
                 }
-            } else { v.extend([line("选中", format!("{} 项", entries.len())), line("大小", total)]); }
+            } else { v.extend([line("选中", format!("{} 项{}", entries.len(), away(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()))), line("大小", total)]); }
             ("属性".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
         }
         Dialog::Shortcuts => {
@@ -610,8 +699,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
 
             let left_col = col().grow(1.0).gap(16.0)
                 .child(group("视图与导航", vec![
-                    item("图标视图", &["Ctrl", "1"]),
-                    item("列表视图", &["Ctrl", "2"]),
+                    item("图标 / 列表 / 分栏视图", &["Ctrl", "1/2/3"]),
+                    item("预览侧栏", &["Alt", "P"]),
                     item("显示隐藏文件", &["Ctrl", "H"]),
                     item("放大 / 缩小 / 重置", &["Ctrl", "+/-/0"]),
                     item("后退 / 前进", &["Alt", "←/→"]),
@@ -653,6 +742,16 @@ fn dialog(s: &App, l: &Look, d: &Dialog) -> El {
                 .child(left_col)
                 .child(el().w(1.0).h_full().fill(a(l.border, 0.45)))
                 .child(right_col);
+            let half = |rows: &[(&str, &[&str])]| col().grow(1.0).children(rows.iter().map(|(d, k)| item(d, k)));
+            let grid = col().w_full().gap(16.0).child(grid).child(el().h(1.0).w_full().fill(a(l.border, 0.45)))
+                .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("只在分栏视图里").bold()).child(l.s("大写字母要按住 Shift")))
+                    .child(row().w_full().gap(28.0).child(half(&[
+                        ("下移 / 上移", &["j", "k"]), ("上级目录", &["h"]), ("进入 / 打开", &["l", "o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动右侧预览", &["J", "K"]),
+                        ("标记并下移", &["空格"]), ("可视模式：连续标记", &["v"]), ("退出可视、查找，取消标记", &["Esc"]),
+                    ])).child(el().w(1.0)).child(half(&[
+                        ("复制 / 剪切 / 粘贴", &["y", "x", "p"]), ("移入回收站", &["d"]), ("永久删除", &["D"]), ("新建文件，以 / 结尾为文件夹", &["a"]), ("重命名 / 批量改名", &["r"]),
+                        ("在当前文件夹里查找", &["/"]), ("下一个 / 上一个结果", &["n", "N"]), ("显示隐藏文件", &["."]),
+                    ]))));
             // All of it, as far as the window has room beside the title and the button.
             let sc = list("shortcuts", (s.ui.area[1] + s.ui.area[3] + foot(s) - 160.0).clamp(100.0, 560.0)).child(grid);
             ("快捷键".into(), vec![sc], vec![push("ok", "关闭", true, Act::Cancel)])

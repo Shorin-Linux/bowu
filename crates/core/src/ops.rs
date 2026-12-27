@@ -204,7 +204,23 @@ fn with_path(e: io::Error, p: &Path) -> io::Error {
     if s.contains('/') { e } else { io::Error::new(e.kind(), format!("{}：{s}", p.display())) }
 }
 
-fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, replaced: &mut Vec<TrashItem>) -> io::Result<Option<PathBuf>> {
+/// What a transfer brings and what it has made, by path and by what's there: a linked folder gives a file a second path,
+/// and some file systems don't tell capitals apart.
+#[derive(Default)]
+struct Ours { from: Vec<(PathBuf, PathBuf, Option<(u64, u64)>)>, made: Vec<Option<(u64, u64)>> }
+impl Ours {
+    fn id(p: &Path) -> Option<(u64, u64)> { p.symlink_metadata().ok().map(|m| (m.dev(), m.ino())) }
+    /// Without links on the way there. The last part may be one itself.
+    fn real(p: &Path) -> PathBuf { match (p.parent().and_then(|d| d.canonicalize().ok()), p.file_name()) { (Some(d), Some(n)) => d.join(n), _ => p.to_owned() } }
+    fn new(sources: &[PathBuf]) -> Self { Ours { from: sources.iter().map(|s| (s.clone(), Self::real(s), Self::id(s))).collect(), made: vec![] } }
+    /// Whether `target` was made by this same transfer or is still to be handled by it, or has such a file inside. It isn't "the old one" then.
+    fn has(&self, target: &Path, from: &Path) -> bool {
+        let (real, id) = (Self::real(target), Self::id(target));
+        id.is_some() && self.made.contains(&id) || self.from.iter().any(|(s, r, i)| s != from && (s.starts_with(target) || r.starts_with(&real) || i.is_some() && *i == id))
+    }
+}
+
+fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, ours: impl Fn(&Path) -> bool, replaced: &mut Vec<TrashItem>) -> io::Result<Option<PathBuf>> {
     let name = from.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
     let name = name.to_str().ok_or_else(|| io::Error::other("文件名不是有效的 UTF-8"))?;
     let m = from.symlink_metadata()?;
@@ -219,6 +235,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, replace
         match how {
             Conflict::Skip => return Ok(None),
             Conflict::KeepBoth => {}
+            Conflict::Replace if ours(&target) => {}
             Conflict::Replace => {
                 // A hard link or another path to the same file: trashing the target would lose the source.
                 let t = target.symlink_metadata()?;
@@ -268,17 +285,19 @@ fn copy_new(from: &Path, dir: &Path, name: &str, m: &fs::Metadata, p: &Progress)
 pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &Progress) -> Report {
     let mut r = Report::default();
     if kind != Kind::Link {
-        let sum = sources.iter().map(|s| total_size(s, &p.cancel).0).sum();
-        p.total.store(sum, Relaxed);
+        let sum: u64 = sources.iter().map(|s| total_size(s, &p.cancel).0).sum();
+        // Another transfer may have counted here before.
+        p.total.store(p.done.load(Relaxed) + sum, Relaxed);
     }
+    let mut ours = if how == Conflict::Replace { Ours::new(sources) } else { Ours::default() };
     for s in sources {
         if p.cancel.load(Relaxed) { r.cancelled = true; break; }
         let before = r.replaced.len();
-        let done = one(kind, s, dir, how, p, &mut r.replaced);
+        let done = one(kind, s, dir, how, p, |t| ours.has(t, s), &mut r.replaced);
         // Nothing came to take its place, so the old one goes back.
         if done.is_err() && r.replaced.len() > before && r.replaced.last().is_some_and(|i| crate::trash::restore(i).is_ok()) { r.replaced.pop(); }
         match done {
-            Ok(Some(to)) => r.made.push((s.clone(), to)),
+            Ok(Some(to)) => { if how == Conflict::Replace { ours.made.push(Ours::id(&to)); } r.made.push((s.clone(), to)); }
             Ok(None) => {}
             Err(_) if p.cancel.load(Relaxed) => { r.cancelled = true; break; }
             Err(e) => r.errors.push(with_path(e, s).to_string()),
@@ -411,7 +430,7 @@ mod tests {
         let f = w(&a.path().join("f"), "data");
         let p = Progress::default();
         p.cancel.store(true, Relaxed);
-        assert!(one(Kind::Move, &f, b.path(), Conflict::KeepBoth, &p, &mut vec![]).is_err());
+        assert!(one(Kind::Move, &f, b.path(), Conflict::KeepBoth, &p, |_| false, &mut vec![]).is_err());
         assert_eq!(r(f), "data");
         assert_eq!(fs::read_dir(b.path()).unwrap().count(), 0);
     }

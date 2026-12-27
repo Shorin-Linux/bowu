@@ -133,21 +133,7 @@ fn guess(all: &[u8]) -> &'static std::ffi::CStr {
 }
 
 /// Text in another encoding, by the C library. None if it isn't valid in it.
-fn convert(b: &[u8], from: &std::ffi::CStr) -> Option<String> {
-    let mut out = vec![0u8; b.len() * 4 + 16];
-    // SAFETY: both buffers outlive the call, which is told how long they are.
-    unsafe {
-        let c = libc::iconv_open(c"UTF-8".as_ptr(), from.as_ptr());
-        if c as isize == -1 { return None; }
-        let (mut i, mut n, mut o, mut left) = (b.as_ptr() as *mut libc::c_char, b.len(), out.as_mut_ptr().cast::<libc::c_char>(), out.len());
-        let r = libc::iconv(c, &mut i, &mut n, &mut o, &mut left);
-        libc::iconv_close(c);
-        if r == usize::MAX || n > 0 { return None; }
-        let used = out.len() - left;
-        out.truncate(used);
-    }
-    String::from_utf8(out).ok()
-}
+fn convert(b: &[u8], from: &std::ffi::CStr) -> Option<String> { crate::convert(b, from, false) }
 
 /// Ending, what it's good for, and whether it takes a password.
 pub const FORMATS: [(&str, &str, bool); 5] = [("zip", "所有系统都能打开", true), ("7z", "通常体积更小", true), ("tar.zst", "速度快，适合 Linux", false), ("tar.gz", "Linux 通用", false), ("tar.xz", "体积小，但比较慢", false)];

@@ -1,15 +1,29 @@
 use bowu_ui::{edit::TextEdit, keys::Key, window::Window as Tx};
 
 use crate::menu::{Cmd, run};
+use crate::prefs::View;
 use crate::state::{App, Dialog, Loc};
 
 pub fn start_search(s: &mut App) {
+    s.tab_mut().find = None;
+    if s.columns() { s.tab_mut().visual = None; let t = s.tab_mut(); t.stay(); if t.search.is_none() && let (Some(p), Some(r)) = (t.cursor.clone(), t.cursor_row()) { t.memory.insert(t.loc.clone(), (p, r)); } }
     let mut e = TextEdit::new("");
     e.focused = true;
     if let Some(c) = &mut s.choose { c.name.focused = false; }
     s.tab_mut().search = Some(e);
 }
-pub fn stop_search(s: &mut App) { if s.tab_mut().search.take().is_some() { s.load(false); } }
+pub fn stop_search(s: &mut App) {
+    if s.tab().search.is_none() { return; }
+    // Results are from all over, and what's marked there stays marked.
+    if s.columns() && s.choose.is_none() { s.tab_mut().stow(); }
+    let columns = s.columns();
+    s.stepped += 1;
+    let t = s.tab_mut();
+    t.stay();
+    t.search = None;
+    if columns && let Some((p, _)) = t.memory.get(&t.loc) { t.cursor = Some(p.clone()); }
+    s.load(false);
+}
 
 pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
     if s.dialog.is_some() {
@@ -25,7 +39,8 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         if *key == Key::Escape { s.menu = None; return true; }
         return false;
     }
-    let (m, cols) = (tx.mods(), if s.prefs.list { 1 } else { s.cols.get().max(1) as isize });
+    if s.columns() && crate::columns::on_key(s, key, tx) { return true; }
+    let (m, cols) = (tx.mods(), if s.prefs.view.rows() { 1 } else { s.cols.get().max(1) as isize });
     match key {
         Key::Command(c) => {
             let cmd = match (c, m.shift) {
@@ -36,8 +51,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
                 ('d', false) => match s.dir() { Some(d) => Cmd::Bookmark(d), None => return true },
                 ('+' | '=', _) => Cmd::Zoom(1), ('-', _) => Cmd::Zoom(-1),
                 ('0', _) => { s.set_prefs(|p| p.zoom = 4); return true; }
-                ('1', _) => { s.set_prefs(|p| p.list = false); return true; }
-                ('2', _) => { s.set_prefs(|p| p.list = true); return true; }
+                ('1', _) => Cmd::View(View::Icons), ('2', _) => Cmd::View(View::List), ('3', _) => Cmd::View(View::Columns),
                 ('w', false) => { let i = s.cur; s.close_tab(i, tx); return true; }
                 ('q', false) if s.choose.is_some() => { s.leave(); return true; }
                 ('q', false) => { s.save_tabs(); tx.close(); return true; }
@@ -55,8 +69,8 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Down if m.alt => s.open_chosen(false),
         Key::Back => s.back(),
         Key::Forward => s.forward(),
-        Key::Left if !s.prefs.list => s.move_cursor(-1, m.shift, tx),
-        Key::Right if !s.prefs.list => s.move_cursor(1, m.shift, tx),
+        Key::Left if !s.prefs.view.rows() => s.move_cursor(-1, m.shift, tx),
+        Key::Right if !s.prefs.view.rows() => s.move_cursor(1, m.shift, tx),
         Key::Up => s.move_cursor(-cols, m.shift, tx),
         Key::Down => s.move_cursor(cols, m.shift, tx),
         Key::PageUp if m.ctrl => { let n = s.tabs.len(); s.switch((s.cur + n - 1) % n); }
@@ -74,7 +88,8 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Function(2) => s.rename_dialog(),
         Key::Function(5) => run(s, Cmd::Reload, tx),
         Key::Escape => { if s.tab().search.is_some() { stop_search(s) } else if s.choose.is_some() { s.leave() } else { s.tab_mut().selected.clear() } }
-        Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() { s.tab_mut().selected.clear(); run(s, Cmd::Tool(bowu_core::actions::Tool::Terminal), tx); },
+        Key::Text(t) if m.alt && t == "t" => if s.dir().is_some() && s.allows(&Cmd::Tool(bowu_core::actions::Tool::Terminal)) { if !s.columns() { s.tab_mut().selected.clear(); } s.aim = Some(vec![]); s.tool(bowu_core::actions::Tool::Terminal); s.aim = None; },
+        Key::Text(t) if m.alt && !m.ctrl && t.eq_ignore_ascii_case("p") => s.toggle_preview(),
         Key::Text(t) if m.ctrl && m.alt && t == "v" => if let Some(d) = s.dir() { run(s, Cmd::PasteImage(d), tx); },
         Key::Text(t) if !m.alt && !m.ctrl && !t.trim().is_empty() => s.type_ahead(t),
         _ => return false,

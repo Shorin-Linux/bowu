@@ -10,19 +10,21 @@ use bowu_core::places::{self, Place, Target};
 use bowu_core::{archive, custom};
 use bowu_ui::{edit::TextEdit, window::Window as Tx};
 
+use crate::columns;
+use crate::prefs::View;
 use crate::state::{App, Dialog, Loc};
 
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
-    NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, ListView, Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
+    NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, View(View), Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
     Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, bool), Eject(String, PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
 #[derive(Clone, Debug)]
 pub enum Item { Do { label: String, icon: String, hint: &'static str, cmd: Cmd, on: bool }, Sub { label: String, icon: String, items: Vec<Item> }, Line }
 
-pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize> }
+pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize>, /** The files it's about. None if it isn't about files, empty for the open folder, whatever is under the cursor. */ pub on: Option<Vec<Entry>> }
 
 fn item(label: &str, icon: &str, hint: &'static str, cmd: Cmd) -> Item { Item::Do { label: label.into(), icon: icon.into(), hint, cmd, on: true } }
 fn off(i: Item, on: bool) -> Item { match i { Item::Do { label, icon, hint, cmd, .. } => Item::Do { label, icon, hint, cmd, on }, i => i } }
@@ -52,7 +54,7 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
 impl Menu {
     pub fn new(x: f32, y: f32, items: Vec<Item>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None }
+        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None, on: None }
     }
 }
 
@@ -62,6 +64,13 @@ fn view_items(s: &App) -> Item {
     v.extend([Item::Line, tick("倒序", p.desc, Cmd::Reverse)]);
     Item::Sub { label: "排列".into(), icon: "view-sort-ascending-symbolic".into(), items: v }
 }
+
+pub fn view_icon(v: View) -> &'static str { match v { View::Icons => "view-grid-symbolic", View::List => "view-list-symbolic", View::Columns => "columns-symbolic" } }
+/// The ways to show the files.
+pub fn views(s: &App) -> Vec<Item> {
+    [("图标视图", "Ctrl+1", View::Icons), ("列表视图", "Ctrl+2", View::List), ("分栏视图", "Ctrl+3", View::Columns)].into_iter().map(|(l, hint, v)| item(l, if s.prefs.view == v { "object-select-symbolic" } else { "" }, hint, Cmd::View(v))).collect()
+}
+fn view_sub(s: &App) -> Item { Item::Sub { label: "视图".into(), icon: view_icon(s.prefs.view).into(), items: views(s) } }
 
 /// For the empty space of a folder, knowing what the clipboard holds.
 pub fn background(s: &App, clip: &[String]) -> Vec<Item> {
@@ -88,8 +97,7 @@ pub fn background(s: &App, clip: &[String]) -> Vec<Item> {
     v.push(Item::Line);
     tools(s, &[], &mut v);
     v.extend([
-        Item::Line, view_items(s),
-        item(if s.prefs.list { "图标视图" } else { "列表视图" }, if s.prefs.list { "view-grid-symbolic" } else { "view-list-symbolic" }, if s.prefs.list { "Ctrl+1" } else { "Ctrl+2" }, Cmd::ListView),
+        Item::Line, view_items(s), view_sub(s),
         item(if s.prefs.hidden { "不显示隐藏文件" } else { "显示隐藏文件" }, "view-reveal-symbolic", "Ctrl+H", Cmd::Hidden),
         off(item("撤销", "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()),
         refresh, Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::DirProperties),
@@ -164,8 +172,7 @@ pub fn sidebar(s: &App) -> Vec<Item> {
 pub fn main(s: &App) -> Vec<Item> {
     vec![
         item("新标签页", "tab-new-symbolic", "Ctrl+T", Cmd::NewTab), item("新窗口", "window-new-symbolic", "Ctrl+N", Cmd::NewWindow), Item::Line,
-        view_items(s),
-        item(if s.prefs.list { "图标视图" } else { "列表视图" }, if s.prefs.list { "view-grid-symbolic" } else { "view-list-symbolic" }, if s.prefs.list { "Ctrl+1" } else { "Ctrl+2" }, Cmd::ListView),
+        view_items(s), view_sub(s),
         item(if s.prefs.hidden { "不显示隐藏文件" } else { "显示隐藏文件" }, "view-reveal-symbolic", "Ctrl+H", Cmd::Hidden),
         item("放大", "zoom-in-symbolic", "Ctrl++", Cmd::Zoom(1)), item("缩小", "zoom-out-symbolic", "Ctrl+-", Cmd::Zoom(-1)), Item::Line,
         item("全选", "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll), item("反选", "edit-select-symbolic", "Ctrl+Shift+I", Cmd::Invert), item("按名称选择…", "edit-find-symbolic", "Ctrl+S", Cmd::SelectBy), Item::Line,
@@ -178,6 +185,11 @@ pub fn main(s: &App) -> Vec<Item> {
 }
 
 pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
+    if s.take_aim() { act(s, c, tx); }
+    s.aim = None;
+}
+
+fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
     if !s.allows(&c) { return; }
     if let Cmd::Show(k) = c {
         s.show_place(&k);
@@ -206,20 +218,23 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Paste(d) => s.paste(d, tx),
         Cmd::PasteLink(d) => s.paste_link(d, tx),
         Cmd::PasteImage(d) => s.paste_image(d, tx),
-        Cmd::Duplicate => if let Some(d) = s.dir() { let v = s.chosen_paths(); s.transfer(Kind::Copy, v, d); },
+        Cmd::Duplicate => if let Some(d) = s.dir() {
+            let v = s.chosen_paths();
+            if s.columns() { s.duplicate(v); } else { s.transfer(Kind::Copy, v, d); }
+        },
         Cmd::Launch => for p in s.chosen_paths() { let r = actions::start(&p); s.report(r); },
         Cmd::ShowIn => if let Some(p) = s.chosen_paths().pop() { s.show_in_folder(p); },
         Cmd::Link => if let Some(d) = s.dir() { let v = s.chosen_paths(); s.transfer(Kind::Link, v, d); },
         Cmd::Rename => s.rename_dialog(),
         // Shift turns the item into the other one.
-        Cmd::Trash if s.shift => run(s, Cmd::Delete, tx),
+        Cmd::Trash if s.shift => act(s, Cmd::Delete, tx),
         Cmd::Trash => s.trash(),
         Cmd::Delete => { let v = s.chosen_paths(); if !v.is_empty() { s.dialog = Some(Dialog::Delete(v)); } }
         Cmd::Restore => s.restore(),
         Cmd::EmptyTrash => s.dialog = Some(Dialog::EmptyTrash),
         Cmd::NewDir => s.new_dialog(None, true),
         Cmd::NewFile(t) => s.new_dialog(t, false),
-        Cmd::Properties => { let v = s.chosen(); if v.is_empty() { run(s, Cmd::DirProperties, tx) } else { s.properties(v) } }
+        Cmd::Properties => { let v = s.chosen(); if v.is_empty() { act(s, Cmd::DirProperties, tx) } else { s.properties(if s.columns() { columns::tops(v) } else { v }) } }
         Cmd::DirProperties => if let Some(e) = s.dir().and_then(|d| bowu_core::list::Entry::read(d).ok()) { s.properties(vec![e]); },
         Cmd::SelectAll => s.select_all(),
         Cmd::Invert => s.invert(),
@@ -228,7 +243,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Redo => s.undo(false),
         Cmd::Reload => s.refresh(),
         Cmd::Hidden => s.set_prefs(|p| p.hidden = !p.hidden),
-        Cmd::ListView => s.set_prefs(|p| p.list = !p.list),
+        Cmd::View(v) => s.set_view(v),
         Cmd::Shortcuts => s.dialog = Some(Dialog::Shortcuts),
         Cmd::About => s.dialog = Some(Dialog::About),
         Cmd::Sort(b) => s.set_prefs(|p| p.sort = b),
@@ -237,7 +252,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Extract(here) => { let v = s.chosen_paths(); s.extract(v, here, None); }
         Cmd::Archive => s.archive_dialog(),
         Cmd::Tool(Tool::CopyPath) => {
-            let v = s.chosen_paths();
+            let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
             tx.copy_text(&v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
             s.note("已复制路径");
@@ -246,7 +261,7 @@ pub fn run(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Gif(i) => s.convert("正在转换 GIF", move |v, p| actions::to_gif(v, actions::GIFS[i], p)),
         Cmd::Compress(q) => s.convert("正在压缩视频", move |v, p| actions::compress(v, q, p)),
         Cmd::Custom(a) => {
-            let v = s.chosen_paths();
+            let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
             let dir = s.dir().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(bowu_core::home);
             let r = a.run(&v, &dir);
