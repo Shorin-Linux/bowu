@@ -85,7 +85,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     match at { Some(at) => b.update(at, on), None => b.off() }
     let s = &*s;
     let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l) }));
-    let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l)).child(main);
+    let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l, w)).child(main);
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
     if s.jobs_open && !s.jobs.is_empty() { root = root.child(jobs(s, &l).shown(f.jobs.shown())); }
@@ -106,25 +106,33 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
 
 pub fn input(l: &Look, e: &TextEdit, at: Field, hint: &str) -> El { field(e, hint, l.size, l.text, l.dim, a(l.accent, 0.35)).key(format!("{at:?}")).label(hint).grow(1.0).on_press(Act::Field(at)) }
 
-fn toolbar(s: &App, l: &Look) -> El {
+fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
-    let path = row().h(38.0).grow(1.0).px(12.0).gap(8.0).center_y().radius(12.0).fill(l.field)
+    // Without room for both, only the path or the search is there.
+    let tight = w < if s.choose.is_some() { 690.0 } else { 620.0 };
+    let search = t.search.as_ref().filter(|_| !tight || !s.path.focused);
+    // At the end of the path, or of the search while that's there.
+    let find = || el().key("find").label("搜索").size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Find).child(glyph(s, "edit-find-symbolic", 16.0, if s.ui.hot == "find" { l.text } else { l.dim }));
+    let path = row().h(38.0).grow(1.0).pl(12.0).pr(if search.is_some() { 12.0 } else { 6.0 }).gap(8.0).center_y().radius(12.0).fill(l.field)
         .child(if let Loc::Dir(p) = &t.loc {
             // The folder's own icon in colour, as in Thunar.
             let own = s.special.iter().find(|d| d.0 == *p).map(|d| d.1);
             picture(s.icon(&own.into_iter().chain(["folder"]).collect::<Vec<_>>(), 16.0), 16.0, l.text)
         } else { glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Recent => "document-open-recent-symbolic", _ => "network-workgroup-symbolic" }, 16.0, l.accent) })
-        .child(input(l, &s.path, Field::Path, "位置"));
+        .child(input(l, &s.path, Field::Path, "位置")).children(search.is_none().then(find));
     let mut bar = row().h(54.0).w_full().px(8.0).gap(2.0).center_y()
         .child(button(s, l, "menu", "view-more-symbolic", "菜单", true, Act::MainMenu))
         .child(button(s, l, "back", "go-previous-symbolic", "后退", !t.back.is_empty(), Act::Back))
         .child(button(s, l, "forward", "go-next-symbolic", "前进", !t.forward.is_empty(), Act::Forward))
         .child(button(s, l, "up", "go-up-symbolic", "上一级", up, Act::Up))
         .child(button(s, l, "home", "go-home-symbolic", "主文件夹", true, Act::Home))
-        .child(el().w(4.0)).child(path);
-    if let Some(q) = &t.search { bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, q, Field::Search, "搜索"))); }
-    bar = bar.child(button(s, l, "find", "edit-find-symbolic", "搜索", true, Act::Find));
+        .child(el().w(4.0)).children((!tight || search.is_none()).then_some(path));
+    if let Some(q) = search {
+        let e = if tight { row().grow(1.0) } else { bar = bar.child(el().w(4.0)); row().w(240.0) };
+        bar = bar.child(e.h(38.0).pl(12.0).pr(6.0).gap(8.0).center_y().radius(12.0).fill(l.field).child(input(l, q, Field::Search, "搜索")).child(find()));
+    }
+    bar = bar.child(el().w(4.0));
     if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
     // Greyed out where it can't be, but still lit if it comes back later.
     let can = s.prefs.view != View::Columns && s.ui.roomy;
@@ -872,6 +880,23 @@ mod tests {
             let size = bowu_core::human_size(["a", "b"].map(|n| d.join("full").join(n).metadata().unwrap().len()).iter().sum());
             assert_eq!(at("full"), format!("1 个文件夹  |  2 个文件：{size}{}", if view == View::Columns { "  |  1/3" } else { "" }));
         }
+    }
+
+    #[test]
+    fn one_magnifier() {
+        let (mut s, _) = crate::state::tests::app("magnifier", "a");
+        let l = look(&s);
+        let has = |s: &App, w: f32| {
+            let t = toolbar(s, &l, w);
+            fn count(e: &El, k: &str) -> usize { (e.key == k) as usize + e.kids.iter().map(|e| count(e, k)).sum::<usize>() }
+            ["Path", "Search", "find"].map(|k| count(&t, k))
+        };
+        assert_eq!([has(&s, 900.0), has(&s, 480.0)], [[1, 0, 1]; 2]);
+        crate::keys::start_search(&mut s);
+        assert_eq!([has(&s, 900.0), has(&s, 480.0)], [[1, 1, 1], [0, 1, 1]]);
+        // The path can still be typed in a narrow window.
+        s.path.focused = true;
+        assert_eq!([has(&s, 900.0), has(&s, 480.0)], [[1, 1, 1], [1, 0, 1]]);
     }
 
     #[test]

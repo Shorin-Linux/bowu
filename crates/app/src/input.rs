@@ -329,7 +329,8 @@ impl App {
             Held::On(k) => if let Some(a) = self.ui.hit(x, y).filter(|e| e.key == k).and_then(|e| e.action.clone()) {
                 // The columns have moved on after the first click of two, and something else is there now.
                 if self.ui.presses.twice && matches!(a, Act::Look | Act::Pause) && k != "look-pause" { return self.open_shown(false); }
-                if clicks < 2 || !matches!(a, Act::Above(_) | Act::Under(_)) { self.act(a, w); }
+                // The second click of two would close the search again.
+                if clicks < 2 || !matches!(a, Act::Above(_) | Act::Under(_) | Act::Find) { self.act(a, w); }
             },
             Held::File(p, _, _, wait) => {
                 let (m, Some(e)) = (w.mods(), self.shown().find(|e| e.path == p).cloned()) else { return };
