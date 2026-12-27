@@ -18,7 +18,7 @@ use crate::state::{App, Dialog, Goes, Loc};
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
     NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, View(View), Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
-    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), MoveBookmark(String, bool), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, Goes), /** The whole drive if the last one is set. */ Eject(Place, bool), PlaceProperties(PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
+    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, Goes), /** The whole drive if the last one is set. */ Eject(Place, bool), PlaceProperties(PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -169,8 +169,7 @@ pub fn place(p: &Place) -> Vec<Item> {
     if !matches!(v.last(), Some(Item::Line)) { v.push(Item::Line); }
     if places::is_bookmark(&p.key()) {
         let k = p.key();
-        v.extend([item("上移", "go-up-symbolic", "", Cmd::MoveBookmark(k.clone(), false)), item("下移", "go-down-symbolic", "", Cmd::MoveBookmark(k.clone(), true)),
-            item("显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
+        v.extend([item("显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
     }
     v.push(item("在侧栏隐藏", "view-conceal-symbolic", "", Cmd::Show(p.key())));
     if let Target::Dir(d) = &p.target { v.extend([Item::Line, item("属性…", "document-properties-symbolic", "", Cmd::PlaceProperties(d.clone()))]); }
@@ -283,7 +282,6 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
             s.report(r);
         }
         Cmd::Actions => s.dialog = Some(Dialog::Actions),
-        Cmd::MoveBookmark(u, down) => { let r = places::move_bookmark(&u, down).map_err(|e| e.to_string()); s.report(r); }
         Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(&label); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }
         Cmd::Bookmark(p) => { let r = places::add_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }
         Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.report(r); }

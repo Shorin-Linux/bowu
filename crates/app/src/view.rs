@@ -16,7 +16,7 @@ use bowu_ui::font::Style;
 use bowu_ui::paint::{Painter, Pixels};
 
 use crate::columns;
-use crate::input::{Act, Field, Strip};
+use crate::input::{Act, Field, Sort, Strip};
 use crate::menu::{self, Item, Menu};
 use crate::prefs::{View, ZOOM};
 use crate::{preview, quick};
@@ -86,6 +86,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let s = &*s;
     let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l, w)).child(main);
+    root = root.children(s.ui.sort().map(|d| lifted(s, &l, d)));
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
     if s.jobs_open && !s.jobs.is_empty() { root = root.child(jobs(s, &l).shown(f.jobs.shown())); }
@@ -147,8 +148,32 @@ fn sidebar(s: &App, l: &Look) -> El {
         let mut shown = places.into_iter().filter(|p| !s.prefs.hide.contains(&p.key())).peekable();
         if shown.peek().is_none() { continue; }
         v = v.child(row().h(34.0).pl(12.0).center_y().child(l.t(label).bold())).children(shown.enumerate().map(|(i, p)| place(s, l, p, format!("place-{n}-{i}"))));
+        if n == 0 && (s.ui.sort().is_some() || !s.ui.slides.is_empty()) { v = sorting(s, v); }
     }
     v
+}
+
+/// How high a place is.
+pub const PLACE_H: f32 = 36.0;
+
+/// Places on their way while one of them is dragged. That one leaves its room empty, or is faint in it when it would go back.
+fn sorting(s: &App, mut v: El) -> El {
+    let ids = bowu_core::places::ids(&s.shown_places());
+    let first = v.kids.len() - ids.len();
+    for (id, e) in ids.into_iter().zip(&mut v.kids[first..]) {
+        let one = std::mem::replace(e, el());
+        let (key, up) = (one.key.clone(), s.ui.slides.get(&id).map_or(0.0, |o| o.0));
+        let one = match s.ui.sort() { Some(d) if d.id == id => one.shown(if d.to.is_some() { 0.0 } else { 0.35 }), _ => one.pin(Some(0.0), Some(up), Some(0.0), None) };
+        *e = col().key(key).w_full().h(PLACE_H).child(one);
+    }
+    v
+}
+/// The one that's dragged. It keeps to its column, so only the height is the pointer's.
+fn lifted(s: &App, l: &Look, d: &Sort) -> El {
+    // On whole pixels, so that what's in it stays put.
+    let k = s.scale.get();
+    row().pin(Some(8.0), Some(((d.top() + 1.0) * k).round() / k), None, None).size(SIDE - 16.0, PLACE_H - 2.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(l.menu).border(l.border).shadow(14.0).shown(0.94)
+        .child(glyph(s, d.place.icon, 16.0, l.text)).child(l.t(d.place.label.clone()).grow(1.0).cut(Cut::End))
 }
 
 fn place(s: &App, l: &Look, p: Place, key: String) -> El {
@@ -158,7 +183,7 @@ fn place(s: &App, l: &Look, p: Place, key: String) -> El {
         .child(glyph(s, p.icon, 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
     if !here { r = r.hover(l.hover); }
     if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label(if p.drive.is_some() { "安全移除" } else { "卸载" }).size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
-    row().key(key).label(p.label.clone()).h(36.0).w_full().px(8.0).center_y().child(r).on_press(Act::Place(p))
+    row().key(key).label(p.label.clone()).h(PLACE_H).w_full().px(8.0).center_y().child(r).on_press(Act::Place(p))
 }
 
 fn tabs(s: &App, l: &Look) -> El {

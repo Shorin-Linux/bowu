@@ -10,7 +10,7 @@ use bowu_core::actions;
 use bowu_core::apps;
 use bowu_core::list::SortBy;
 use bowu_core::ops::Conflict;
-use bowu_core::places::{Place, Target};
+use bowu_core::places::{self, Place, Target};
 use bowu_ui::el::{El, el};
 use bowu_ui::edit::TextEdit;
 use bowu_ui::font::Fonts;
@@ -44,7 +44,15 @@ impl Strip { pub fn key(self) -> &'static str { match self { Strip::Files => "ba
 pub enum Field { Path, Search, /** In columns, what the cursor is to jump to. */ Find, /** What a file is saved as. */ Name, /** In the dialog, by its place there. */ Dialog(usize) }
 
 #[derive(Default)]
-enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** A file, which may be dragged off. Bool: select it when let go. */ File(PathBuf, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(Strip, f32), Text(Field), /** The bar for the time, in the large preview. */ Seek }
+enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** One of the places, on its way to another spot. */ Sort(Sort), /** A file, which may be dragged off. Bool: select it when let go. */ File(PathBuf, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(Strip, f32), Text(Field), /** The bar for the time, in the large preview. */ Seek }
+
+/// A place being dragged: which one, how far below its top it was taken, where the pointer is, and before which one it would go now.
+pub struct Sort { pub id: places::Id, pub place: Place, grab: f32, at: (f32, f32), pub to: Option<usize>, tick: Instant }
+impl Sort { /** Where its top is drawn. */ pub fn top(&self) -> f32 { self.at.1 - self.grab } }
+/// The key of a place that can be dragged, by its number.
+const PLACE: &str = "place-0-";
+/// How long places take to make room, in seconds.
+const SLIDE: f32 = 0.1;
 
 /// Everything that opens over the window. The veil darkens it behind dialogs.
 #[derive(Default)]
@@ -59,7 +67,7 @@ impl Presses { fn then(self, front: Front, on: PathBuf, clicks: u32) -> Self { l
 
 pub struct Ui {
     pub fades: Fades,
-    pub tree: El<Act>, pub hot: String, held: Held, presses: Presses, /** The key that's held down has opened or closed something, and does no more until it's pressed again. */ spent: bool, at: Option<(f32, f32)>,
+    pub tree: El<Act>, pub hot: String, held: Held, presses: Presses, /** The key that's held down has opened or closed something, and does no more until it's pressed again. */ spent: bool, at: Option<(f32, f32)>, /** Where the left button went down. */ pressed: (f32, f32), /** How far places are from where they belong, and how fast they get there. */ pub slides: HashMap<places::Id, (f32, f32)>, slid: Option<Instant>,
     /// How far the files are scrolled, in points, and where the wheel wants them.
     pub scroll: f32, target: Option<f32>, speed: f32, moved: Option<Instant>, tick: Option<Instant>,
     /// The files' scroll bar.
@@ -87,7 +95,7 @@ pub struct Ui {
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
 }
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -95,6 +103,7 @@ impl Ui {
     pub fn on_bar(&self) -> bool { self.on_strip(Strip::Files) }
     pub fn on_strip(&self, s: Strip) -> bool { matches!(self.held, Held::Bar(h, _) if h == s) || matches!(self.held, Held::None) && self.hot == s.key() }
     pub fn bar_of(&self, s: Strip) -> &Bar { match s { Strip::Files => &self.bar, Strip::Above => &self.side[0], Strip::Under => &self.side[1], Strip::Over => &self.side[2] } }
+    pub fn sort(&self) -> Option<&Sort> { if let Held::Sort(s) = &self.held { Some(s) } else { None } }
     fn most(&self) -> f32 { (self.grid.total() - self.area[3]).max(0.0) }
     fn hit(&self, x: f32, y: f32) -> Option<&El<Act>> { self.tree.hit(x, y, &|e| e.action.is_some()) }
 }
@@ -250,6 +259,9 @@ impl App {
     pub fn let_go(&mut self) { (self.ui.held, self.band, self.drop_on) = (Held::None, None, None); }
 
     fn down(&mut self, b: Button, x: f32, y: f32, clicks: u32, w: &mut Window) {
+        // Another button in the middle of it takes it back.
+        if self.ui.sort().is_some() { return self.end_sort(false); }
+        if b == Button::Left { self.ui.pressed = (x, y); }
         let last = std::mem::take(&mut self.ui.presses);
         let free = self.dialog.is_none() && self.large.is_none();
         if free && b == Button::Back { return self.back(); }
@@ -325,6 +337,8 @@ impl App {
     }
 
     fn up_at(&mut self, x: f32, y: f32, w: &mut Window, clicks: u32) {
+        // Its last way may not have been drawn yet.
+        if let Held::Sort(s) = &mut self.ui.held { s.at = (x, y); self.sort_along(); return self.end_sort(true); }
         match std::mem::take(&mut self.ui.held) {
             Held::On(k) => if let Some(a) = self.ui.hit(x, y).filter(|e| e.key == k).and_then(|e| e.action.clone()) {
                 // The columns have moved on after the first click of two, and something else is there now.
@@ -352,7 +366,18 @@ impl App {
 
     fn motion(&mut self, x: f32, y: f32, w: &mut Window) {
         self.ui.at = Some((x, y));
+        let (a, b) = self.ui.pressed;
+        if let Held::On(k) = &self.ui.held && let Some(i) = k.strip_prefix(PLACE).and_then(|i| i.parse::<usize>().ok()) && (x - a).hypot(y - b) > 6.0 {
+            let r = self.ui.tree.find(&|e| e.key == *k).map(|e| e.rect);
+            let v = self.shown_places();
+            if let (Some(r), Some(p)) = (r, v.get(i)) {
+                self.ui.held = Held::Sort(Sort { id: places::ids(&v)[i].clone(), place: p.clone(), grab: b - r[1], at: (x, y), to: None, tick: Instant::now() });
+                self.ui.hot.clear();
+                return w.redraw();
+            }
+        }
         match self.ui.held {
+            Held::Sort(ref mut s) => { s.at = (x, y); w.redraw(); }
             Held::File(ref p, a, b, _) if (x - a).hypot(y - b) > 6.0 => {
                 let p = p.clone();
                 self.ui.held = Held::None;
@@ -431,6 +456,68 @@ impl App {
         w.redraw();
     }
 
+    /// Where the first place is, hidden or not by what's scrolled.
+    fn first_place(&self) -> Option<f32> { self.ui.tree.find(&|e| e.key.strip_prefix(PLACE) == Some("0")).map(|e| e.rect[1]) }
+    /// Lets go of a place that's dragged: it stays where there's room for it now, or goes back. All of them get there from where they're seen.
+    fn end_sort(&mut self, stay: bool) {
+        if self.ui.sort().is_none() { return; }
+        let Held::Sort(s) = std::mem::take(&mut self.ui.held) else { return };
+        let Some(first) = self.first_place() else { return };
+        const H: f32 = view::PLACE_H;
+        let slots = |v: &[Place]| places::ids(v).into_iter().enumerate().map(|(i, id)| (id, i as f32 * H)).collect::<Vec<_>>();
+        let seen: HashMap<places::Id, f32> = slots(&self.shown_places()).into_iter().map(|(id, y)| { let y = if id == s.id { s.top() - first } else { y + self.ui.slides.get(&id).map_or(0.0, |o| o.0) }; (id, y) }).collect();
+        if let Some(to) = s.to.filter(|_| stay) { self.move_place(&s.id, to); }
+        self.ui.slides = slots(&self.shown_places()).into_iter().filter_map(|(id, y)| { let by = seen.get(&id)? - y; (by != 0.0).then(|| (id, (by, by.abs().max(H) / SLIDE))) }).collect();
+        self.ui.slid = Some(Instant::now());
+    }
+    /// Works out where the place being dragged would go, has the others make room, and scrolls the sidebar when it's held at its
+    /// edge. True while anything moves.
+    fn sort_along(&mut self) -> bool {
+        if self.ui.sort().is_none() && self.ui.slides.is_empty() { return false; }
+        let ids = places::ids(&self.shown_places());
+        // It went away, or something is in front now.
+        if self.ui.sort().is_some_and(|s| !ids.contains(&s.id)) || self.dialog.is_some() || self.menu.is_some() || self.large.is_some() { self.end_sort(false); }
+        let scrolls = self.aim_sort(&ids);
+        // At one speed: slowing down would end in hops of single pixels.
+        let dt = self.ui.slid.replace(Instant::now()).map_or(0.0, |t| t.elapsed().as_secs_f32().min(0.025));
+        let aim = self.ui.sort().and_then(|s| Some((ids.iter().position(|i| *i == s.id)?, s.to?)));
+        let mut new = HashMap::new();
+        for (i, id) in ids.into_iter().enumerate() {
+            let to = match aim { Some((from, to)) if i > from && i < to => -view::PLACE_H, Some((from, to)) if i >= to && i < from => view::PLACE_H, _ => 0.0 };
+            let (at, speed) = self.ui.slides.get(&id).copied().unwrap_or((0.0, view::PLACE_H / SLIDE));
+            let at = at + (to - at).clamp(-speed * dt, speed * dt);
+            if at != 0.0 || to != 0.0 { new.insert(id, (at, speed, at != to)); }
+        }
+        let moves = new.values().any(|v| v.2);
+        self.ui.slides = new.into_iter().map(|(k, v)| (k, (v.0, v.1))).collect();
+        if self.ui.slides.is_empty() { self.ui.slid = None; }
+        moves || scrolls
+    }
+    /// Where it would go, and whether the sidebar scrolls.
+    fn aim_sort(&mut self, ids: &[places::Id]) -> bool {
+        let Some(s) = self.ui.sort() else { return false };
+        let (Some((r, at, content)), Some(first)) = (self.ui.tree.find(&|e| e.key == "side").map(|e| (e.rect, e.scroll.unwrap_or(0.0), e.content)), self.first_place()) else { return false };
+        const EDGE: f32 = 40.0;
+        const H: f32 = view::PLACE_H;
+        let ((x, y), dt) = (s.at, s.tick.elapsed().as_secs_f32().clamp(0.003, 0.02));
+        let across = x >= r[0] && x < r[0] + r[2];
+        let pull = if across { (y - (r[1] + r[3] - EDGE)).clamp(0.0, EDGE) - (r[1] + EDGE - y).clamp(0.0, EDGE) } else { 0.0 };
+        // No further than the end of the section, where it can still be let go of.
+        let most = (first + at + H * ids.len() as f32 + 10.0 - r[1] - r[3]).min(content - r[3]).max(at);
+        let now = (at + pull * 14.0 * dt).clamp(0.0, most);
+        let first = first + at - now;
+        // Near the section counts too.
+        let within = across && y >= r[1] && y < r[1] + r[3] && y > first - H / 2.0 && y < first + H * (ids.len() as f32 + 0.5);
+        let from = ids.iter().position(|i| *i == s.id).unwrap_or(0);
+        // Where most of it is. It takes a few points more to turn back, so that nothing flickers on the border.
+        let before = |off: f32| { let n = ((s.top() + off - first) / H).round().clamp(0.0, ids.len() as f32 - 1.0) as usize; if n > from { n + 1 } else { n } };
+        let to = within.then(|| s.to.filter(|t| [-4.0, 4.0].iter().any(|o| before(*o) == *t)).unwrap_or(before(0.0)));
+        let Held::Sort(s) = &mut self.ui.held else { return false };
+        (s.to, s.tick) = (to, Instant::now());
+        if now != at { self.ui.scrolls.insert("side".into(), now); }
+        now != at
+    }
+
     /// Follows what opened and closed over the window. True while some of it is still appearing or going.
     fn fade(&mut self) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -487,7 +574,7 @@ impl Program for App {
             Event::Motion(x, y) => return self.motion(x, y, w),
             Event::Scroll { dy, wheel, end, .. } => return self.wheel(dy, wheel, end, w),
             Event::DragOver(x, y) => return self.over(x, y, w),
-            Event::Leave => { self.ui.at = None; self.ui.hot.clear(); w.set_cursor(Cursor::Default); }
+            Event::Leave => { self.end_sort(false); self.ui.at = None; self.ui.hot.clear(); w.set_cursor(Cursor::Default); }
             Event::Mods(m) => self.shift = m.shift,
             Event::Released => { if self.put_off.take() { w.redraw(); } return; }
             Event::Focus(_) => {}
@@ -496,6 +583,7 @@ impl Program for App {
             Event::Up { .. } => return,
             Event::Key(k) => {
                 if !w.is_repeat() { self.ui.spent = false; } else if self.ui.spent || k == Key::Escape { return; }
+                if self.ui.sort().is_some() && k == Key::Escape { self.end_sort(false); return w.redraw(); }
                 let front = self.front();
                 if self.focused().is_none_or(|f| !self.edit_key(f, &k, w)) { keys::on_key(self, &k, w); }
                 if self.front() != front { self.ui.spent = true; self.let_go(); }
@@ -534,6 +622,7 @@ impl Program for App {
         self.held = w.is_held();
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
         if self.glide() { w.redraw(); }
+        if self.sort_along() { w.redraw_briefly(); }
         if self.fade() { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         let mut tree = view::view(self, p, pw, ph);

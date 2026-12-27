@@ -321,6 +321,8 @@ pub struct App {
     waker: Waker,
     pub watcher: watch::Watcher,
     theme_watch: [Option<i32>; 2],
+    /// Our own settings, where another window may put the places in another order.
+    own_watch: Option<i32>,
 }
 
 type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
@@ -378,6 +380,8 @@ impl App {
         let (w, t) = (waker.clone(), tx.clone());
         let watcher = watch::Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
         let config = bowu_core::config_dir();
+        std::fs::create_dir_all(config.join("bowu")).ok();
+        let own_watch = watcher.add(&config.join("bowu"));
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         decoders[0].prepare();
@@ -387,7 +391,7 @@ impl App {
             places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch,
+            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch,
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
@@ -517,7 +521,7 @@ impl App {
 
     /// Two tabs on the same folder share one watch, and so may the preview.
     pub fn unwatch(&self, wd: Option<i32>) {
-        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
+        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.own_watch != Some(wd) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
     }
 
     pub fn go(&mut self, loc: Loc) {
@@ -1243,6 +1247,21 @@ impl App {
         [("位置", "folder-symbolic", places), ("设备", "drive-harddisk-symbolic", devices), ("网络", "network-workgroup-symbolic", net)]
     }
 
+    /// Those of the first section that aren't hidden.
+    pub fn shown_places(&self) -> Vec<Place> { let [(_, _, v), ..] = self.sections(); v.into_iter().filter(|p| !self.prefs.hide.contains(&p.key())).collect() }
+    /// Puts one of them before the one that's at `to` now, or at the end.
+    pub fn move_place(&mut self, what: &places::Id, to: usize) {
+        let ids = places::ids(&self.shown_places());
+        let Some(from) = ids.iter().position(|i| i == what) else { return };
+        if to == from || to == from + 1 { return; }
+        // The hidden ones count too, so by number they'd be others.
+        let all = places::ids(&self.places);
+        let id = |i: usize| { let (k, n) = ids.get(i)?; all.iter().filter(|a| a.0 == *k).nth(*n) };
+        let r = places::move_place(&self.special, what, to.checked_sub(1).and_then(id), id(to));
+        self.places = places::places(&self.special);
+        if let Err(e) = r { self.fail("移动失败", e.to_string()); }
+    }
+
     pub fn show_place(&mut self, key: &str) {
         let h = &mut self.prefs.hide;
         if h.iter().any(|k| k == key) { h.retain(|k| k != key); } else { h.push(key.into()); }
@@ -1707,6 +1726,7 @@ impl App {
                 t.rest = t.asked.map(|a| Instant::now() + a.elapsed() * 9);
             }
             Msg::Changed(wd) => {
+                if self.own_watch == Some(wd) { self.places = places::places(&self.special); }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
@@ -2211,6 +2231,34 @@ pub mod tests {
     fn stick(d: &Path, mounted: bool) -> Place {
         let m = d.join("stick");
         Place { label: "stick".into(), icon: "", target: if mounted { Target::Dir(m.clone()) } else { Target::Device("/dev/no-such1".into()) }, eject: mounted.then(|| "/dev/no-such1".into()), drive: Some(drives::Drive { device: "/dev/no-such".into(), mounts: if mounted { vec![m, d.join("other")] } else { vec![] } }) }
+    }
+    #[test]
+    fn places_move_past_hidden_ones() {
+        let (mut s, _) = app("sorting", "a");
+        let f = places::bookmarks_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        std::fs::write(&f, "file:///m1\nfile:///m2\nfile:///m3\n").unwrap();
+        s.places = places::places(&s.special);
+        s.prefs.hide = vec!["computer:///".into(), "recent:///".into(), "file:///m2".into()];
+        let says = |v: Vec<Place>| v.iter().map(|p| p.label.clone()).skip_while(|l| l != "计算机").filter(|l| !l.starts_with("bowu")).collect::<Vec<_>>().join(" ");
+        assert_eq!(says(s.places.clone()), "计算机 最近访问 回收站 m1 m2 m3");
+        let id = |s: &App, l: &str| { let v = s.shown_places(); let i = v.iter().position(|p| p.label == l).unwrap(); (places::ids(&v)[i].clone(), i) };
+        // Where it is, on either side, nothing is written.
+        let (trash, at) = id(&s, "回收站");
+        for to in [at, at + 1] { s.move_place(&trash, to); }
+        assert!(!bowu_core::config_dir().join("bowu/places").exists());
+        // To the end: home, trash, m1 and m3 are to be seen.
+        s.move_place(&trash, at + 3);
+        assert_eq!(says(s.places.clone()), "计算机 最近访问 m1 m2 m3 回收站");
+        let (m3, i) = id(&s, "m3");
+        s.move_place(&m3, i - 1);
+        assert_eq!((says(s.places.clone()), std::fs::read_to_string(&f).unwrap().as_str()), ("计算机 m3 最近访问 m1 m2 回收站".into(), "file:///m3\nfile:///m1\nfile:///m2\n"));
+        // It can't be written: a word about it, and all as it was.
+        std::fs::set_permissions(&f, std::os::unix::fs::PermissionsExt::from_mode(0o400)).unwrap();
+        s.move_place(&m3, i + 1);
+        assert!(matches!(s.dialog, Some(Dialog::Message(..))) && says(s.places.clone()) == "计算机 m3 最近访问 m1 m2 回收站");
+        std::fs::remove_file(&f).unwrap();
+        std::fs::remove_file(bowu_core::config_dir().join("bowu/places")).unwrap();
     }
     #[test]
     fn menus_of_places() {

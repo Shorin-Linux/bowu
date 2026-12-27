@@ -76,7 +76,19 @@ pub fn special_dirs() -> Vec<(PathBuf, &'static str, &'static str)> {
 
 pub fn bookmarks_file() -> PathBuf { crate::config_dir().join("gtk-3.0/bookmarks") }
 
+/// How the user mixed the bookmarks with the rest, once they have. Bookmarks among themselves are in the order of their own file.
+fn order_file() -> PathBuf { crate::config_dir().join("bowu/places") }
+
 pub fn places(special: &[(PathBuf, &'static str, &'static str)]) -> Vec<Place> {
+    let v = plain(special, &std::fs::read_to_string(bookmarks_file()).unwrap_or_default());
+    arrange(v, &std::fs::read_to_string(order_file()).unwrap_or_default()).into_iter().map(|p| p.0).collect()
+}
+
+/// A place, and for a bookmark the line it's on.
+type Lined = (Place, Option<usize>);
+
+/// Without an order of the user's.
+fn plain(special: &[(PathBuf, &'static str, &'static str)], bookmarks: &str) -> Vec<Lined> {
     let home = crate::home();
     let mut v = vec![place("计算机", "computer-symbolic", Target::Remote("computer:///".into())), place(home.file_name().unwrap_or_default().to_string_lossy(), "user-home-symbolic", Target::Dir(home.clone()))];
     if let Some((p, _, icon)) = special.iter().find(|d| d.1 == "user-desktop").filter(|d| d.0.is_dir()) {
@@ -84,57 +96,140 @@ pub fn places(special: &[(PathBuf, &'static str, &'static str)]) -> Vec<Place> {
     }
     v.push(place("最近访问", "document-open-recent-symbolic", Target::Recent));
     v.push(place("回收站", "user-trash-symbolic", Target::Trash));
-    for l in std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines() {
+    let mut v: Vec<Lined> = v.into_iter().map(|p| (p, None)).collect();
+    for (n, l) in bookmarks.lines().enumerate() {
         let (uri, label) = l.split_once(' ').map_or((l, None), |(u, n)| (u, Some(n)));
         if uri.is_empty() { continue; }
-        match crate::from_uri(uri) {
+        v.push((match crate::from_uri(uri) {
             Some(p) => {
                 let label = label.map_or_else(|| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(), str::to_owned);
                 let icon = special.iter().find(|d| d.0 == p).map_or("folder-symbolic", |d| d.2);
-                v.push(place(label, icon, Target::Dir(p)));
+                place(label, icon, Target::Dir(p))
             }
-            None => v.push(place(label.map_or_else(|| crate::remote::address(uri).uri, str::to_owned), "folder-remote-symbolic", Target::Remote(uri.into()))),
-        }
+            None => place(label.map_or_else(|| crate::remote::address(uri).uri, str::to_owned), "folder-remote-symbolic", Target::Remote(uri.into())),
+        }, Some(n)));
     }
     v
 }
+
+/// What the order calls it. A folder can be a bookmark besides being there anyway.
+fn name(p: &Lined) -> String { format!("{}{}", if p.1.is_none() { "*" } else { "" }, p.0.key()) }
+
+/// Puts them in the saved order. What it doesn't know goes after what it would be after without one.
+fn arrange(v: Vec<Lined>, saved: &str) -> Vec<Lined> {
+    if saved.trim().is_empty() { return v; }
+    let mut slots: Vec<(&str, bool)> = saved.lines().map(|l| (l, false)).collect();
+    // Bookmarks keep the order of their file, which others may have changed, and share the places they had.
+    let (mut own, mut known, mut new) = (vec![], std::collections::VecDeque::new(), vec![]);
+    for p in v.iter().cloned() {
+        let n = name(&p);
+        let slot = slots.iter_mut().find(|s| s.0 == n && !s.1).map(|s| s.1 = true);
+        if slot.is_none() { new.push(p); } else if p.1.is_none() { own.push((n, p)); } else { known.push_back(p); }
+    }
+    let mut out: Vec<Lined> = slots.into_iter().filter(|s| s.1).filter_map(|(s, _)| if s.starts_with('*') { own.iter().find(|o| o.0 == s).map(|o| o.1.clone()) } else { known.pop_front() }).collect();
+    for p in new {
+        let at = v.iter().position(|q| *q == p).unwrap_or(0);
+        let like = |q: &&Lined| q.1.is_some() == p.1.is_some();
+        let before = v[..at].iter().rev().filter(like).find_map(|q| out.iter().position(|o| o == q)).map(|i| i + 1);
+        let after = || v[at + 1..].iter().filter(like).find_map(|q| out.iter().position(|o| o == q));
+        let i = before.or_else(after).unwrap_or(out.len());
+        out.insert(i, p);
+    }
+    out
+}
+
+/// Tells places apart: what `key` says, and which one with that it is.
+pub type Id = (String, usize);
+pub fn ids<'a>(v: impl IntoIterator<Item = &'a Place>) -> Vec<Id> {
+    let mut out: Vec<Id> = vec![];
+    for p in v { let k = p.key(); let n = out.iter().filter(|i| i.0 == k).count(); out.push((k, n)); }
+    out
+}
+
+/// Moves a place to right behind another, or else to right before one. Does nothing if they've gone.
+pub fn move_place(special: &[(PathBuf, &'static str, &'static str)], what: &Id, behind: Option<&Id>, before: Option<&Id>) -> std::io::Result<()> {
+    // Another program may have changed them since they were shown.
+    let text = std::fs::read_to_string(bookmarks_file()).unwrap_or_default();
+    let v = arrange(plain(special, &text), &std::fs::read_to_string(order_file()).unwrap_or_default());
+    let Some((new, order)) = moved(v, &text, what, behind, before) else { return Ok(()) };
+    if let Some(s) = new { write_bookmarks(&s)?; }
+    let f = order_file();
+    if order.is_empty() { return match std::fs::remove_file(f) { Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e), _ => Ok(()) }; }
+    std::fs::create_dir_all(f.parent().unwrap())?;
+    replace(&f, &order)
+}
+
+/// The bookmarks if they change, and the order to save. That's empty when it's the one there is without.
+fn moved(mut v: Vec<Lined>, bookmarks: &str, what: &Id, behind: Option<&Id>, before: Option<&Id>) -> Option<(Option<String>, String)> {
+    let all = ids(v.iter().map(|p| &p.0));
+    let at = |i: &Id| all.iter().position(|a| a == i);
+    let from = at(what)?;
+    let to = behind.and_then(at).map(|i| i + 1).or_else(|| before.and_then(at))?;
+    let p = v.remove(from);
+    let to = if to > from { to - 1 } else { to };
+    let line = p.1;
+    v.insert(to, p);
+    let new = line.and_then(|n| {
+        let (up, down) = (v[..to].iter().rev().find_map(|p| p.1), v[to + 1..].iter().find_map(|p| p.1));
+        // Only this line moves. Whatever else is in there stays as it is.
+        if up.is_none_or(|u| u < n) && down.is_none_or(|d| d > n) { return None; }
+        let mut lines: Vec<&str> = bookmarks.lines().collect();
+        let l = lines.remove(n);
+        let i = up.map(|u| u + 1).or(down)?;
+        lines.insert(if i > n { i - 1 } else { i }, l);
+        Some(lines.into_iter().flat_map(|l| [l, "\n"]).collect())
+    });
+    let own: Vec<String> = v.iter().take_while(|p| p.1.is_none()).map(name).collect();
+    let usual = v[own.len()..].iter().all(|p| p.1.is_some()) && own.iter().map(|n| rank(n)).is_sorted();
+    Some((new, if usual { String::new() } else { v.iter().flat_map(|p| [name(p), "\n".into()]).collect() }))
+}
+/// Where the ones that aren't bookmarks are without an order.
+fn rank(name: &str) -> usize { match name { "*computer:///" => 0, "*recent:///" => 3, "*trash:///" => 4, n if *n == format!("*{}", crate::to_uri(&crate::home())) => 1, _ => 2 } }
+
+/// Writes a file so that it's never seen half done. What's there and may not be written stays.
+fn replace(f: &Path, s: &str) -> std::io::Result<()> {
+    // A link stays one.
+    let f = f.canonicalize().unwrap_or_else(|_| f.to_owned());
+    let mode = match std::fs::OpenOptions::new().write(true).open(&f) { Ok(o) => Some(o.metadata()?.permissions()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e) };
+    let part = f.with_file_name(format!(".{}.{}", f.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
+    let made = std::fs::write(&part, s).and_then(|()| mode.map_or(Ok(()), |m| std::fs::set_permissions(&part, m))).and_then(|()| std::fs::rename(&part, &f));
+    if made.is_err() { std::fs::remove_file(&part).ok(); }
+    // Where only the file itself may be written.
+    if made.is_err() && f.exists() { return std::fs::write(&f, s); }
+    made
+}
+fn write_bookmarks(s: &str) -> std::io::Result<()> { replace(&bookmarks_file(), s) }
 
 /// Whether this bookmark is for `uri`, which has no password. Another program may have put one in the bookmark.
 fn is_for(line: &str, uri: &str) -> bool { line.split(' ').next().is_some_and(|u| u == uri || u.contains('@') && crate::remote::address(u).uri == uri) }
 
 pub fn add_bookmark(p: &Path) -> std::io::Result<()> {
-    let file = bookmarks_file();
-    let mut s = std::fs::read_to_string(&file).unwrap_or_default();
+    let mut s = match std::fs::read_to_string(bookmarks_file()) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), r => r? };
     let uri = crate::to_uri(p);
     if s.lines().any(|l| is_for(l, &uri)) { return Ok(()); }
     if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
     s.push_str(&uri);
     s.push('\n');
-    std::fs::write(file, s)
+    write_bookmarks(&s)
 }
 
 pub fn remove_bookmark(uri: &str) -> std::io::Result<()> {
-    let file = bookmarks_file();
-    let s = std::fs::read_to_string(&file)?;
+    let s = std::fs::read_to_string(bookmarks_file())?;
     let kept: String = s.lines().filter(|l| !is_for(l, uri)).flat_map(|l| [l, "\n"]).collect();
-    std::fs::write(file, kept)
+    write_bookmarks(&kept)
 }
 
 pub fn is_bookmark(uri: &str) -> bool { std::fs::read_to_string(bookmarks_file()).unwrap_or_default().lines().any(|l| is_for(l, uri)) }
 
 /// Rewrites the bookmarks as whole lines, so labels and unknown entries survive.
 fn edit_bookmarks(uri: &str, f: impl FnOnce(&mut Vec<String>, usize)) -> std::io::Result<()> {
-    let file = bookmarks_file();
-    let mut v: Vec<String> = std::fs::read_to_string(&file)?.lines().map(str::to_owned).collect();
+    let mut v: Vec<String> = std::fs::read_to_string(bookmarks_file())?.lines().map(str::to_owned).collect();
     if let Some(i) = v.iter().position(|l| is_for(l, uri)) { f(&mut v, i); }
-    std::fs::write(file, v.iter().flat_map(|l| [l.as_str(), "\n"]).collect::<String>())
+    write_bookmarks(&v.iter().flat_map(|l| [l.as_str(), "\n"]).collect::<String>())
 }
 pub fn rename_bookmark(uri: &str, label: &str) -> std::io::Result<()> {
     let label = label.replace('\n', " ");
     edit_bookmarks(uri, |v, i| v[i] = if label.trim().is_empty() { uri.to_owned() } else { format!("{uri} {}", label.trim()) })
-}
-pub fn move_bookmark(uri: &str, down: bool) -> std::io::Result<()> {
-    edit_bookmarks(uri, |v, i| { let j = if down { i + 1 } else { i.wrapping_sub(1) }; if j < v.len() { v.swap(i, j); } })
 }
 
 /// Files other programs opened lately, newest first.
@@ -206,6 +301,73 @@ mod tests {
     fn recent_files_newest_first() {
         let s = r#"<xbel><bookmark href="file:///a%20b" added="1" modified="2026-01-01T00:00:00Z"><info/></bookmark><bookmark href="https://x/" modified="2027"></bookmark><bookmark href="file:///c&amp;d" modified="2026-02-01T00:00:00Z">"#;
         assert_eq!(parse_recent(s), [Path::new("/c&d"), Path::new("/a b")]);
+    }
+    /// The places as short names, bookmarks in small letters.
+    fn seen(v: &[Lined]) -> String { v.iter().map(|(p, n)| match (n, &p.target) { (Some(_), Target::Dir(d)) => d.display().to_string().replace('/', ""), (Some(_), _) => "net".into(), (_, Target::Remote(_)) => "PC".into(), (_, Target::Dir(_)) => "HOME".into(), (_, Target::Recent) => "RECENT".into(), _ => "TRASH".into() }).collect::<Vec<_>>().join(" ") }
+    /// Moves the one at `from` to before the one at `to`, as if by hand. The files after that.
+    fn shift(marks: &str, order: &str, from: usize, to: usize) -> (String, String, String) {
+        let v = arrange(plain(&[], marks), order);
+        let i = ids(v.iter().map(|p| &p.0));
+        let (new, order) = moved(v, marks, &i[from], to.checked_sub(1).map(|t| &i[t]), i.get(to)).unwrap();
+        let marks = new.unwrap_or_else(|| marks.into());
+        (seen(&arrange(plain(&[], &marks), &order)), marks, order)
+    }
+    #[test]
+    fn places_go_where_theyre_put() {
+        let m = "file:///a\nfile:///b B b\n\nsmb://bob:pw@h/s N\nfile:///c\n";
+        assert_eq!(seen(&plain(&[], m)), "PC HOME RECENT TRASH a b net c");
+        // Bookmarks among themselves need no order of ours, and only the one line moves.
+        let (s, marks, order) = shift(m, "", 7, 5);
+        assert_eq!((&*s, &*marks, &*order), ("PC HOME RECENT TRASH a c b net", "file:///a\nfile:///c\nfile:///b B b\n\nsmb://bob:pw@h/s N\n", ""));
+        let (s, marks, order) = shift(m, "", 3, 8);
+        assert_eq!((&*s, &*marks), ("PC HOME RECENT a b net c TRASH", m));
+        assert!(!order.contains("pw"));
+        // First to last and back.
+        let (s, marks, order) = shift(m, &order, 0, 8);
+        assert_eq!((&*s, &*marks), ("HOME RECENT a b net c TRASH PC", m));
+        let (s, marks, order) = shift(&marks, &order, 7, 0);
+        assert_eq!((&*s, &*marks), ("PC HOME RECENT a b net c TRASH", m));
+        let (s, marks, order) = shift(&marks, &order, 7, 3);
+        assert_eq!((&*s, &*marks, &*order), ("PC HOME RECENT TRASH a b net c", m, ""));
+        let (s, marks, order) = shift(m, "", 7, 0);
+        assert_eq!((&*s, &*marks), ("c PC HOME RECENT TRASH a b net", "file:///c\nfile:///a\nfile:///b B b\n\nsmb://bob:pw@h/s N\n"));
+        assert_eq!(shift(&marks, &order, 0, 8).0, "PC HOME RECENT TRASH a b net c");
+        // Twice the same, and home as a bookmark too.
+        let twice = format!("file:///a\n{}\nfile:///a x\n", crate::to_uri(&crate::home()));
+        assert_eq!(shift(&twice, "", 6, 4).1, format!("file:///a x\nfile:///a\n{}\n", crate::to_uri(&crate::home())));
+        // Gone meanwhile.
+        assert!(moved(plain(&[], m), m, &("file:///x".into(), 0), Some(&("trash:///".into(), 0)), None).is_none());
+    }
+    #[test]
+    fn a_saved_order_puts_up_with_changes() {
+        let home = crate::to_uri(&crate::home());
+        let order = format!("*{home}\nfile:///a\n*trash:///\nfile:///b\nfile:///gone\n*recent:///\nnonsense\n");
+        let with = |m: &str| seen(&arrange(plain(&[], m), &order));
+        // This computer isn't in it, and has nothing to go behind.
+        assert_eq!(with("file:///a\nfile:///b\n"), "PC HOME a TRASH b RECENT");
+        // Another program put them in another order, added some and took some away.
+        assert_eq!(with("file:///b\nfile:///a\n"), "PC HOME b TRASH a RECENT");
+        assert_eq!(with("file:///new\nfile:///a\nfile:///b\nfile:///end\n"), "PC HOME new a TRASH b end RECENT");
+        assert_eq!(with("file:///b\n"), "PC HOME TRASH b RECENT");
+        assert_eq!(with(""), "PC HOME TRASH RECENT");
+        assert_eq!(with("file:///x\n"), "PC HOME TRASH RECENT x");
+    }
+    #[test]
+    fn a_file_is_replaced_with_care() {
+        use std::os::unix::fs::PermissionsExt;
+        let d = tempfile::tempdir().unwrap();
+        let (f, l) = (d.path().join("real/f"), d.path().join("link"));
+        std::fs::create_dir(d.path().join("real")).unwrap();
+        std::fs::write(&f, "old").unwrap();
+        std::os::unix::fs::symlink(&f, &l).unwrap();
+        let mode = |m| std::fs::set_permissions(&f, std::fs::Permissions::from_mode(m)).unwrap();
+        mode(0o600);
+        replace(&l, "new").unwrap();
+        assert!(l.is_symlink() && std::fs::read_to_string(&f).unwrap() == "new" && f.metadata().unwrap().permissions().mode() & 0o777 == 0o600);
+        mode(0o400);
+        assert!(replace(&l, "no").is_err() && std::fs::read_to_string(&f).unwrap() == "new");
+        assert_eq!(std::fs::read_dir(d.path().join("real")).unwrap().count(), 1);
+        replace(&d.path().join("first"), "x").unwrap();
     }
     #[test]
     fn labels_come_back_from_lsblk() {

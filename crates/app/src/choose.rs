@@ -70,7 +70,7 @@ impl App {
         let Some(k) = &self.choose else { return true };
         match c {
             Cmd::Open | Cmd::ShowIn | Cmd::Rename | Cmd::NewDir | Cmd::Properties | Cmd::DirProperties | Cmd::Reload | Cmd::Hidden | Cmd::View(_) | Cmd::Shortcuts | Cmd::About | Cmd::Sort(_) | Cmd::Reverse | Cmd::Zoom(_)
-                | Cmd::Bookmark(_) | Cmd::Unbookmark(_) | Cmd::MoveBookmark(..) | Cmd::NameBookmark(..) | Cmd::Place(_, Goes::Here | Goes::Stay) | Cmd::PlaceProperties(_) | Cmd::Tool(bowu_core::actions::Tool::CopyPath) | Cmd::Filter(_) | Cmd::Option(..) => true,
+                | Cmd::Bookmark(_) | Cmd::Unbookmark(_) | Cmd::NameBookmark(..) | Cmd::Place(_, Goes::Here | Goes::Stay) | Cmd::PlaceProperties(_) | Cmd::Tool(bowu_core::actions::Tool::CopyPath) | Cmd::Filter(_) | Cmd::Option(..) => true,
             Cmd::SelectAll | Cmd::Invert | Cmd::SelectBy => k.multiple(),
             _ => false,
         }
