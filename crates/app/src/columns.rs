@@ -589,7 +589,7 @@ pub struct Lit { pub cursor: bool, /** Whether the cursor alone makes it the one
 pub fn line(l: &Look, key: String, act: Option<Act>, pic: El, name: String, dim: bool, side: Option<String>, lit: Lit) -> El {
     let fill = if lit.drop || lit.cursor && !lit.loose { l.selected } else if lit.mark { a(l.accent, 0.13) } else if lit.way { a(l.text, 0.11) } else { [0; 4] };
     let mut e = row().key(key.clone()).grow(1.0).h_full().pl(10.0).pr(10.0).gap(9.0).center_y().radius(8.0).fill(fill)
-        .child(pic).child(text(name.clone(), l.size, if dim { l.dim } else if lit.mark { l.accent } else { l.text }).grow(1.0).cut(Cut::Middle)).children(side.map(|t| l.s(t)));
+        .child(pic).child(text(name.clone(), l.size, if dim { l.dim } else if lit.mark { l.mark } else { l.text }).grow(1.0).cut(Cut::Middle)).children(side.map(|t| l.s(t)));
     if lit.cursor { e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).ring(a(l.accent, 0.55), 1.0)); }
     if lit.mark { e = e.child(el().pin(Some(0.0), Some(5.0), None, Some(5.0)).w(3.0).radius(1.5).fill(l.accent)); }
     if fill[3] == 0 { e = e.hover(l.hover); }
@@ -620,14 +620,14 @@ fn strip(s: &App, l: &Look, which: Strip) -> Option<El> {
 
 /// The three columns in their one card, around the middle one.
 pub fn card(s: &App, l: &Look, middle: El) -> El {
-    let line = || col().w(LINE).h_full().py(12.0).child(el().w(LINE).grow(1.0).fill(a(l.border, 0.55)));
+    let line = || col().w(LINE).h_full().py(12.0).child(el().w(LINE).grow(1.0).fill(l.rule(0.55)));
     let mut r = row().key("card").w_full().h_full().fill(l.view).radius(14.0).on_press(Act::Around);
     // Made first, as its previews are wanted before those of the folder above.
     let right = s.ui.pane.map(|p| right(s, l, p));
     if let Some(e) = left(s, l) { r = r.child(e).child(line()); }
     r = r.child(middle.w(s.ui.area[2]).h_full());
     if let Some(e) = right { r = r.child(line()).child(e); }
-    r.child(corners(l))
+    r.child(corners(l)).children(l.edge())
 }
 
 fn left(s: &App, l: &Look) -> Option<El> {

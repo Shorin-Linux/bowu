@@ -395,7 +395,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
         }
     };
     let fact = |(k, t): (&str, String)| row().w_full().h(fact_line(l)).gap(10.0).center_y().child(l.s(k)).child(text(t, l.small, a(l.text, 0.85)).grow(1.0).cut(Cut::Middle));
-    all.child(body).child(row().w_full().h(1.0).px(EDGE).child(el().grow(1.0).h(1.0).fill(a(l.border, 0.6))))
+    all.child(body).child(row().w_full().h(1.0).px(EDGE).child(el().grow(1.0).h(1.0).fill(l.rule(0.6))))
         .child(col().w_full().px(EDGE).pt(10.0).child(text(e.name.clone(), l.size, l.text).bold().w_full().cut(Cut::Wrap(3)).line(name_line(l)).pb(6.0)).children(facts(v).into_iter().map(fact)))
 }
 

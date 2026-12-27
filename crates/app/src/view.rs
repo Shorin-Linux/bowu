@@ -36,14 +36,18 @@ pub fn a(c: Color, k: f32) -> Color { [c[0], c[1], c[2], (c[3] as f32 * k).round
 
 /// The user's GTK look, ready to draw with.
 #[derive(Clone, Copy)]
-pub struct Look { pub chrome: Color, pub view: Color, pub text: Color, pub dim: Color, pub accent: Color, accent_text: Color, pub menu: Color, pub border: Color, pub selected: Color, pub hover: Color, pub field: Color, pub size: f32, pub small: f32 }
+pub struct Look { pub chrome: Color, pub view: Color, pub text: Color, pub dim: Color, pub accent: Color, accent_text: Color, pub menu: Color, pub border: Color, pub selected: Color, pub hover: Color, pub field: Color, /** What is lit on the chrome. */ pub on: Color, /** The name of a marked file. */ pub mark: Color, pub airy: bool, pub size: f32, pub small: f32 }
 
 pub fn look(s: &App) -> Look {
     let t = &s.theme;
     let (text, accent) = (c(t.text), c(t.accent));
-    Look { chrome: c(t.chrome), view: c(t.view), text, dim: a(text, 0.6), accent, accent_text: c(t.accent_text), menu: c(t.menu), border: c(t.border), selected: c(t.selected), hover: a(text, 0.07), field: a(text, 0.1), size: t.font_size, small: t.font_size * 0.9 }
+    Look { chrome: c(t.chrome), view: c(t.view), text, dim: a(text, 0.6), accent, accent_text: c(t.accent_text), menu: c(t.menu), border: c(t.border), selected: c(t.selected), hover: a(text, if t.airy { 0.05 } else { 0.07 }), field: a(text, if t.airy { 0.06 } else { 0.1 }), on: a(accent, if t.airy { 0.14 } else { 0.2 }), mark: if t.airy { std::array::from_fn(|i| ((accent[i] as u32 * 3 + text[i] as u32) / 4) as u8) } else { accent }, airy: t.airy, size: t.font_size, small: t.font_size * 0.9 }
 }
 impl Look {
+    /// A line between things. The light look's border is faint enough as it is.
+    pub fn rule(&self, k: f32) -> Color { a(self.border, if self.airy { 1.0 } else { k }) }
+    /// A hairline around the card, where it's nearly as light as what's around it. Over what's in the card, so nothing covers it.
+    pub fn edge(&self) -> Option<El> { self.airy.then(|| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(14.0).border(self.border)) }
     pub fn t(&self, s: impl Into<String>) -> El { text(s, self.size, self.text) }
     pub fn s(&self, s: impl Into<String>) -> El { text(s, self.small, self.dim) }
 }
@@ -124,7 +128,7 @@ fn toolbar(s: &App, l: &Look) -> El {
     if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
     // Greyed out where it can't be, but still lit if it comes back later.
     let can = s.prefs.view != View::Columns && s.ui.roomy;
-    let e = row().key("preview-side").label("预览").size(34.0, 34.0).center().radius(10.0).fill(if s.prefs.preview { a(l.accent, 0.2) } else { NONE })
+    let e = row().key("preview-side").label("预览").size(34.0, 34.0).center().radius(10.0).fill(if s.prefs.preview { l.on } else { NONE })
         .child(picture(s.icon(&["sidebar-show-right-symbolic", "view-right-pane-symbolic", "view-right-close-symbolic", "view-dual-symbolic"], 16.0), 16.0, if can { l.text } else { a(l.text, 0.35) }));
     bar.child(if can { e.hover(l.hover).on_press(Act::Preview) } else { e })
 }
@@ -142,7 +146,7 @@ fn sidebar(s: &App, l: &Look) -> El {
 fn place(s: &App, l: &Look, p: Place, key: String) -> El {
     let here = match (&p.target, &s.tab().loc) { (Target::Dir(a), Loc::Dir(b)) => a == b, (Target::Trash, Loc::Trash) | (Target::Recent, Loc::Recent) => true, (Target::Remote(a), Loc::Net(b)) => bowu_core::remote::address(a).uri == *b, _ => false };
     let drop = matches!(&p.target, Target::Dir(d) if s.drop_on.as_ref() == Some(d) && s.dir().as_ref() != Some(d));
-    let mut r = row().key(key.clone()).h(34.0).grow(1.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if drop { l.selected } else if here { a(l.accent, 0.2) } else { NONE })
+    let mut r = row().key(key.clone()).h(34.0).grow(1.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if drop { l.selected } else if here { l.on } else { NONE })
         .child(glyph(s, p.icon, 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
     if !here { r = r.hover(l.hover); }
     if let (Some(d), Target::Dir(m)) = (&p.eject, &p.target) { r = r.child(row().key(format!("eject-{key}")).label("卸载").size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(d.clone(), m.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
@@ -411,7 +415,7 @@ fn pane(s: &App, l: &Look) -> Option<El> {
     if s.columns() { return None; }
     let n = s.tab().selected.len();
     let e = if n > 1 { preview::hint(l, [w, h], Some(&format!("已选 {n} 项")), &s.ui.many) } else if n == 0 { preview::hint(l, [w, h], None, "") } else { preview::draw(s, l, [w, h]) };
-    Some(row().w(w + PAD).h_full().child(e.fill(l.view).radius(14.0).on_press(Act::Around)))
+    Some(row().w(w + PAD).h_full().child(e.fill(l.view).radius(14.0).on_press(Act::Around).children(l.edge())))
 }
 
 /// How many lines a name takes, up to three. Folders with thousands of files get a generous guess,
@@ -458,6 +462,7 @@ fn files(s: &App, l: &Look) -> El {
     card = card.child(area).children(columns::find(s, l));
     // Rows reach the card's corners, so what's outside its curve is painted over.
     if s.prefs.view == View::List { card = card.child(columns::corners(l)); }
+    if !s.columns() { card = card.children(l.edge()); }
     if s.drop_on.is_some() && s.drop_on == s.dir() { let d = if s.columns() { 3.0 } else { 0.0 }; card = card.child(el().pin(Some(d), Some(d), Some(d), Some(d)).radius(14.0 - d).ring(a(l.accent, 0.6), 2.0)); }
     if let Some(e) = &t.error { card = card.child(note(l, &shut(e))); }
     else if t.shown.is_empty() && !t.loading { card = card.child(note(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if s.choose.as_ref().is_some_and(|c| t.entries.iter().any(|e| !c.shows(e))) { "没有这种类型的文件" } else if t.loc == Loc::Recent { "没有最近访问的文件" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现其他电脑" } else { EMPTY })); }
@@ -582,7 +587,7 @@ fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open
             if on { e.hover(a(l.text, 0.1)).press(a(l.accent, 0.35)).on_press(Act::Item(top, i)) } else { e.on_press(Act::Nothing) }
         };
         match it {
-            Item::Line => col().h(LINE).w_full().center_y().child(el().h(1.0).w_full().fill(a(l.border, 0.6))),
+            Item::Line => col().h(LINE).w_full().center_y().child(el().h(1.0).w_full().fill(l.rule(0.6))),
             Item::Do { label, icon, hint, cmd, on } => {
                 let (label, icon, hint): (&str, &str, &str) = if s.shift && matches!(cmd, menu::Cmd::Trash) { ("永久删除…", "edit-delete-symbolic", if hint.is_empty() { "" } else { "Shift+Delete" }) } else { (label, icon, hint) };
                 base(label, icon, *on).child(l.s(hint))
@@ -596,6 +601,8 @@ fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open
 
 fn check(s: &App, l: &Look, key: String, label: &str, on: bool, act: Act) -> El {
     let mark = row().size(20.0, 20.0).center().radius(6.0).fill(if on { l.accent } else { l.field });
+    // Its ground alone is too faint on white.
+    let mark = if l.airy && !on { mark.border(a(l.text, 0.3)) } else { mark };
     row().key(key).label(label).gap(10.0).center_y().on_press(act).child(if on { mark.child(glyph(s, "object-select-symbolic", 14.0, l.accent_text)) } else { mark }).child(l.t(label))
 }
 
@@ -641,7 +648,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 let same = old == *n;
                 row().w_full().gap(8.0).child(l.s(old).w(196.0).cut(Cut::Middle)).child(text(n.clone(), l.small, if same { l.dim } else { l.text }).grow(1.0).cut(Cut::Middle))
             }));
-            (format!("重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, "查找（留空为整个名称）"), field(with, 1, "替换为"), para("{n}：序号\n{name}：原名称，仅查找留空时可用".into()), v], ok("重命名"))
+            (format!("重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, "查找（留空为整个名称，扩展名不变）"), field(with, 1, "替换为"), para("{n}：序号\n{name}：原名称，仅查找留空时可用".into()), v], ok("重命名"))
         }
         Dialog::Delete(v) => (format!("永久删除{}？", names(v)), elsewhere(v, red).into_iter().chain([para("删除后无法恢复".into())]).collect(), vec![cancel(), danger("永久删除")]),
         Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text), ok("移到回收站")),
@@ -683,10 +690,12 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             (if at.is_some() { "编辑动作" } else { "添加动作" }.into(), v, ok("保存"))
         }
         Dialog::EmptyTrash => ("清空回收站？".into(), vec![para(if s.tab().loc == Loc::Trash { format!("{} 项，删除后无法恢复", s.trash_count()) } else { "删除后无法恢复".into() })], vec![cancel(), danger("清空")]),
-        Dialog::Conflict { sources, names, .. } => {
-            let (title, mut body) = if let [n] = &names[..] { (format!("“{n}”已存在"), vec![]) } else {
+        Dialog::Conflict { sources, dir, names, .. } => {
+            // Named only when it isn't the one on screen.
+            let away = (s.dir().as_ref() != Some(dir)).then(|| Loc::Dir(dir.clone()).title());
+            let (title, mut body) = if let [n] = &names[..] { (away.map_or_else(|| format!("“{n}”已存在"), |d| format!("“{d}”里已有“{n}”")), vec![]) } else {
                 let more = if names.len() > 5 { format!("\n还有 {} 项", names.len() - 5) } else { String::new() };
-                (format!("{} 项已存在", names.len()), vec![para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
+                (away.map_or_else(|| format!("{} 项已存在", names.len()), |d| format!("“{d}”里已有 {} 项", names.len())), vec![para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
             };
             body.push(para("替换：原有的移到回收站\n都保留：自动加编号".into()));
             let mut b = vec![cancel()];
@@ -722,7 +731,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), bowu_core::human_size))); }
                 v.extend([line("修改时间", when(e)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
                 if s.tab().loc != Loc::Trash {
-                    v.push(el().h(1.0).w_full().fill(a(l.border, 0.6)));
+                    v.push(el().h(1.0).w_full().fill(l.rule(0.6)));
                     for (who, shift) in [("所有者", 6), ("群组", 3), ("其他人", 0)] {
                         let now = [0, 4, 6].iter().position(|b| e.mode >> shift & 6 == *b);
                         let r = row().h(32.0).padding(3.0).gap(2.0).radius(10.0).fill(l.field).children(["不能访问", "只读", "可读写"].into_iter().enumerate().map(|(i, t)| {
@@ -738,7 +747,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             ("属性".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
         }
         Dialog::Shortcuts => {
-            let cap = |k: &str| row().h(24.0).px(7.0).center().radius(6.0).fill(l.field).border(a(l.border, 0.7)).child(text(k, l.small * 0.92, l.text));
+            let cap = |k: &str| row().h(24.0).px(7.0).center().radius(6.0).fill(l.field).border(l.rule(0.7)).child(text(k, l.small * 0.92, l.text));
             let keys = |parts: &[&str]| row().gap(4.0).center_y().children(parts.iter().map(|k| cap(k)));
             let item = |desc: &str, parts: &[&str]| row().w_full().h(28.0).gap(10.0).center_y()
                 .child(text(desc, l.small, a(l.text, 0.88)).grow(1.0).cut(Cut::End))
@@ -797,10 +806,10 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
 
             let grid = row().w_full().gap(28.0)
                 .child(left_col)
-                .child(el().w(1.0).h_full().fill(a(l.border, 0.45)))
+                .child(el().w(1.0).h_full().fill(l.rule(0.45)))
                 .child(right_col);
             let half = |rows: &[(&str, &[&str])]| col().grow(1.0).children(rows.iter().map(|(d, k)| item(d, k)));
-            let grid = col().w_full().gap(16.0).child(grid).child(el().h(1.0).w_full().fill(a(l.border, 0.45)))
+            let grid = col().w_full().gap(16.0).child(grid).child(el().h(1.0).w_full().fill(l.rule(0.45)))
                 .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("分栏视图").bold()))
                     .child(row().w_full().gap(28.0).child(half(&[
                         ("下移 / 上移", &["j", "k"]), ("上一级", &["h"]), ("打开", &["l", "o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动预览", &["J", "K"]),
