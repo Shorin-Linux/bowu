@@ -135,7 +135,7 @@ impl App {
 
     fn can_write(&mut self, d: &Path) -> bool {
         let ok = bowu_core::actions::writable(d);
-        if !ok { self.dialog = Some(Dialog::Message("不能保存到这里".into(), format!("没有权限写入“{}”。", Loc::Dir(d.into()).title()))); }
+        if !ok { self.dialog = Some(Dialog::Message("不能保存到这里".into(), format!("没有权限写入“{}”", Loc::Dir(d.into()).title()))); }
         ok
     }
 
@@ -145,7 +145,7 @@ impl App {
         // A folder's name leads into it.
         if to.is_dir() { return self.go(Loc::Dir(to)); }
         let (Some(d), Some(_), false) = (to.parent().map(Path::to_owned), to.file_name(), name.ends_with('/')) else { return };
-        if !d.is_dir() { self.dialog = Some(Dialog::Message("找不到这个文件夹".into(), d.display().to_string())); return; }
+        if !d.is_dir() { self.dialog = Some(Dialog::Message("文件夹不存在".into(), d.display().to_string())); return; }
         if to.symlink_metadata().is_ok() { self.dialog = Some(Dialog::Overwrite(to)); return; }
         if self.can_write(&d) { self.settle(vec![to], &d); }
     }

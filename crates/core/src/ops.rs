@@ -111,7 +111,7 @@ pub fn rename(from: &Path, name: &str) -> io::Result<PathBuf> {
     valid_name(name)?;
     let to = from.with_file_name(name);
     if to == from { return Ok(to); }
-    rename_new(from, &to).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("“{name}”已经存在")) } else { e })?;
+    rename_new(from, &to).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("“{name}”已存在")) } else { e })?;
     Ok(to)
 }
 
@@ -228,7 +228,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, ours: i
     if kind == Kind::Move && same_dir { return Ok(None); }
     if m.is_dir() && kind != Kind::Link {
         let (src, dst) = (from.canonicalize()?, dir.canonicalize()?);
-        if dst.starts_with(&src) { return Err(io::Error::other("不能把文件夹放进它自己里面")); }
+        if dst.starts_with(&src) { return Err(io::Error::other("不能把文件夹放进自身")); }
     }
     let target = dir.join(name);
     if !same_dir && exists(&target) {
@@ -243,7 +243,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, ours: i
                 if from.canonicalize()?.starts_with(target.canonicalize().unwrap_or_else(|_| target.clone())) {
                     return Err(io::Error::other("要替换的文件夹里包含正在操作的文件"));
                 }
-                replaced.push(crate::trash::delete(&target).map_err(|e| io::Error::other(format!("旧文件移不进回收站，没有替换：{e}")))?);
+                replaced.push(crate::trash::delete(&target).map_err(|e| io::Error::other(format!("旧文件无法移到回收站，未替换：{e}")))?);
             }
         }
     }
@@ -258,7 +258,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, p: &Progress, ours: i
                 // Removes just what was copied, so a file added meanwhile stays, and its folder with it.
                 for c in copied {
                     let r = if c.symlink_metadata()?.is_dir() { fs::remove_dir(&c) } else { fs::remove_file(&c) };
-                    r.map_err(|e| io::Error::new(e.kind(), format!("已经复制过去，但原文件删不掉：{}：{e}", c.display())))?;
+                    r.map_err(|e| io::Error::new(e.kind(), format!("已复制，但无法删除原文件：{}：{e}", c.display())))?;
                 }
                 Ok(Some(to))
             }

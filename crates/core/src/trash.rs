@@ -57,7 +57,7 @@ fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf]) -> io::Result<TrashIte
     if home.starts_with(&p) || p.starts_with(&home) { return Err(io::Error::other("这个位置不能移到回收站")); }
     let top = |p: &Path| mounts.iter().find(|m| p.starts_with(m)).cloned();
     let t = top(&p);
-    if t.as_deref() == Some(&p) { return Err(io::Error::other("这是一个磁盘的挂载位置，不能移到回收站")); }
+    if t.as_deref() == Some(&p) { return Err(io::Error::other("磁盘的挂载位置不能移到回收站")); }
     if let Some(t) = t.filter(|t| Some(t) != top(&home).as_ref()) {
         let own = on_disk(&t).into_iter().next().map(Ok).unwrap_or_else(|| {
             let d = t.join(format!(".Trash-{}", rustix::process::getuid().as_raw()));
@@ -130,7 +130,7 @@ pub fn restore(i: &TrashItem) -> io::Result<()> {
     let from = i.file().ok_or(io::ErrorKind::NotFound)?;
     from.symlink_metadata()?;
     if let Some(d) = i.original.parent() { fs::create_dir_all(d)?; }
-    ops::move_new(&from, &i.original).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("原来的位置已经有同名文件：{}", i.original.display())) } else { e })?;
+    ops::move_new(&from, &i.original).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("原位置已有同名文件：{}", i.original.display())) } else { e })?;
     fs::remove_file(&i.info)
 }
 

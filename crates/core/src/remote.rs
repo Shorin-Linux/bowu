@@ -83,7 +83,7 @@ pub fn open(uri: &str, login: Option<(&str, &str)>) -> Result<Opened, Failed> {
     if let Some(p) = local(uri) { return Ok(Opened::Dir(p)); }
     ensure(uri, login)?;
     if lists_only(uri) { return Ok(Opened::Listing(uri.into())); }
-    local(uri).map(Opened::Dir).ok_or_else(|| Failed::Other("连接成功，但没有得到本机路径。请确认安装了 gvfs。".into()))
+    local(uri).map(Opened::Dir).ok_or_else(|| Failed::Other("已连接，但没有本机路径，可能未安装 gvfs".into()))
 }
 
 /// gvfs reports "already mounted" in its own language, so ask whether the place answers instead.
@@ -121,13 +121,13 @@ fn mount(mut c: Command, login: Option<(&str, &str)>) -> Result<(), Failed> {
     let o = child.wait_with_output().map_err(other)?;
     let e = String::from_utf8_lossy(&o.stderr).trim().to_owned();
     if o.status.success() { Ok(()) }
-    else if o.status.code() == Some(124) { Err(Failed::Other("等了 30 秒没有回应".into())) }
+    else if o.status.code() == Some(124) { Err(Failed::Other("30 秒无响应".into())) }
     else { Err(Failed::Other(e)) }
 }
 
 /// What gvfs lists at `uri`. Each entry's path is the address it opens.
 pub fn list(uri: &str) -> Result<Vec<Entry>, String> {
-    if !uri.starts_with("network:") && !uri.starts_with("computer:") { ensure(uri, None).map_err(|e| match e { Failed::Other(e) => e, Failed::Password(_) => "需要重新登录，请从侧栏或路径栏打开".into() })?; }
+    if !uri.starts_with("network:") && !uri.starts_with("computer:") { ensure(uri, None).map_err(|e| match e { Failed::Other(e) => e, Failed::Password(_) => "需要重新登录".into() })?; }
     Ok(parse_list(&out(&["list", "-l", "-a", "standard::display-name,standard::target-uri", uri])?))
 }
 

@@ -126,7 +126,7 @@ impl Undo {
                 let mut done = vec![];
                 for (from, to) in v.into_iter().rev() {
                     let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
-                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已经存在，没有移回去", from.display())); continue; }
+                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已存在，未移回", from.display())); continue; }
                     if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
                     else {
                         let r = ops::transfer(Kind::Move, std::slice::from_ref(&to), dir, Conflict::KeepBoth, p);
@@ -710,7 +710,7 @@ impl App {
         let Some(mut v) = self.menu.as_ref().and_then(|m| m.on.clone()) else { return true };
         let (ground, listed) = (v.is_empty(), matches!(self.tab().loc, Loc::Net(_)));
         v.retain(|e| listed || remote::is_remote(&e.path) || e.path.symlink_metadata().is_ok());
-        if v.is_empty() && !ground { self.menu = None; self.note("文件已经不在了"); return false; }
+        if v.is_empty() && !ground { self.menu = None; self.note("文件不存在"); return false; }
         (self.aim, self.beside) = (Some(v), self.menu.as_ref().is_some_and(|m| m.beside));
         true
     }
@@ -760,7 +760,7 @@ impl App {
     }
 
     /// Whether only a part of the folder is there yet, so "all" would mean something else.
-    fn unread(&mut self) -> bool { let r = self.tab().partial; if r { self.note("还在读取，请稍等"); } else { self.tab_mut().visual = None; } r }
+    fn unread(&mut self) -> bool { let r = self.tab().partial; if r { self.note("正在读取…"); } else { self.tab_mut().visual = None; } r }
     pub fn select_all(&mut self) { if self.unread() { return; } if self.choose.as_ref().is_some_and(|c| !c.multiple()) { return; } let all = self.shown().map(|e| e.path.clone()).collect(); self.tab_mut().selected = all; self.keep_usable(); }
     /// Drops what the program asking can't have.
     pub fn keep_usable(&mut self) {
@@ -831,7 +831,7 @@ impl App {
         let remote::Address { uri, user, password, sound } = remote::address(&uri);
         let login = login.or_else(|| Some((user.unwrap_or_default(), password?)));
         self.spawn(move || {
-            let r = if sound { remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) } else { Err(Failed::Other("地址里有换行之类的控制字符".into())) };
+            let r = if sound { remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) } else { Err(Failed::Other("地址包含控制字符".into())) };
             Some(Msg::Opened(id, uri, r.map(|o| match o { Opened::Dir(p) => Loc::Dir(p), Opened::Listing(u) => Loc::Net(u) }), to))
         });
     }
@@ -858,7 +858,7 @@ impl App {
             self.go(Loc::Dir(p));
         } else if p.is_file() && self.choose.is_some() { self.point_at(&[p]); }
         else if p.is_file() { self.check("打不开文件", apps::open(&[p])); self.show_path(); }
-        else { self.fail("找不到这个位置", s); }
+        else { self.fail("位置不存在", s); }
     }
 
     pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
@@ -895,7 +895,7 @@ impl App {
             Read::Link(dir) => self.link_uris(&text(data), dir),
             Read::Text => return Some(text(data)),
             Read::Image(dir, ending) => {
-                let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "剪贴板里的图片读不出来，请重新复制一次。"); return None };
+                let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "无法读取剪贴板里的图片"); return None };
                 let name = format!("图片_{}.{ending}", bowu_core::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
                 match ops::save_new(&dir, &name, &d) {
                     Ok(p) => { self.did(Undo::Made(vec![p.clone()])); self.reveal_own(vec![p]); self.again(); }
@@ -1127,7 +1127,7 @@ impl App {
         let v = if self.columns() { columns::tops(self.chosen()) } else { self.chosen() };
         // They'd get the same place in the archive, and one would be lost.
         let mut names = HashSet::new();
-        if let Some(e) = v.iter().find(|e| !names.insert(e.path.file_name())) { let n = e.name.clone(); return self.fail("不能打成一个压缩包", format!("不同目录里都有“{n}”，放在一起会少掉一个。请先改名，或者分开压缩。")); }
+        if let Some(e) = v.iter().find(|e| !names.insert(e.path.file_name())) { let n = e.name.clone(); return self.fail("无法压缩", format!("不同文件夹里有同名的“{n}”")); }
         let (Some(first), Some(dir)) = (v.first(), self.place_for()) else { return };
         self.place = Some(dir.clone());
         let name = if v.len() > 1 { Loc::Dir(dir).title() } else if first.is_dir { first.name.clone() } else { first.path.file_stem().unwrap_or_default().to_string_lossy().into_owned() };
@@ -1157,7 +1157,7 @@ impl App {
                 self.report(r);
             }
             Tool::Png => self.convert("正在转换图片", actions::to_png),
-            Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读不出多媒体信息".into(), e) })); },
+            Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读取多媒体信息失败".into(), e) })); },
             Tool::Own => { let (id, _) = self.job("正在更改所有者"); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
             Tool::CopyPath | Tool::Compress | Tool::Gif => {}
         }
@@ -1303,7 +1303,7 @@ impl App {
             Dialog::NameBookmark(u, e) => { let r = places::rename_bookmark(&u, &e.text).map_err(|e| e.to_string()); self.report(r); return; }
             Dialog::EditAction { at, mut action, fields, .. } => {
                 let [name, command, patterns, range, submenu] = std::array::from_fn(|i| fields[i].text.trim().to_owned());
-                if name.is_empty() || command.is_empty() { self.dialog = Some(Dialog::EditAction { at, action, fields, error: "名称和命令都要填。" }); return; }
+                if name.is_empty() || command.is_empty() { self.dialog = Some(Dialog::EditAction { at, action, fields, error: "名称和命令不能为空" }); return; }
                 (action.name, action.command, action.patterns, action.range, action.submenu) = (name, command, patterns, range, submenu);
                 match at.and_then(|i| self.custom.get_mut(i)) { Some(a) => *a = action, None => self.custom.push(action) }
                 self.dialog = Some(Dialog::Actions);
@@ -1384,10 +1384,10 @@ impl App {
         let Some(Dialog::Properties { entries, .. }) = &mut self.dialog else { return };
         let [e] = &mut entries[..] else { return };
         let mode = change(e.mode);
-        match actions::set_mode(&e.path, mode) { Ok(()) => e.mode = mode, Err(x) => self.fail("改不了权限", x.to_string()) }
+        match actions::set_mode(&e.path, mode) { Ok(()) => e.mode = mode, Err(x) => self.fail("更改权限失败", x.to_string()) }
     }
 
-    pub fn save_actions(&mut self) { if let Err(e) = custom::save(&self.custom) { self.fail("自定义动作没有保存", e.to_string()); } }
+    pub fn save_actions(&mut self) { if let Err(e) = custom::save(&self.custom) { self.fail("自定义动作保存失败", e.to_string()); } }
     pub fn edit_action(&mut self, at: Option<usize>) {
         let a = at.and_then(|i| self.custom.get(i).cloned()).unwrap_or_else(|| custom::Action { patterns: "*".into(), types: [true; 6], ..Default::default() });
         let mut fields = [&a.name, &a.command, &a.patterns, &a.range, &a.submenu].map(|s| TextEdit::new(&s));
@@ -1407,8 +1407,8 @@ impl App {
     pub fn set_prefs(&mut self, f: impl FnOnce(&mut Prefs)) { f(&mut self.prefs); self.prefs.save(); self.arrange_all(); }
     /// Shows or hides the preview beside the files, where there can be one.
     pub fn toggle_preview(&mut self) {
-        if self.prefs.view == View::Columns { return self.note("分栏视图里已经有预览"); }
-        if !self.ui.roomy { return self.note("窗口太窄，放不下预览"); }
+        if self.prefs.view == View::Columns { return; }
+        if !self.ui.roomy { return self.note("窗口太窄"); }
         self.prefs.preview = !self.prefs.preview;
         self.prefs.save();
         // The files move over, and the one being looked at should stay in sight.
@@ -1598,7 +1598,7 @@ impl App {
             let more = errors.len().saturating_sub(8);
             let mut s = errors.into_iter().take(8).collect::<Vec<_>>().join("\n");
             if more > 0 { s.push_str(&format!("\n还有 {more} 个错误")); }
-            self.fail("有些文件没有处理成功", s);
+            self.fail("部分文件处理失败", s);
         }
     }
 

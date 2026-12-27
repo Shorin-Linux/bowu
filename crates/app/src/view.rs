@@ -76,7 +76,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     for which in [Strip::Above, Strip::Under] { let (at, on) = (s.strip(which).map(|r| r.0), s.ui.on_strip(which)); let b = &mut s.ui.side[(which == Strip::Under) as usize]; match at { Some(at) => b.update(at, on), None => b.off() } }
     look_at_chosen(s, p);
     let s = &*s;
-    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c), None => status(s, &l) }));
+    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l)).child(main);
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
@@ -108,9 +108,9 @@ fn toolbar(s: &App, l: &Look) -> El {
         .child(button(s, l, "back", "go-previous-symbolic", "后退", !t.back.is_empty(), Act::Back))
         .child(button(s, l, "forward", "go-next-symbolic", "前进", !t.forward.is_empty(), Act::Forward))
         .child(button(s, l, "up", "go-up-symbolic", "上一级", up, Act::Up))
-        .child(button(s, l, "home", "go-home-symbolic", "主目录", true, Act::Home))
+        .child(button(s, l, "home", "go-home-symbolic", "主文件夹", true, Act::Home))
         .child(el().w(4.0)).child(path);
-    if let Some(q) = &t.search { bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, q, Field::Search, "在这个文件夹里搜索"))); }
+    if let Some(q) = &t.search { bar = bar.child(el().w(4.0)).child(row().h(38.0).w(240.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, q, Field::Search, "搜索"))); }
     bar = bar.child(button(s, l, "find", "edit-find-symbolic", "搜索", true, Act::Find));
     if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
     // Greyed out where it can't be, but still lit if it comes back later.
@@ -152,40 +152,59 @@ fn tabs(s: &App, l: &Look) -> El {
 fn status_text(s: &App) -> String {
     let t = s.tab();
     let sel: Vec<&Entry> = if t.selected.is_empty() { vec![] } else { s.shown().filter(|e| t.selected.contains(&e.path)).collect() };
-    let all: Vec<&Entry> = if sel.is_empty() { s.shown().collect() } else { sel };
-    let dirs = all.iter().filter(|e| e.is_dir).count();
-    let (files, size) = (all.len() - dirs, all.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
+    let (dirs, size) = (sel.iter().any(|e| e.is_dir), sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
     // Counting over the network would take ages.
-    let local = t.loc.real() && !all.iter().any(|e| bowu_core::remote::is_remote(&e.path));
+    let local = t.loc.real() && !sel.iter().any(|e| bowu_core::remote::is_remote(&e.path));
     let mut p = vec![];
     if let Some(n) = s.said() { p.push(n.to_owned()); }
-    if let ([e], false) = (&all[..], t.selected.is_empty()) {
+    if let [e] = &sel[..] {
         p.push(format!("“{}”", e.name));
         if !e.is_dir { p.push(bowu_core::human_size(size)); }
         else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", bowu_core::human_size(b)))); }
         p.push(describe(e.mime).into());
-    } else {
-        if !t.selected.is_empty() { p.push("已选中".into()); }
-        if dirs > 0 { p.push(format!("{dirs} 个文件夹")); }
-        if files > 0 { p.push(format!("{files} 个文件：{}", bowu_core::human_size(size))); }
-        if !t.selected.is_empty() && dirs > 0 && local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| format!("共 {}", bowu_core::human_size(b + size)))); }
-        if all.is_empty() { p.push(if t.loading { "正在读取…" } else { "没有文件" }.into()); }
+    } else if sel.is_empty() { p.extend(counts(s)); } else {
+        p.push(format!("已选 {} 项", sel.len()));
+        if !dirs { p.push(bowu_core::human_size(size)); }
+        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| bowu_core::human_size(b + size))); }
     }
-    if let Some(n) = t.free { p.push(format!("可用空间：{}", bowu_core::human_size(n))); }
+    if let Some(n) = t.free { p.push(format!("可用 {}", bowu_core::human_size(n))); }
     p.join("  |  ")
+}
+/// What's in the folder. Nothing if it's empty, as that's said in its place.
+pub fn counts(s: &App) -> Vec<String> {
+    let t = s.tab();
+    if t.shown.is_empty() { return if t.loading { vec!["正在读取…".into()] } else { vec![] }; }
+    let dirs = s.shown().filter(|e| e.is_dir).count();
+    let files = t.shown.len() - dirs;
+    [(dirs, format!("{dirs} 个文件夹")), (files, format!("{files} 个文件：{}", bowu_core::human_size(s.shown().filter(|e| !e.is_dir).map(|e| e.size).sum())))].into_iter().filter(|c| c.0 > 0).map(|c| c.1).collect()
 }
 
 // Choosing for another program
 
-const FOOT: f32 = 58.0;
+const FOOT: f32 = 54.0;
 const ASK: f32 = 36.0;
 /// How many of its questions fit beside each other.
 const ASKS: usize = 3;
 
-/// How high everything below the files is.
-fn foot(s: &App) -> f32 {
+fn asks(w: f32) -> usize { ((w / 300.0) as usize).clamp(1, ASKS) }
+
+/// How high everything below the files is, in a window this wide.
+fn foot(s: &App, w: f32) -> f32 {
     let Some(c) = &s.choose else { return 30.0 };
-    FOOT + if c.saves() { 48.0 } else { 0.0 } + c.request.choices.len().div_ceil(ASKS) as f32 * ASK
+    FOOT + if fit_foot(s, c, w).0 { FOOT - PAD } else { 0.0 } + match c.request.choices.len() { 0 => 0.0, n => PAD + n.div_ceil(asks(w)) as f32 * ASK }
+}
+/// About as wide as a button with this on it is.
+fn wide(s: &App, t: &str) -> f32 { (t.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f32>() * s.theme.font_size + 40.0).ceil() }
+const MAIN: f32 = 180.0;
+fn fit_foot(s: &App, c: &Choose, w: f32) -> (bool, f32, f32) {
+    let left = w - SIDE - PAD - wide(s, "取消") - wide(s, &c.accept()).min(MAIN) - PAD * 2.0;
+    share(left, c.saves(), !c.folders() && !c.request.filters.is_empty())
+}
+/// Shares out what the buttons leave: whether the name needs a row of its own, how wide the type menu is, and what's left for text.
+fn share(left: f32, saves: bool, types: bool) -> (bool, f32, f32) {
+    let menu = if types { (left - PAD - if saves { 260.0 } else { 200.0 }).clamp(96.0, 190.0) } else { 0.0 };
+    let rest = left - if types { menu + PAD } else { 0.0 };
+    if saves && rest < 150.0 { (true, left.max(96.0), 0.0) } else { (false, menu, rest) }
 }
 
 pub fn filter_name(f: &Filter) -> String {
@@ -193,36 +212,39 @@ pub fn filter_name(f: &Filter) -> String {
     f.rules.iter().map(|r| match r { Rule::Glob(s) | Rule::Mime(s) => s.as_str() }).collect::<Vec<_>>().join("、")
 }
 
+/// What's going on, whatever is chosen.
+fn news(s: &App) -> Option<String> {
+    s.jobs.first().map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| "正在读取…".into()))
+}
+/// What the main button would take.
 fn picked_text(s: &App, c: &Choose) -> String {
-    if let Some(j) = s.jobs.first() { return format!("{}…", j.label); }
-    if let Some(n) = s.said() { return n.into(); }
+    if c.saves() { return String::new(); }
+    if let Some(n) = news(s) { return n; }
     let t = s.tab();
-    if t.visual.is_some() { return format!("可视模式  |  已选 {} 项", t.selected.len()); }
+    let one = |e: &Entry| if e.is_dir { e.name.clone() } else { format!("{}  |  {}", e.name, bowu_core::human_size(e.size)) };
+    if t.visual.is_some() { return format!("可视  |  已选 {} 项", t.selected.len()); }
     // The cursor may do as the choice there, and then it's named.
-    if s.columns() && t.selected.is_empty() && let [e] = &s.chosen()[..] { return if e.is_dir { format!("“{}”", e.name) } else { format!("“{}”，{}", e.name, bowu_core::human_size(e.size)) }; }
+    if s.columns() && t.selected.is_empty() && let [e] = &s.chosen()[..] { return one(e); }
     let mut picked = s.shown().filter(|e| t.selected.contains(&e.path));
     match (picked.next(), t.selected.len()) {
-        (Some(e), 1) if e.is_dir => format!("“{}”", e.name),
-        (Some(e), 1) => format!("“{}”，{}", e.name, bowu_core::human_size(e.size)),
-        (Some(_), n) => format!("已选中 {n} 项"),
-        _ if t.loading => "正在读取…".into(),
-        _ if c.folders() => match &t.loc { Loc::Dir(_) => format!("当前文件夹“{}”", t.loc.title()), _ => String::new() },
-        _ => { let dirs = s.shown().filter(|e| e.is_dir).count(); format!("{dirs} 个文件夹，{} 个文件", t.shown.len() - dirs) }
+        (Some(e), 1) => one(e),
+        (Some(_), n) => format!("已选 {n} 项"),
+        // The folder that's open is what it takes then.
+        _ if c.folders() && matches!(t.loc, Loc::Dir(_)) => t.loc.title(),
+        _ => String::new(),
     }
 }
 
-fn footer(s: &App, l: &Look, c: &Choose) -> El {
+fn footer(s: &App, l: &Look, c: &Choose, w: f32) -> El {
     let r = &c.request;
+    let (two, menu, room) = fit_foot(s, c, w);
     let drop = |key: String, label: String, act: Act| row().key(key).label(label.clone()).h(34.0).pl(12.0).pr(8.0).gap(6.0).center_y().radius(10.0).fill(l.field).hover(l.hover).on_press(act)
         .child(l.t(label).grow(1.0).cut(Cut::End)).child(glyph(s, "pan-up-symbolic", 12.0, l.dim));
-    let mut v = col().w_full().h(foot(s)).pr(PAD);
-    if c.saves() {
-        v = v.child(row().w_full().h(48.0).pt(8.0).pl(4.0).gap(10.0).center_y().child(l.t("名称"))
-            .child(row().h(38.0).grow(1.0).px(12.0).center_y().radius(12.0).fill(l.field).border(if c.name.focused { a(l.accent, 0.5) } else { NONE }).child(input(l, &c.name, Field::Name, "文件名"))));
-    }
-    for (n, some) in r.choices.chunks(ASKS).enumerate() {
+    let mut v = col().w_full().h(foot(s, w)).pr(PAD).pt(if r.choices.is_empty() { 0.0 } else { PAD });
+    let asks = asks(w);
+    for (n, some) in r.choices.chunks(asks).enumerate() {
         v = v.child(row().w_full().h(ASK).pl(4.0).gap(16.0).center_y().children(some.iter().enumerate().map(|(i, q)| {
-            let i = n * ASKS + i;
+            let i = n * asks + i;
             if q.options.is_empty() { return check(s, l, format!("choice-{i}"), &q.label, q.value == "true", Act::Flip(i)); }
             let now = q.options.iter().find(|o| o.0 == q.value).map_or("", |o| &o.1);
             row().gap(8.0).center_y().child(l.t(q.label.clone())).child(drop(format!("choice-{i}"), now.into(), Act::Options(i)).h(30.0).w(150.0))
@@ -230,11 +252,20 @@ fn footer(s: &App, l: &Look, c: &Choose) -> El {
     }
     let on = s.ready();
     let label = c.accept();
-    let main = row().key("accept").label(label.clone()).h(36.0).px(20.0).center().radius(10.0).fill(if on { l.accent } else { l.field }).child(text(label, l.size, if on { l.accent_text } else { a(l.text, 0.4) }));
-    let mut b = row().w_full().h(FOOT).pl(4.0).gap(8.0).center_y()
-        .child(col().grow(1.0).child(l.t(c.title()).bold().cut(Cut::End)).child(l.s(s.ui.status.clone().unwrap_or_default()).cut(Cut::Middle)));
-    if let Some(f) = r.filters.get(r.filter).filter(|_| !c.folders()) { b = b.child(drop("filters".into(), filter_name(f), Act::Filters).h(36.0).w(190.0)); }
-    v.child(b.child(row().key("leave").label("取消").h(36.0).px(20.0).center().radius(10.0).fill(l.field).hover(l.hover).on_press(Act::Leave).child(l.t("取消")))
+    let said = text(label.clone(), l.size, if on { l.accent_text } else { a(l.text, 0.4) });
+    let own = wide(s, &label);
+    let main = row().key("accept").label(label).h(38.0).px(12.0).w(own.min(MAIN)).center().radius(12.0).fill(if on { l.accent } else { l.field }).child(if own > MAIN { said.grow(1.0).cut(Cut::End) } else { said });
+    let name = || row().h(38.0).grow(1.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, &c.name, Field::Name, "文件名"));
+    let line = || row().w_full().h(FOOT).gap(PAD).center_y();
+    if two { v = v.child(line().h(FOOT - PAD).pt(PAD).child(name())); }
+    let types = r.filters.get(r.filter).filter(|_| !c.folders());
+    let mut b = line();
+    if c.saves() && !two { b = b.child(name()); }
+    else if !two || types.is_none() { b = b.child(l.s(if room < 60.0 { String::new() } else { s.ui.status.clone().unwrap_or_default() }).pl(12.0).grow(1.0).cut(Cut::Middle)); }
+    if let Some(f) = types { let e = drop("filters".into(), filter_name(f), Act::Filters).h(38.0).radius(12.0); b = b.child(if two { e.grow(1.0) } else { e.w(menu) }); }
+    // With no room for it in the row, it's over the files for as long as it lasts.
+    if let Some(n) = news(s).filter(|_| c.saves() || room < 60.0) { v = v.child(row().key("news").pin(Some(8.0), Some(-38.0), None, None).h(30.0).px(12.0).center().radius(10.0).fill(l.menu).border(l.border).child(text(n, l.small, l.text))); }
+    v.child(b.child(row().key("leave").label("取消").h(38.0).w(wide(s, "取消")).center().radius(12.0).fill(l.field).hover(l.hover).on_press(Act::Leave).child(l.t("取消")))
         .child(if on { main.hover(a(l.view, 0.15)).on_press(Act::Accept) } else { main }))
 }
 
@@ -300,13 +331,13 @@ fn lay_files(s: &mut App, p: &mut Painter, w: f32, h: f32) {
     let top = up + if list && !columns { LIST_ROW } else { 0.0 };
     let side = pane_width(w);
     s.ui.roomy = side.is_some();
-    let high = (h - up - foot(s)).max(0.0);
+    let high = (h - up - foot(s, w)).max(0.0);
     let (left, mid, right) = columns::widths(w - SIDE - PAD);
     let side = if columns { right } else { side.filter(|_| s.prefs.preview) };
     s.ui.pane = side.map(|n| [w - PAD - n, up, n, high]);
     s.ui.left = left.map(|n| [SIDE, up, n, high]);
     let area = if columns { [SIDE + columns::before(left), up, mid, (high - if s.tab().find.is_some() { columns::FIND } else { 0.0 }).max(0.0)] }
-        else { [SIDE, top, w - SIDE - PAD - s.ui.pane.map_or(0.0, |r| r[2] + PAD), (h - top - foot(s)).max(0.0)] };
+        else { [SIDE, top, w - SIDE - PAD - s.ui.pane.map_or(0.0, |r| r[2] + PAD), (h - top - foot(s, w)).max(0.0)] };
     let of = (s.tab().id, s.arranged, [area[2].to_bits(), k.to_bits(), s.theme.font_size.to_bits()], s.prefs.zoom, s.prefs.view);
     let old = std::mem::replace(&mut s.ui.area, area)[3];
     if columns && old != area[3] { s.resized(old); }
@@ -371,7 +402,7 @@ fn pane(s: &App, l: &Look) -> Option<El> {
     let [_, _, w, h] = s.ui.pane?;
     if s.columns() { return None; }
     let n = s.tab().selected.len();
-    let e = if n > 1 { preview::hint(l, [w, h], Some(&format!("已选中 {n} 项")), &s.ui.many) } else if n == 0 { preview::hint(l, [w, h], None, "选中文件后在这里预览") } else { preview::draw(s, l, [w, h]) };
+    let e = if n > 1 { preview::hint(l, [w, h], Some(&format!("已选 {n} 项")), &s.ui.many) } else if n == 0 { preview::hint(l, [w, h], None, "") } else { preview::draw(s, l, [w, h]) };
     Some(row().w(w + PAD).h_full().child(e.fill(l.view).radius(14.0).on_press(Act::Around)))
 }
 
@@ -421,12 +452,12 @@ fn files(s: &App, l: &Look) -> El {
     if s.prefs.view == View::List { card = card.child(columns::corners(l)); }
     if s.drop_on.is_some() && s.drop_on == s.dir() { let d = if s.columns() { 3.0 } else { 0.0 }; card = card.child(el().pin(Some(d), Some(d), Some(d), Some(d)).radius(14.0 - d).ring(a(l.accent, 0.6), 2.0)); }
     if let Some(e) = &t.error { card = card.child(note(l, &shut(e))); }
-    else if t.shown.is_empty() && !t.loading { card = card.child(note(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if s.choose.as_ref().is_some_and(|c| t.entries.iter().any(|e| !c.shows(e))) { "没有这种类型的文件" } else if t.loc == Loc::Recent { "没有最近访问的文件" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现网络上的电脑。可以在路径栏输入地址，例如 smb://192.168.0.1/" } else { EMPTY })); }
+    else if t.shown.is_empty() && !t.loading { card = card.child(note(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if s.choose.as_ref().is_some_and(|c| t.entries.iter().any(|e| !c.shows(e))) { "没有这种类型的文件" } else if t.loc == Loc::Recent { "没有最近访问的文件" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现其他电脑" } else { EMPTY })); }
     row().w_full().grow(1.0).pr(PAD).child(if s.columns() { columns::card(s, l, card) } else { card.h_full() })
 }
 
 pub const EMPTY: &str = "文件夹是空的";
-pub fn shut(e: &str) -> String { format!("打不开这个文件夹：{e}") }
+pub fn shut(e: &str) -> String { format!("打不开文件夹：{e}") }
 /// Words where the files would be, when there are none.
 pub fn note(l: &Look, t: &str) -> El { row().pin(Some(20.0), Some(60.0), Some(20.0), None).center_x().child(text(t, l.size, l.dim).cut(Cut::Wrap(6))) }
 
@@ -571,7 +602,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
     let cancel = || push("cancel", "取消", false, Act::Cancel);
     let ok = |t: &str| vec![cancel(), push("ok", t, true, Act::Ok)];
     let names = |v: &[PathBuf]| if let [p] = v { format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy()) } else { format!("选中的 {} 项", v.len()) };
-    let away = |v: &[PathBuf]| match s.away_among(v).len() { 0 => String::new(), n => format!("（{n} 项在其他目录）") };
+    let away = |v: &[PathBuf]| match s.away_among(v).len() { 0 => String::new(), n => format!("（{n} 项在其他文件夹）") };
     // Around the button the keys are on, and a little away from it so that it shows on any colour.
     let at = s.picked();
     let lit = |i: usize, e: El| if at == Some(i) { e.child(el().pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0)).radius(14.0).ring(l.accent, 2.0)) } else { e };
@@ -579,7 +610,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
     let elsewhere = |v: &[PathBuf], c: Color| {
         let (far, mut b) = (s.away_among(v), vec![]);
         if far.is_empty() { return b; }
-        b.push(text(if v.len() == 1 { "它在其他目录：".into() } else { format!("其中 {} 项在其他目录：", far.len()) }, l.size, c).bold());
+        b.push(text(if v.len() == 1 { "位置：".into() } else { format!("{} 项在其他文件夹：", far.len()) }, l.size, c).bold());
         b.extend(far.iter().take(5).map(|p| l.s(p.display().to_string()).w_full().cut(Cut::Middle)));
         if far.len() > 5 { b.push(l.s(format!("还有 {} 项", far.len() - 5))); }
         b
@@ -587,14 +618,13 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
     // What's left of the buttons.
     let mut left = el().grow(1.0);
     let (title, body, buttons): (String, Vec<El>, Vec<El>) = match d {
-        Dialog::Message(t, b) => (t.clone(), vec![para(b.clone())], vec![push("ok", "知道了", true, Act::Cancel)]),
+        Dialog::Message(t, b) => (t.clone(), vec![para(b.clone())], vec![push("ok", "关闭", true, Act::Cancel)]),
         Dialog::Rename(p, e) => ("重命名".into(), {
             let far = !s.away_among(std::slice::from_ref(p)).is_empty();
-            let at = if far { p.parent().map(|d| l.s(format!("在其他目录：{}", d.display())).w_full().cut(Cut::Middle)) } else { None };
+            let at = if far { p.parent().map(|d| l.s(format!("位置：{}", d.display())).w_full().cut(Cut::Middle)) } else { None };
             at.into_iter().chain([field(e, 0, "名称")]).collect()
         }, ok("重命名")),
         Dialog::NewDir(e) => ("新建文件夹".into(), vec![field(e, 0, "名称")], ok("创建")),
-        Dialog::NewFile(e, None) if s.columns() => ("新建文件".into(), vec![field(e, 0, "名称"), para("名称以 / 结尾时新建的是文件夹。".into())], ok("创建")),
         Dialog::NewFile(e, _) => ("新建文件".into(), vec![field(e, 0, "名称")], ok("创建")),
         Dialog::Batch { paths, find, with } => {
             let new = crate::state::batch_names(paths, &find.text, &with.text);
@@ -603,15 +633,15 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 let same = old == *n;
                 row().w_full().gap(8.0).child(l.s(old).w(196.0).cut(Cut::Middle)).child(text(n.clone(), l.small, if same { l.dim } else { l.text }).grow(1.0).cut(Cut::Middle))
             }));
-            (format!("重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, "查找（留空则整个改名）"), field(with, 1, "替换为"), para("可以用 {n} 表示序号；查找留空时，{name} 表示原来的名称，扩展名不变。".into()), v], ok("重命名"))
+            (format!("重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, "查找（留空为整个名称）"), field(with, 1, "替换为"), para("{n}：序号\n{name}：原名称，仅查找留空时可用".into()), v], ok("重命名"))
         }
-        Dialog::Delete(v) => (format!("永久删除{}？", names(v)), elsewhere(v, red).into_iter().chain([para("删除后无法恢复。".into())]).collect(), vec![cancel(), danger("永久删除")]),
-        Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text).into_iter().chain([para(if s.columns() { "之后可以按 u 或 Ctrl+Z 撤销。" } else { "之后可以按 Ctrl+Z 撤销。" }.into())]).collect(), ok("移到回收站")),
-        Dialog::Overwrite(p) => (format!("替换“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![para("这里已经有同名的文件，保存会覆盖它原来的内容。".into())], vec![cancel(), danger("替换")]),
-        Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "例如 *.jpg;*.png"), para("* 代表任意文字，? 代表一个字，多个条件用分号隔开。".into())], ok("选择")),
-        Dialog::NameBookmark(_, e) => ("改显示名称".into(), vec![field(e, 0, "留空则用文件夹的名称"), para("只改侧栏里显示的名称，文件夹本身不变。".into())], ok("确定")),
+        Dialog::Delete(v) => (format!("永久删除{}？", names(v)), elsewhere(v, red).into_iter().chain([para("删除后无法恢复".into())]).collect(), vec![cancel(), danger("永久删除")]),
+        Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text), ok("移到回收站")),
+        Dialog::Overwrite(p) => (format!("替换已有的“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![], vec![cancel(), danger("替换")]),
+        Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "*.jpg;*.png")], ok("选择")),
+        Dialog::NameBookmark(_, e) => ("显示名称".into(), vec![field(e, 0, "留空为文件夹名称")], ok("确定")),
         Dialog::Info(name, v) => (name.clone(), v.iter().map(|(k, t)| row().w_full().gap(12.0).child(text(*k, l.size, l.dim).w(60.0)).child(l.t(t.clone()).grow(1.0).cut(Cut::Wrap(9)))).collect(), vec![push("ok", "关闭", true, Act::Cancel)]),
-        Dialog::Unlock { paths, password, wrong, .. } => (format!("解压{}", names(paths)), vec![para(if *wrong { "密码不对，请再试一次。" } else { "这个压缩包有密码。" }.into()), field(password, 0, "密码")], ok("解压")),
+        Dialog::Unlock { paths, password, wrong, .. } => (format!("解压{}", names(paths)), wrong.then(|| para("密码错误".into())).into_iter().chain([field(password, 0, "密码")]).collect(), ok("解压")),
         Dialog::Archive { paths, name, format, password } => {
             let chips = row().w_full().gap(6.0).children(archive::formats().into_iter().map(|i| {
                 let on = i == *format;
@@ -619,8 +649,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 if on { e } else { e.hover(l.hover) }
             }));
             let mut v = vec![field(name, 0, "名称"), chips, para(archive::FORMATS[*format].1.into())];
-            if archive::FORMATS[*format].2 { v.push(field(password, 1, "密码（可以不填）")); }
-            (format!("把{}打成压缩包{}", names(paths), away(paths)), v, ok("创建"))
+            if archive::FORMATS[*format].2 { v.push(field(password, 1, "密码（可选）")); }
+            (format!("压缩{}{}", names(paths), away(paths)), v, ok("创建"))
         }
         Dialog::Actions => {
             let n = s.custom.len();
@@ -644,20 +674,19 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             if !error.is_empty() { v.push(text(*error, l.size, red)); }
             (if at.is_some() { "编辑动作" } else { "添加动作" }.into(), v, ok("保存"))
         }
-        Dialog::EmptyTrash => ("清空回收站？".into(), vec![para(if s.tab().loc == Loc::Trash { format!("里面的 {} 项会被永久删除，无法恢复。", s.trash_count()) } else { "里面的所有文件会被永久删除，无法恢复。".into() })], vec![cancel(), danger("清空")]),
-        Dialog::Conflict { sources, dir, names, .. } => {
-            let place = Loc::Dir(dir.clone()).title();
-            let (title, mut body) = if let [n] = &names[..] { (format!("“{n}”已存在"), vec![para(format!("“{place}”里已有同名的项目。"))]) } else {
+        Dialog::EmptyTrash => ("清空回收站？".into(), vec![para(if s.tab().loc == Loc::Trash { format!("{} 项，删除后无法恢复", s.trash_count()) } else { "删除后无法恢复".into() })], vec![cancel(), danger("清空")]),
+        Dialog::Conflict { sources, names, .. } => {
+            let (title, mut body) = if let [n] = &names[..] { (format!("“{n}”已存在"), vec![]) } else {
                 let more = if names.len() > 5 { format!("\n还有 {} 项", names.len() - 5) } else { String::new() };
-                (format!("{} 项已存在", names.len()), vec![para(format!("“{place}”里已有这些同名的项目：")), para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
+                (format!("{} 项已存在", names.len()), vec![para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
             };
-            body.push(para("替换：原有的移到回收站\n都保留：自动重命名添加编号".into()));
+            body.push(para("替换：原有的移到回收站\n都保留：自动加编号".into()));
             let mut b = vec![cancel()];
-            if sources.len() > 1 { b.push(push("skip", "跳过同名的", false, Act::Pick(Conflict::Skip))); }
+            if sources.len() > 1 { b.push(push("skip", "跳过", false, Act::Pick(Conflict::Skip))); }
             b.extend([push("both", "都保留", false, Act::Pick(Conflict::KeepBoth)), push("replace", "替换", false, Act::Pick(Conflict::Replace))]);
             (title, body, b)
         }
-        Dialog::Login { uri, user, password, wrong, .. } => ("需要登录".into(), vec![para(if *wrong { format!("用户名或密码不对：{uri}") } else { uri.clone() }), field(user, 0, "用户名"), field(password, 1, "密码")], ok("连接")),
+        Dialog::Login { uri, user, password, wrong, .. } => ("需要登录".into(), vec![para(if *wrong { format!("用户名或密码错误：{uri}") } else { uri.clone() }), field(user, 0, "用户名"), field(password, 1, "密码")], ok("连接")),
         Dialog::OpenWith { mime, filter, default, .. } => {
             let q = filter.text.to_lowercase();
             // Half a row at the end shows there's more.
@@ -669,8 +698,8 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 let y = n as f32 * 38.0 - top;
                 if y > -38.0 && y < 323.0 { e.child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End)) } else { e }
             }).collect();
-            let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s("没有找到程序")) } else { list("apps", 323.0).h(323.0).children(rows) };
-            left = check(s, l, "default".into(), &format!("以后都用它打开{}{}", if describe(mime).starts_with(|c: char| c.is_ascii()) { " " } else { "" }, describe(mime)), *default, Act::Default).grow(1.0);
+            let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s("没有找到")) } else { list("apps", 323.0).h(323.0).children(rows) };
+            left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); format!("设为{}{d}{}的默认程序", if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }) }, *default, Act::Default).grow(1.0);
             ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
         }
         Dialog::Properties { entries, size, .. } => {
@@ -693,7 +722,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                         }));
                         v.push(row().w_full().gap(12.0).center_y().child(text(who, l.size, l.dim).w(84.0)).child(r));
                     }
-                    if !e.is_dir { v.push(row().w_full().pl(96.0).child(check(s, l, "exec".into(), "可以作为程序运行", e.mode & 0o111 != 0, Act::Exec))); }
+                    if !e.is_dir { v.push(row().w_full().pl(96.0).child(check(s, l, "exec".into(), "可作为程序运行", e.mode & 0o111 != 0, Act::Exec))); }
                 }
             } else { v.extend([line("选中", format!("{} 项{}", entries.len(), away(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()))), line("大小", total)]); }
             ("属性".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
@@ -715,40 +744,39 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                     item("显示隐藏文件", &["Ctrl", "H"]),
                     item("放大 / 缩小 / 重置", &["Ctrl", "+/-/0"]),
                     item("后退 / 前进", &["Alt", "←/→"]),
-                    item("上级目录", &["Backspace"]),
-                    item("主目录", &["Alt", "Home"]),
-                    item("聚焦地址栏 / 搜索", &["Ctrl", "L/F"]),
+                    item("上一级", &["Backspace"]),
+                    item("主文件夹", &["Alt", "Home"]),
+                    item("路径栏 / 搜索", &["Ctrl", "L/F"]),
                     item("刷新", &["F5"]),
-                    item("快捷键教程", &["F1"]),
+                    item("快捷键", &["F1"]),
                 ]))
                 .child(group("标签页与窗口", vec![
                     item("新建标签页", &["Ctrl", "T"]),
                     item("关闭标签页", &["Ctrl", "W"]),
                     item("切换标签页", &["Ctrl", "PgUp/Dn"]),
                     item("新建窗口", &["Ctrl", "N"]),
-                    item("添加书签", &["Ctrl", "D"]),
-                    item("退出并记住标签页", &["Ctrl", "Q"]),
+                    item("添加到侧栏", &["Ctrl", "D"]),
+                    item("退出", &["Ctrl", "Q"]),
                 ]));
 
             let right_col = col().grow(1.0).gap(16.0)
                 .child(group("文件与编辑", vec![
-                    item("打开 / 进入", &["Enter"]),
+                    item("打开", &["Enter"]),
                     item("全选", &["Ctrl", "A"]),
                     item("反选", &["Ctrl", "Shift", "I"]),
                     item("按名称选择", &["Ctrl", "S"]),
                     item("复制 / 剪切 / 粘贴", &["Ctrl", "C/X/V"]),
                     item("粘贴为链接", &["Ctrl", "Shift", "V"]),
-                    item("粘贴剪贴板图片", &["Ctrl", "Alt", "V"]),
+                    item("粘贴为图片", &["Ctrl", "Alt", "V"]),
                     item("新建文件夹", &["Ctrl", "Shift", "N"]),
-                    item("重命名 / 批量改名", &["F2"]),
-                    item("移入回收站", &["Del"]),
+                    item("重命名", &["F2"]),
+                    item("移到回收站", &["Del"]),
                     item("永久删除", &["Shift", "Del"]),
                     item("撤销", &["Ctrl", "Z"]),
                     item("重做", &["Ctrl", "Shift", "Z"]),
                     item("属性", &["Alt", "Enter"]),
-                    item("在此打开终端", &["Alt", "T"]),
-                    item("对话框里选择按钮", &["←/→"]),
-                    item("对话框里回答是 / 否", &["y/n"]),
+                    item("在此处打开终端", &["Alt", "T"]),
+                    item("对话框：确定 / 取消", &["y/n"]),
                 ]));
 
             let grid = row().w_full().gap(28.0)
@@ -757,16 +785,16 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 .child(right_col);
             let half = |rows: &[(&str, &[&str])]| col().grow(1.0).children(rows.iter().map(|(d, k)| item(d, k)));
             let grid = col().w_full().gap(16.0).child(grid).child(el().h(1.0).w_full().fill(a(l.border, 0.45)))
-                .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("只在分栏视图里").bold()).child(l.s("大写字母要按住 Shift")))
+                .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("分栏视图").bold()))
                     .child(row().w_full().gap(28.0).child(half(&[
-                        ("下移 / 上移", &["j", "k"]), ("上级目录", &["h"]), ("进入 / 打开", &["l", "o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动右侧预览", &["J", "K"]),
-                        ("标记并下移", &["空格"]), ("可视模式：连续标记", &["v"]), ("退出可视、查找，取消标记", &["Esc"]),
+                        ("下移 / 上移", &["j", "k"]), ("上一级", &["h"]), ("打开", &["l", "o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动预览", &["J", "K"]),
+                        ("选中并下移", &["空格"]), ("可视模式", &["v"]), ("取消选中", &["Esc"]),
                     ])).child(el().w(1.0)).child(half(&[
-                        ("复制 / 剪切 / 粘贴", &["y", "x", "p"]), ("移入回收站", &["d"]), ("永久删除", &["D"]), ("撤销", &["u"]), ("新建文件，以 / 结尾为文件夹", &["a"]), ("重命名 / 批量改名", &["r"]),
-                        ("在当前文件夹里查找", &["/"]), ("下一个 / 上一个结果", &["n", "N"]), ("显示隐藏文件", &["."]),
+                        ("复制 / 剪切 / 粘贴", &["y", "x", "p"]), ("移到回收站", &["d"]), ("永久删除", &["D"]), ("撤销", &["u"]), ("新建文件（以 / 结尾为文件夹）", &["a"]), ("重命名", &["r"]),
+                        ("查找", &["/"]), ("下一个 / 上一个结果", &["n", "N"]), ("显示隐藏文件", &["."]),
                     ]))));
             // All of it, as far as the window has room beside the title and the button.
-            let sc = list("shortcuts", (s.ui.area[1] + s.ui.area[3] + foot(s) - 160.0).clamp(100.0, 560.0)).child(grid);
+            let sc = list("shortcuts", (s.ui.area[1] + s.ui.area[3] + foot(s, room) - 160.0).clamp(100.0, 560.0)).child(grid);
             ("快捷键".into(), vec![sc], vec![push("ok", "关闭", true, Act::Cancel)])
         }
         Dialog::About => {
@@ -776,7 +804,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                     .child(icon)
                     .child(text("博物", l.size * 1.2, l.text).bold())
                     .child(row().px(10.0).py(2.0).radius(999.0).fill(l.field).child(l.s(format!("v{}", crate::cli::VERSION))))
-                    .child(text("由 Rust 原生编写的极速文件管理器。", l.size, a(l.text, 0.78)).text_center().pt(4.0)),
+                    .child(text("由 Rust 原生编写的极速文件管理器", l.size, a(l.text, 0.78)).text_center().pt(4.0)),
             ];
             left = row().grow(1.0).child(
                 lit(0, row().key("about-github").label("GitHub").h(36.0).px(14.0).gap(6.0).center().radius(10.0).fill(l.field).hover(l.hover).on_press(Act::OpenUrl(REPO))
@@ -787,20 +815,29 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         }
     };
     let dw: f32 = match d { Dialog::Shortcuts => 680.0, Dialog::About => 360.0, _ => 460.0 };
-    let (mut buttons, mut keys) = (buttons, None);
+    let mut buttons = buttons;
     if at.is_some() {
         // The first one may be at the left.
         let (n, all) = (buttons.len(), answers(d).len());
         buttons = buttons.into_iter().enumerate().map(|(i, e)| lit(i + all - n, e)).collect();
-        let words = l.s("←→ 选择   Enter 确定   Esc 取消").grow(1.0).cut(Cut::End);
-        // Beside two buttons there's room for it.
-        if all == 2 && n == 2 && room >= 460.0 { left = words; } else { keys = Some(row().w_full().child(words)); }
     }
-    col().key("dialog").label(title.clone()).w(dw.min(room - 16.0)).padding(22.0).gap(14.0).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
-        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).children(keys).child(row().w_full().gap(8.0).center_y().child(left).children(buttons))
+    col().key("dialog").label(title.clone()).w(dw.min(room - 16.0)).padding(22.0).gap(if body.is_empty() { 20.0 } else { 14.0 }).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
+        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).center_y().child(left).children(buttons))
 }
 
 fn mode(m: u32) -> String {
     let s: String = (0..9).map(|i| if m >> (8 - i) & 1 == 1 { ['r', 'w', 'x'][i % 3] } else { '-' }).collect();
     format!("{s}（{:03o}）", m & 0o777)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_name_keeps_room_beside_the_buttons() {
+        // The menu gives way first, then the name gets a row of its own.
+        assert_eq!([600.0, 400.0, 260.0, 240.0].map(|w| share(w, true, true)), [(false, 190.0, 402.0), (false, 132.0, 260.0), (false, 96.0, 156.0), (true, 240.0, 0.0)]);
+        assert_eq!((share(120.0, false, true), share(120.0, false, false)), ((false, 96.0, 16.0), (false, 0.0, 120.0)));
+    }
 }

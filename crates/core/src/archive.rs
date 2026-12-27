@@ -42,7 +42,7 @@ pub enum Failed { /** Wants a password; true when the one given was wrong. */ Pa
 /// The lines of the tool's output that say what went wrong.
 fn reason(out: &str) -> String {
     let v: Vec<&str> = out.lines().map(str::trim).filter(|l| l.starts_with("ERROR") || l.starts_with("bsdtar:") || l.contains("Cannot") || l.contains("Can't") || l.contains("rror :")).take(4).collect();
-    if v.is_empty() { out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("没有说明原因").into() } else { v.join("\n") }
+    if v.is_empty() { out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("未知原因").into() } else { v.join("\n") }
 }
 
 /// Unpacks next to the archive: into a folder named after it, or with `here` straight into its
@@ -76,7 +76,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     fix_names(tmp.path());
     let inside: Vec<PathBuf> = fs::read_dir(tmp.path()).into_iter().flatten().flatten().map(|e| e.path()).collect();
     if inside.is_empty() && !ok { return other(reason(&out)); }
-    let mut failed = (!ok).then(|| Failed::Other(format!("有些内容没能解压：\n{}", reason(&out))));
+    let mut failed = (!ok).then(|| Failed::Other(format!("部分内容解压失败：\n{}", reason(&out))));
     let folder = stem(&name);
     let moves: Vec<(PathBuf, String)> = match &inside[..] {
         _ if here || single => inside.iter().map(|f| (f.clone(), f.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect(),
@@ -136,7 +136,7 @@ fn guess(all: &[u8]) -> &'static std::ffi::CStr {
 fn convert(b: &[u8], from: &std::ffi::CStr) -> Option<String> { crate::convert(b, from, false) }
 
 /// Ending, what it's good for, and whether it takes a password.
-pub const FORMATS: [(&str, &str, bool); 5] = [("zip", "所有系统都能打开", true), ("7z", "通常体积更小", true), ("tar.zst", "速度快，适合 Linux", false), ("tar.gz", "Linux 通用", false), ("tar.xz", "体积小，但比较慢", false)];
+pub const FORMATS: [(&str, &str, bool); 5] = [("zip", "各系统通用", true), ("7z", "体积较小", true), ("tar.zst", "速度快，Linux 常用", false), ("tar.gz", "Linux 通用", false), ("tar.xz", "体积小，速度慢", false)];
 
 /// Formats this machine can make.
 pub fn formats() -> Vec<usize> { (0..FORMATS.len()).filter(|&i| if FORMATS[i].2 { seven().is_some() } else { bsdtar().is_some() }).collect() }
@@ -148,7 +148,7 @@ pub fn create(files: &[PathBuf], dir: &Path, name: &str, format: usize, password
     let tmp = TempDir::new(dir).map_err(|e| format!("不能写入“{}”：{e}", dir.display()))?;
     let out = tmp.path().join(format!("out.{ending}"));
     // 7-Zip refuses these for zip with a meaningless message, and other programs read them differently.
-    if ending == "zip" && !password.bytes().all(|b| (0x20..0x7f).contains(&b)) { return Err("ZIP 的密码只能用英文字母、数字和符号。想用中文密码可以选 7z。".into()); }
+    if ending == "zip" && !password.bytes().all(|b| (0x20..0x7f).contains(&b)) { return Err("ZIP 密码只支持英文字母、数字和符号".into()); }
     let mut c;
     let mut input = String::new();
     if FORMATS[format].2 {

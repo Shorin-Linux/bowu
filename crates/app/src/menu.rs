@@ -140,7 +140,7 @@ fn about(s: &App) -> Vec<Item> {
         m.push(Item::Sub { label: "打开方式".into(), icon: "view-app-grid-symbolic".into(), items: w });
     }
     m.extend([Item::Line, item("剪切", "edit-cut-symbolic", "Ctrl+X", Cmd::Cut), item("复制", "edit-copy-symbolic", "Ctrl+C", Cmd::Copy), item("复制路径", "copy-path-symbolic", "", Cmd::Tool(Tool::CopyPath))]);
-    if one && dirs { m.push(item("粘贴到文件夹里", "edit-paste-symbolic", "", Cmd::Paste(first.path.clone()))); }
+    if one && dirs { m.push(item("粘贴到文件夹", "edit-paste-symbolic", "", Cmd::Paste(first.path.clone()))); }
     m.extend([Item::Line, item("移到回收站", "user-trash-symbolic", "Delete", Cmd::Trash)]);
     m.push(item(if one { "重命名…" } else { "批量重命名…" }, "document-edit-symbolic", "F2", Cmd::Rename));
     if s.dir().is_some() { m.extend([item("创建副本", "edit-copy-symbolic", "", Cmd::Duplicate), item("创建链接", "insert-link-symbolic", "", Cmd::Link)]); }
@@ -150,7 +150,7 @@ fn about(s: &App) -> Vec<Item> {
         m.push(item(&if one { format!("解压到“{}”", archive::stem(&first.name)) } else { "各自解压到文件夹".into() }, "folder-new-symbolic", if archive::is_archive(first.mime) { "Enter" } else { "" }, Cmd::Extract(false)));
         m.push(item("解压到此处", "package-x-generic-symbolic", "", Cmd::Extract(true)));
     }
-    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("打成压缩包…", "package-x-generic-symbolic", "", Cmd::Archive)); }
+    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("压缩…", "package-x-generic-symbolic", "", Cmd::Archive)); }
     tools(s, &v, &mut m);
     m.extend([Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)]);
     m
@@ -167,7 +167,7 @@ pub fn place(p: &Place) -> Vec<Item> {
     if places::is_bookmark(&p.key()) {
         let k = p.key();
         v.extend([item("上移", "go-up-symbolic", "", Cmd::MoveBookmark(k.clone(), false)), item("下移", "go-down-symbolic", "", Cmd::MoveBookmark(k.clone(), true)),
-            item("改显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("移除书签", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
+            item("显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
     }
     v.push(item("在侧栏隐藏", "view-conceal-symbolic", "", Cmd::Show(p.key())));
     v
@@ -190,8 +190,8 @@ pub fn main(s: &App) -> Vec<Item> {
         off(item("撤销", "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()), off(item("重做", "edit-redo-symbolic", "Ctrl+Shift+Z", Cmd::Redo), !s.redo.is_empty()), item("刷新", "view-refresh-symbolic", "F5", Cmd::Reload), Item::Line,
         item("自定义动作…", "system-run-symbolic", "", Cmd::Actions),
         Item::Line,
-        item("快捷键教程…", "input-keyboard-symbolic", "F1", Cmd::Shortcuts),
-        item("关于博物…", "help-about-symbolic", "", Cmd::About),
+        item("快捷键", "input-keyboard-symbolic", "F1", Cmd::Shortcuts),
+        item("关于博物", "help-about-symbolic", "", Cmd::About),
     ]
 }
 

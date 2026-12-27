@@ -478,7 +478,7 @@ impl Program for App {
             Event::Close if self.choose.is_some() => self.leave(),
             Event::Close => {
                 if self.jobs.is_empty() { self.save_tabs(); w.close(); return; }
-                self.dialog = Some(Dialog::Message("还有文件操作没完成".into(), "现在关闭会中断它。请等它完成，或者先在状态栏取消。".into()));
+                self.dialog = Some(Dialog::Message("文件操作尚未完成".into(), "完成或取消后才能关闭".into()));
             }
         }
         if let Some(a) = self.choose.as_mut().and_then(|c| c.answer.take()) {

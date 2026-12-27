@@ -102,7 +102,7 @@ struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Ey
 
 fn why(e: std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
-    match e.kind() { PermissionDenied => "没有权限读取", NotFound => "已经不在这里了", _ => "读取失败" }
+    match e.kind() { PermissionDenied => "没有权限读取", NotFound => "文件不存在", _ => "读取失败" }
 }
 
 /// A program is started for each, and some take seconds. So no more than two at once.
@@ -129,7 +129,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
         let (by, down, hidden) = q.order;
         return match peek::folder(&e.path, by, down, hidden, MOST, stop) { Ok(f) => one(Loaded::Folder(f?)), Err(x) => one(Loaded::Shut(x.to_string())) };
     }
-    match kind(&e) { FILE => {} LINK => return one(Loaded::Note("链接指向的位置不存在")), _ => return one(Loaded::Plain) }
+    match kind(&e) { FILE => {} LINK => return one(Loaded::Note("链接目标不存在")), _ => return one(Loaded::Plain) }
     // Closed again at once: the picture may take a while, and is read by someone else.
     if let Err(x) = peek::open(&e.path) { return one(Loaded::Note(why(x))); }
     let image = e.mime.starts_with("image/");
@@ -354,7 +354,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
         Content::Text { text, .. } if text.text.is_empty() => plain("空文件"),
         Content::Text { text: t, rows: r, line, .. } => rows(key, at, high, r.len() + t.more as usize, *line, EDGE, |i| match r.get(i) {
             Some(&(a, b)) => row().h(*line).w_full().pl(EDGE).child(text(&t.text[a as usize..b as usize], l.small, l.text).mono()),
-            None => quiet(i, *line, "只显示了开头".into()),
+            None => quiet(i, *line, "仅显示开头".into()),
         }),
         Content::Shut(e) => words(&shut(e)),
         Content::Folder(f) if f.entries.is_empty() => words(crate::view::EMPTY),

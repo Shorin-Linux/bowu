@@ -376,7 +376,7 @@ impl App {
         t.clicked = None;
         t.stay();
         if to == usize::MAX && t.waiting() {
-            if mark { return self.note("还在读取，请稍等"); }
+            if mark { return self.note("正在读取…"); }
             // The last one isn't known yet. Until then nothing is under the cursor, so nothing happens to a file further up.
             (t.end, t.aimed) = (Some(t.cursor.take()), true);
             self.want_row = self.tab().shown.len().checked_sub(1);
@@ -648,7 +648,7 @@ pub const FIND: f32 = 46.0;
 pub fn find(s: &App, l: &Look) -> Option<El> {
     let q = s.tab().find.as_ref()?;
     Some(row().w_full().h(FIND).px(8.0).pb(8.0).child(row().h_full().grow(1.0).px(12.0).gap(8.0).center_y().radius(10.0).fill(l.field).border(a(l.accent, 0.5))
-        .child(text("/", l.size, l.accent).bold()).child(crate::view::input(l, q, crate::input::Field::Find, "在这个文件夹里查找")).child(l.s(s.ui.found.clone()))))
+        .child(text("/", l.size, l.accent).bold()).child(crate::view::input(l, q, crate::input::Field::Find, "查找")).child(l.s(s.ui.found.clone()))))
 }
 /// What's said beside that field.
 pub fn found_text(s: &App) -> String {
@@ -663,16 +663,12 @@ pub fn status(s: &App) -> String {
     if let Some(n) = s.said() { p.push(n.to_owned()); }
     let marked: Vec<&Entry> = s.shown().filter(|e| t.selected.contains(&e.path)).chain(t.elsewhere()).collect();
     let n = marked.len();
-    if n > 0 { p.push(match t.elsewhere().len() { 0 => format!("已选 {n} 项"), 1 if n == 1 => "已选 1 项，在其他目录".into(), a if a == n => format!("已选 {n} 项，都在其他目录"), a => format!("已选 {n} 项，其中 {a} 项在其他目录") }); }
-    let all: Vec<&Entry> = if n > 0 { marked } else { s.shown().collect() };
-    let dirs = all.iter().filter(|e| e.is_dir).count();
-    let (files, size) = (all.len() - dirs, all.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
-    if dirs > 0 { p.push(format!("{dirs} 个文件夹")); }
-    if files > 0 { p.push(format!("{files} 个文件：{}", human_size(size))); }
-    if t.shown.is_empty() && n == 0 { p.push(if t.loading { "正在读取…" } else { "没有文件" }.into()); }
-    if !t.pattern.is_empty() { let (n, all) = t.found(&t.pattern); p.push(format!("查找“{}”：{}", t.pattern, if all == 0 { "没有".into() } else { format!("{n}/{all}") })); }
-    if let Some(r) = t.cursor_row() { p.push(format!("第 {}/{} 项", r + 1, t.shown.len())); }
-    if let Some(n) = t.free { p.push(format!("可用空间：{}", human_size(n))); }
+    if n > 0 { p.push(match t.elsewhere().len() { 0 => format!("已选 {n} 项"), 1 if n == 1 => "已选 1 项，在其他文件夹".into(), a if a == n => format!("已选 {n} 项，都在其他文件夹"), a => format!("已选 {n} 项，{a} 项在其他文件夹") }); }
+    // What folders hold isn't counted here, so with one among them there's no telling.
+    if n > 0 { if marked.iter().all(|e| !e.is_dir) { p.push(human_size(marked.iter().map(|e| e.size).sum())); } } else { p.extend(crate::view::counts(s)); }
+    if !t.pattern.is_empty() { let (n, all) = t.found(&t.pattern); p.push(format!("查找“{}”：{}", t.pattern, if all == 0 { "无结果".into() } else { format!("{n}/{all}") })); }
+    if let Some(r) = t.cursor_row() { p.push(format!("{}/{}", r + 1, t.shown.len())); }
+    if let Some(n) = t.free { p.push(format!("可用 {}", human_size(n))); }
     p.join("  |  ")
 }
 

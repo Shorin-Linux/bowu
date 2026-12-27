@@ -159,7 +159,7 @@ pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
         }
         last?;
         let (new, old) = (out.metadata().map_or(0, |m| m.len()), f.metadata().map_or(0, |m| m.len()));
-        if new >= old { return Err(format!("压缩后没有变小（{} → {}），没有保留", crate::human_size(old), crate::human_size(new))); }
+        if new >= old { return Err(format!("压缩后没有变小（{} → {}），未保留", crate::human_size(old), crate::human_size(new))); }
         Ok((out, format!("{}_compressed.mp4", stem(f))))
     })
 }
@@ -223,7 +223,7 @@ fn foreign(files: &[Entry]) -> bool {
 
 /// Asks for the administrator's password through polkit.
 pub fn take_ownership(files: &[PathBuf]) -> Vec<String> {
-    if let Some(f) = files.iter().find(|f| protected(f)) { return vec![format!("{} 是系统目录，不能更改所有者", f.display())]; }
+    if let Some(f) = files.iter().find(|f| protected(f)) { return vec![format!("{} 是系统文件夹，不能更改所有者", f.display())]; }
     let who = format!("{}:{}", rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
     match Command::new("pkexec").args(["/usr/bin/chown", "-hR", &who, "--"]).args(files).stdin(Stdio::null()).output() {
         // 126: the password window was closed.
