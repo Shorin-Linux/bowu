@@ -695,7 +695,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             }));
             let mut v = vec![field(name, 0, "名称"), chips, para(archive::FORMATS[*format].1.into())];
             if archive::FORMATS[*format].2 { v.push(field(password, 1, "密码（可选）")); }
-            (format!("压缩{}{}", names(paths), away(paths)), v, ok("创建"))
+            (format!("把{}打成压缩包{}", names(paths), away(paths)), v, ok("创建"))
         }
         Dialog::Actions => {
             let n = s.custom.len();

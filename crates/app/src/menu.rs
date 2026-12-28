@@ -161,7 +161,7 @@ fn about(s: &App) -> Vec<Item> {
         m.push(item(&if one { format!("解压到“{}”", archive::stem(&first.name)) } else { "各自解压到文件夹".into() }, "folder-new-symbolic", if archive::is_archive(first.mime) { "Enter" } else { "" }, Cmd::Extract(false)));
         m.push(item("解压到此处", "package-x-generic-symbolic", "", Cmd::Extract(true)));
     }
-    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("压缩…", "package-x-generic-symbolic", "", Cmd::Archive)); }
+    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("打成压缩包…", "package-x-generic-symbolic", "", Cmd::Archive)); }
     tools(s, &v, &mut m);
     m.extend([Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)]);
     m
