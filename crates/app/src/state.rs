@@ -1,10 +1,10 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, SeqCst}};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bowu_core::apps::{self, App as Program};
@@ -17,7 +17,7 @@ use bowu_core::actions::{self, Tool};
 use bowu_core::{archive, custom, drives, thumbs, watch};
 use bowu_ui::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
-use crate::pictures::{Got, Pictures, Want};
+use crate::pictures::{fit, Got, Pictures, Want};
 
 use crate::choose::Choose;
 use crate::columns::{self, Above, Counts, Visual};
@@ -109,9 +109,46 @@ impl Tab {
     }
 }
 
-pub struct Job { pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool }
+/// The list of jobs: not there yet, opened by itself, opened by hand, or closed by hand until all of them are done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Listed { #[default] Not, Own, Open, Shut }
+/// Those that are done sooner never show it.
+const LISTED: Duration = Duration::from_millis(500);
+
+pub struct Job { began: Instant, pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool, /** For those that count bytes. */ pub pace: Option<Pace> }
+
+/// How fast a job is and how long it still takes, calm enough to read.
+pub struct Pace { began: Instant, seen: VecDeque<(Instant, u64)>, /** Bytes a second, and when that was last said anew. */ pub speed: Option<(u64, Instant)>, /** Seconds left. */ pub left: Option<u64>, /** What it would be now, and since when. */ want: (u64, Instant) }
+impl Pace {
+    fn new(now: Instant) -> Self { Pace { began: now, seen: VecDeque::new(), speed: None, left: None, want: (0, now) } }
+    /// In steps that are easy to say: ten seconds, minutes, and five minutes from an hour on.
+    fn round(s: f64) -> u64 { let step = if s <= 60.0 { 10 } else if s <= 3600.0 { 60 } else { 300 }; (s as u64).div_ceil(step).max(1) * step }
+    fn see(&mut self, now: Instant, done: u64, total: u64) {
+        if self.seen.back().is_some_and(|b| now - b.0 < Duration::from_millis(200)) { return; }
+        self.seen.push_back((now, done));
+        while self.seen.get(1).is_some_and(|b| now - b.0 >= Duration::from_secs(5)) { self.seen.pop_front(); }
+        let (a, n) = (self.seen[0], self.seen.len());
+        if n < 2 || now - self.began < Duration::from_secs(3) { return; }
+        let speed = done.saturating_sub(a.1) as f64 / (now - a.0).as_secs_f64();
+        let rest = total.saturating_sub(done) as f64 / speed.max(1.0);
+        // Those that are nearly through don't start with it.
+        if self.speed.is_none() && (speed < 1.0 || rest < 5.0) { return; }
+        if self.speed.is_none_or(|s| now - s.1 >= Duration::from_secs(1)) { self.speed = Some((speed as u64, now)); }
+        if speed < 1.0 { self.left = None; return; }
+        let want = Self::round(rest);
+        if want != self.want.0 { self.want = (want, now); }
+        // Less is taken soon, more only once it stays so.
+        let calm = Duration::from_millis(if self.left.is_none_or(|l| want < l) { 800 } else { 4000 });
+        if self.left.is_none() || now - self.want.1 >= calm { self.left = Some(want); }
+    }
+}
 
 pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<ops::TrashItem>), /** Steps that belong together, in the order they were done. */ All(Vec<Undo>) }
+impl Job {
+    /// Whether its progress is in bytes.
+    pub fn bytes(&self) -> bool { ["复制", "移动", "正在解压", "正在压缩", "正在撤销", "正在重做", "正在取消"].contains(&self.label) }
+}
+
 impl Undo {
     fn is_empty(&self) -> bool { match self { Undo::Move(v) => v.is_empty(), Undo::Made(v) => v.is_empty(), Undo::Trash(v) => v.is_empty(), Undo::All(v) => v.iter().all(Undo::is_empty) } }
     /// Where the things of this step are now.
@@ -125,22 +162,39 @@ impl Undo {
         match self {
             Undo::Move(v) => {
                 let mut done = vec![];
-                for (from, to) in v.into_iter().rev() {
-                    let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
-                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已存在，未移回", from.display())); continue; }
-                    if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
-                    else {
-                        let r = ops::transfer(Kind::Move, std::slice::from_ref(&to), dir, Conflict::KeepBoth, p);
-                        errors.extend(r.errors);
-                        for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
+                let there = |p: &Path| p.symlink_metadata().is_ok();
+                let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                let (near, mut far): (Vec<_>, Vec<_>) = v.into_iter().rev().partition(|m| m.0.parent() == m.1.parent());
+                for (from, to) in near {
+                    let Some(name) = name(&from) else { continue };
+                    if there(&from) { errors.push(format!("{} 已存在，未移回", from.display())); continue; }
+                    errors.extend(ops::rename(&to, &name).err().map(|e| e.to_string()));
+                    if there(&from) { done.push((to, from)); }
+                }
+                // Those that go to the same folder go together.
+                while let Some(dir) = far.first().and_then(|m| m.0.parent()).map(Path::to_owned) {
+                    let some: Vec<_>;
+                    (some, far) = far.into_iter().partition(|m| m.0.parent() == Some(&dir));
+                    let (taken, some): (Vec<_>, Vec<_>) = some.into_iter().partition(|m| there(&m.0));
+                    errors.extend(taken.iter().map(|m| format!("{} 已存在，未移回", m.0.display())));
+                    if some.is_empty() { continue; }
+                    let r = ops::transfer(Kind::Move, &some.iter().map(|m| m.1.clone()).collect::<Vec<_>>(), &dir, Conflict::KeepBoth, p);
+                    errors.extend(r.errors);
+                    let old: HashMap<PathBuf, PathBuf> = some.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+                    let mut wrong: Vec<(PathBuf, String)> = r.made.into_iter().filter_map(|(to, now)| { let f = old.get(&to).filter(|f| **f != now)?; Some((now, name(f)?)) }).collect();
+                    // One may still have the name of another.
+                    while !wrong.is_empty() {
+                        let (n, mut failed) = (wrong.len(), vec![]);
+                        wrong.retain(|(now, name)| ops::rename(now, name).inspect_err(|e| failed.push(e.to_string())).is_err());
+                        if wrong.len() == n { errors.extend(failed); break; }
                     }
-                    if from.symlink_metadata().is_ok() { done.push((to, from)); }
+                    done.extend(some.into_iter().filter(|m| there(&m.0)).map(|(from, to)| (to, from)));
                 }
                 Undo::Move(done)
             }
-            Undo::Made(v) => { let (gone, e) = ops::to_trash(&v); errors.extend(e); Undo::Trash(gone) }
+            Undo::Made(v) => { let (gone, e) = ops::to_trash(&v, p); errors.extend(e); Undo::Trash(gone) }
             Undo::Trash(v) => {
-                errors.extend(ops::restore(v.clone()).err());
+                errors.extend(ops::restore(v.clone(), p));
                 Undo::Made(v.iter().map(|i| i.original_path()).filter(|p| p.symlink_metadata().is_ok()).collect())
             }
             Undo::All(v) => Undo::All(v.into_iter().rev().map(|u| u.back(p, errors)).collect()),
@@ -158,6 +212,8 @@ pub enum Dialog {
     Delete(Vec<PathBuf>),
     /// Asks before these go to the trash.
     Trash(Vec<PathBuf>),
+    /// Asks before the window goes while there are jobs.
+    Quit,
     /// The program asking for a name would write over this.
     Overwrite(PathBuf),
     Archive { paths: Vec<PathBuf>, name: TextEdit, format: usize, password: TextEdit },
@@ -173,7 +229,7 @@ pub enum Dialog {
     Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool, to: Goes },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
     /// `free` is about the disk a single folder is on: empty until that's known, or None if it isn't shown.
-    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<(u64, Option<u64>)>>, /** It's about something in the trash. */ trash: bool, stop: Arc<AtomicBool> },
+    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<(u64, Option<u64>)>>, /** Whose it is, and where the link leads. */ of: (String, String), /** It's about something in the trash. */ trash: bool, stop: Arc<AtomicBool> },
     Shortcuts,
     About,
 }
@@ -207,6 +263,7 @@ pub enum Msg {
     Trashed(u64, Vec<ops::TrashItem>, Vec<String>),
     Refresh(u64, Vec<String>),
     Size((u64, u64), Arc<AtomicBool>),
+    Of((String, String), Arc<AtomicBool>),
     Free(Option<(u64, Option<u64>)>, Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
     Pixels(Got),
@@ -254,8 +311,10 @@ pub struct App {
     /// The button that was moved to with the keys, and in which kind of dialog.
     picked: Option<(std::mem::Discriminant<Dialog>, usize)>,
     pub jobs: Vec<Job>,
+    /// The window goes as soon as this is handled.
+    pub gone: bool,
     /// Whether the list of running jobs is open.
-    pub jobs_open: bool,
+    pub listed: Listed,
     pub cut: HashSet<PathBuf>,
     pub undo: Vec<Undo>,
     pub redo: Vec<Undo>,
@@ -292,6 +351,16 @@ pub struct App {
     decoders: [Pictures; 3],
     pics: RefCell<HashMap<(PathBuf, u32, bool), Rc<Pic>>>,
     asked: RefCell<HashMap<u32, (PathBuf, u32, bool)>>,
+    /// The largest decoded preview of each file, and ones made from it while the right size is on its way.
+    best: RefCell<HashMap<PathBuf, std::rc::Weak<Pic>>>,
+    rough: RefCell<HashMap<(PathBuf, u32, bool), (Rc<Pixels>, u64)>>,
+    /// Those to replace a rough one with. They go after pictures that have nothing in their place yet.
+    finer: RefCell<Vec<(PathBuf, u32, bool)>>,
+    pub bare: RefCell<HashSet<u32>>,
+    /// When the size of the files last changed, and whether that was soon after the time before.
+    sized: Cell<Option<(Instant, bool)>>,
+    /// They come in another size with the next frame.
+    pub turned: bool,
     pub frame: u64,
     thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
@@ -345,7 +414,43 @@ impl Thumbs {
 enum Thumb { Wait, None, File(PathBuf) }
 
 /// A decoded picture, and the last frame it was in. None while it's on its way or can't be had.
-struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool }
+struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool, /** The size of what's in the file, where that's known. */ full: Cell<(u32, u32)> }
+
+/// A picture in another size, with the edges it would have if it had been decoded for `px`. Only for a moment, so it's quick rather than fine.
+fn resized(p: &Pixels, id: u32, full: (u32, u32), px: u32) -> Option<Pixels> {
+    if p.mask || p.apart.is_some() || p.w == 0 || p.h == 0 { return None; }
+    let (w, h) = fit(if full.0 > 0 && full.1 > 0 { full } else { (p.w * 99, p.h * 99) }, px, px);
+    // Where each of its rows or columns comes from: two neighbours when it grows, and everything it covers when it shrinks.
+    let from = |new: u32, old: u32| -> Vec<(usize, usize, u32)> { (0..new).map(|i| {
+        let (a, step) = (i as f32 * old as f32 / new as f32, old as f32 / new as f32);
+        if step > 1.0 { let n = (a + step).min(old as f32) as usize; return (a as usize, n.max(a as usize + 1) - 1, 256); }
+        let c = (a + step / 2.0 - 0.5).clamp(0.0, old as f32 - 1.0);
+        (c as usize, (c as usize + 1).min(old as usize - 1), (c.fract() * 256.0) as u32)
+    }).collect() };
+    let (xs, ys) = (from(w, p.w), from(h, p.h));
+    // Two bytes of a pixel at once, with room above each.
+    const TWO: u32 = 0xff00ff;
+    let at = |row: &[u8], x: usize| row.get(x * 4..x * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mix = |a: u32, b: u32, f: u32| {
+        let part = |a: u32, b: u32| (a & TWO) * (256 - f) + (b & TWO) * f >> 8 & TWO;
+        part(a, b) | part(a >> 8, b >> 8) << 8
+    };
+    let shrinks = w < p.w || h < p.h;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for &(y0, y1, fy) in &ys {
+        // A few of them are enough where there are many.
+        let rows: Vec<&[u8]> = if shrinks { (y0..=y1).step_by((y1 - y0) / 4 + 1).map(|y| p.row(y)).collect() } else { vec![p.row(y0), p.row(y1)] };
+        for &(x0, x1, fx) in &xs {
+            let v = if shrinks {
+                let (mut a, mut b, mut n) = (0, 0, 0);
+                for r in &rows { for x in (x0..=x1).step_by((x1 - x0) / 4 + 1) { let v = at(r, x); a += v & TWO; b += v >> 8 & TWO; n += 1; } }
+                (a & 0xffff) / n | (a >> 16) / n << 16 | (b & 0xffff) / n << 8 | (b >> 16) / n << 24
+            } else { mix(mix(at(rows[0], x0), at(rows[0], x1), fx), mix(at(rows[1], x0), at(rows[1], x1), fx), fy) };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Some(Pixels { id, w, h, mask: false, data: out.into(), apart: None })
+}
 
 /// Where something from the command line leads.
 #[derive(Debug, PartialEq)]
@@ -388,7 +493,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
+            best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch,
@@ -492,13 +597,33 @@ impl App {
         self.load(true);
     }
 
-    /// Closes the window, unless something isn't done yet.
-    pub fn close(&mut self, tx: &mut Tx) {
-        if self.jobs.is_empty() { self.save_tabs(); tx.close(); } else { self.dialog = Some(Dialog::Message("文件操作尚未完成".into(), "完成或取消后才能关闭".into())); }
+    pub fn jobs_open(&self) -> bool { matches!(self.listed, Listed::Own | Listed::Open) && !self.jobs.is_empty() }
+    pub fn flip_jobs(&mut self) { self.listed = if self.jobs_open() { Listed::Shut } else { Listed::Open }; }
+    /// Opens the list once something takes its time, and forgets about it when all is done. Says when to look again.
+    fn list_jobs(&mut self, now: Instant) -> Option<Duration> {
+        let first = self.at_work().map(|j| j.began).min();
+        let over = if self.listed == Listed::Open { self.jobs.is_empty() } else { first.is_none() };
+        if over { self.listed = Listed::Not; }
+        if self.listed != Listed::Not { return None; }
+        let left = LISTED.saturating_sub(now - first?);
+        if left.is_zero() { self.listed = Listed::Own; return None; }
+        Some(left)
     }
+    /// The jobs worth waiting for. Reaching a server isn't: it may never answer, and nothing is lost.
+    pub fn at_work(&self) -> impl Iterator<Item = &Job> { self.jobs.iter().filter(|j| j.label != "正在连接") }
+    /// Closes the window, but asks first if something is still going on.
+    pub fn ask_to_close(&mut self, tx: &mut Tx) {
+        if self.at_work().next().is_none() { self.save_tabs(); return tx.close(); }
+        // Asking again is no answer.
+        if matches!(self.dialog, Some(Dialog::Quit)) { return; }
+        while self.dialog.is_some() { self.cancel(); }
+        self.menu = None;
+        self.dialog = Some(Dialog::Quit);
+    }
+
     pub fn close_tab(&mut self, i: usize, tx: &mut Tx) {
         if self.choose.is_some() { return self.leave(); }
-        if self.tabs.len() == 1 { return self.close(tx); }
+        if self.tabs.len() == 1 { return self.ask_to_close(tx); }
         let t = self.tabs.remove(i);
         t.stop.store(true, Relaxed);
         self.unwatch(t.watch);
@@ -815,7 +940,7 @@ impl App {
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
         else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
         else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
-        else if actions::program(e) { let r = actions::start(&e.path); self.report(r); }
+        else if self.runs(e) { let r = actions::start(&e.path); self.report(r); }
         else if archive::is_archive(e.mime) && !self.apps.is_empty() && apps::for_mime(&self.apps, e.mime).is_empty() {
             let mut filter = TextEdit::new("");
             filter.focused = true;
@@ -823,6 +948,9 @@ impl App {
         }
         else { self.check("打不开文件", apps::open(std::slice::from_ref(&e.path))); }
     }
+
+    /// Whether a double click runs it. What opens AppImages, such as an installer, comes first. The menu still runs one.
+    fn runs(&self, e: &Entry) -> bool { actions::program(e) && (e.mime != "application/vnd.appimage" || apps::for_mime(&self.apps, e.mime).is_empty()) }
 
     pub fn open_chosen(&mut self, launch: bool) {
         let v = self.chosen();
@@ -974,10 +1102,14 @@ impl App {
             Read::Image(dir, ending) => {
                 let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "无法读取剪贴板里的图片"); return None };
                 let name = format!("图片_{}.{ending}", bowu_core::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
-                match ops::save_new(&dir, &name, &d) {
-                    Ok(p) => { self.did(Undo::Made(vec![p.clone()])); self.reveal_own(vec![p]); self.again(); }
-                    Err(e) => self.fail("粘贴失败", e.to_string()),
-                }
+                let (id, p) = self.job_for("正在粘贴", &[dir.join(&name)]);
+                self.jobs.last_mut().unwrap().on.push(dir.clone());
+                self.spawn(move || {
+                    let r = ops::save_new(&dir, &name, &d);
+                    // Until here the end of the program waits for it.
+                    drop(p);
+                    Some(Msg::Done(id, Kind::Copy, match r { Ok(p) => Report { made: vec![(p.clone(), p)], ..Report::default() }, Err(e) => Report { errors: vec![e.to_string()], ..Report::default() } }))
+                });
             }
         }
         None
@@ -1042,15 +1174,20 @@ impl App {
         r
     }
 
+    #[cfg(test)]
+    pub fn start_for_test(&mut self, v: &[(&'static str, u64, u64)]) { for (l, done, total) in v { let p = self.job(l).1; p.done.store(*done, Relaxed); p.total.store(*total, Relaxed); } }
     fn job(&mut self, label: &'static str) -> (u64, Arc<Progress>) {
         self.next += 1;
         let progress = Arc::<Progress>::default();
-        self.jobs.push(Job { id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false });
+        let mut left = LEFT.lock().unwrap();
+        left.retain(|p| p.strong_count() > 0);
+        left.push(Arc::downgrade(&progress));
+        self.jobs.push(Job { began: Instant::now(), id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: matches!(label, "复制" | "移动").then(|| Pace::new(Instant::now())) });
         (self.next, progress)
     }
 
     pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) {
-        let (id, p) = self.job_for(match kind { Kind::Copy => "正在复制", Kind::Move => "正在移动", Kind::Link => "正在创建链接" }, &sources);
+        let (id, p) = self.job_for(match kind { Kind::Copy => "复制", Kind::Move => "移动", Kind::Link => "正在创建链接" }, &sources);
         self.jobs.last_mut().unwrap().on.extend(sources.iter().filter_map(|p| p.file_name()).map(|n| dir.join(n)));
         self.spawn(move || Some(Msg::Done(id, kind, ops::transfer(kind, &sources, &dir, how, &p))));
     }
@@ -1058,9 +1195,10 @@ impl App {
     /// Copies files beside themselves. All of it is one step to undo.
     pub fn duplicate(&mut self, mut v: Vec<PathBuf>) {
         if v.is_empty() { return; }
-        let (id, p) = self.job_for("正在复制", &v);
+        let (id, p) = self.job_for("复制", &v);
         self.spawn(move || {
             let mut all = Report::default();
+            ops::plan(&v, &p);
             while let Some(d) = v.first().and_then(|p| p.parent()).map(PathBuf::from) {
                 let one: Vec<PathBuf>;
                 (one, v) = v.into_iter().partition(|p| p.parent() == Some(&d));
@@ -1084,11 +1222,11 @@ impl App {
     pub fn trash(&mut self) { if let Some(v) = self.to_trash() { self.trash_these(v); } }
     pub fn ask_trash(&mut self) { if let Some(v) = self.to_trash() { self.dialog = Some(Dialog::Trash(v)); } }
     fn trash_these(&mut self, v: Vec<PathBuf>) {
-        let (id, _) = self.job_for("正在移到回收站", &v);
+        let (id, p) = self.job_for("正在移到回收站", &v);
         self.step_off(&v);
         self.spent(&v);
         self.forget(v.clone());
-        self.spawn(move || { let (v, e) = ops::to_trash(&v); Some(Msg::Trashed(id, v, e)) });
+        self.spawn(move || { let (v, e) = ops::to_trash(&v, &p); Some(Msg::Trashed(id, v, e)) });
     }
 
     pub fn delete(&mut self, v: Vec<PathBuf>) {
@@ -1097,8 +1235,8 @@ impl App {
         self.forget(v.clone());
         let items = self.trash_items(&v);
         let in_trash = self.tab().loc == Loc::Trash;
-        let (id, _) = self.job_for("正在删除", &v);
-        self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items).err().into_iter().collect() } else { ops::delete(&v) })));
+        let (id, p) = self.job_for("正在删除", &v);
+        self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items, &p) } else { ops::delete(&v, &p) })));
     }
 
     fn trash_items(&self, v: &[PathBuf]) -> Vec<TrashItem> { self.tab().trash.iter().filter(|i| ops::trash_file(i).is_some_and(|p| v.contains(&p))).cloned().collect() }
@@ -1107,15 +1245,15 @@ impl App {
 
     pub fn restore(&mut self) {
         let items = self.trash_items(&self.chosen_paths());
-        let (id, _) = self.job("正在还原");
+        let (id, p) = self.job("正在还原");
         self.jobs.last_mut().unwrap().on = vec!["/".into()];
-        self.spawn(move || Some(Msg::Refresh(id, ops::restore(items).err().into_iter().collect())));
+        self.spawn(move || Some(Msg::Refresh(id, ops::restore(items, &p))));
     }
 
     pub fn empty_trash(&mut self) {
-        let (id, _) = self.job("正在清空回收站");
+        let (id, p) = self.job("正在清空回收站");
         self.jobs.last_mut().unwrap().on = vec!["/".into()];
-        self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().and_then(ops::purge).err().into_iter().collect())));
+        self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().map_or_else(|e| vec![e], |v| ops::purge(v, &p)))));
     }
 
     /// Remembers something to undo. What was undone before can't be redone after it.
@@ -1177,6 +1315,7 @@ impl App {
         self.jobs.last_mut().unwrap().on = u.touched();
         self.spawn(move || {
             let mut errors = vec![];
+            ops::plan(&u.moves().into_iter().filter(|(from, to)| from.parent() != to.parent()).map(|m| m.1).collect::<Vec<_>>(), &p);
             let other = u.back(&p, &mut errors);
             Some(Msg::Undone(id, errors, other, back))
         });
@@ -1241,7 +1380,7 @@ impl App {
             Tool::Png => self.convert("正在转换图片", actions::to_png),
             Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读取多媒体信息失败".into(), e) })); },
             Tool::Own => { let (id, _) = self.job_for("正在更改所有者", &v); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
-            Tool::CopyPath | Tool::Compress | Tool::Gif => {}
+            Tool::CopyPath | Tool::Compress | Tool::Gif | Tool::Upscale => {}
         }
     }
 
@@ -1383,6 +1522,11 @@ impl App {
             Dialog::NewDir(e) => self.place.take().map(|d| ops::new_dir(&d, e.text.trim())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::NewFile(e, t) => self.place.take().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
+            Dialog::Quit => {
+                for j in self.jobs.drain(..) { j.progress.cancel.store(true, SeqCst); }
+                self.gone = true;
+                return;
+            }
             Dialog::Delete(v) => { self.delete(v); return; }
             Dialog::Trash(v) => { self.trash_these(v); return; }
             Dialog::Overwrite(p) => { if let Some(d) = p.parent().map(Path::to_owned) { self.settle(vec![p], &d); } return; }
@@ -1429,13 +1573,13 @@ impl App {
         let d = self.dialog.as_ref()?;
         let v = answers(d);
         // Where Enter shouldn't choose for the user, it starts on the way out.
-        let first = || v.iter().position(|a| matches!(a, Act::Ok)).filter(|_| !matches!(d, Dialog::Overwrite(_))).or_else(|| v.iter().position(|a| matches!(a, Act::Cancel)));
+        let first = || v.iter().position(|a| matches!(a, Act::Ok)).filter(|_| !matches!(d, Dialog::Overwrite(_) | Dialog::Quit)).or_else(|| v.iter().position(|a| matches!(a, Act::Cancel)));
         self.picked.filter(|p| p.0 == std::mem::discriminant(d) && p.1 < v.len()).map(|p| p.1).or_else(first)
     }
     /// A key in a dialog that no field takes. One that's `held` down moves on, but presses nothing.
     pub fn dialog_key(&mut self, key: &Key, m: Mods, held: bool) -> bool {
         let Some(d) = &self.dialog else { return false };
-        let (v, kind, plain) = (answers(d), std::mem::discriminant(d), matches!(d, Dialog::Delete(_) | Dialog::Trash(_) | Dialog::EmptyTrash | Dialog::Overwrite(_)));
+        let (v, kind, plain) = (answers(d), std::mem::discriminant(d), matches!(d, Dialog::Delete(_) | Dialog::Trash(_) | Dialog::EmptyTrash | Dialog::Overwrite(_) | Dialog::Quit));
         let (Some(at), n) = (self.picked(), v.len()) else {
             match key { Key::Escape => self.cancel(), Key::Enter if !held && !matches!(d, Dialog::OpenWith { .. }) => self.confirm(), _ => return false }
             return true;
@@ -1477,10 +1621,15 @@ impl App {
             let sum = paths.iter().map(|p| ops::total_size(p, &st)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             Some(Msg::Size(sum, st))
         });
+        // A drive that's gone answers late or never, so nothing here is asked for while drawing.
+        if let [e] = &entries[..] {
+            let (p, link, st) = (e.path.clone(), e.is_link, stop.clone());
+            self.spawn(move || Some(Msg::Of((actions::owner(&p), if link { std::fs::read_link(&p).map_or(String::new(), |t| t.display().to_string()) } else { String::new() }), st)));
+        }
         let folder = match &entries[..] { [e] if e.is_dir && !trash => Some(e.path.clone()), _ => None };
         let free = folder.is_some().then_some(None);
         if let Some(p) = folder { let st = stop.clone(); self.spawn(move || Some(Msg::Free(bowu_core::free_space(&p), st))); }
-        self.dialog = Some(Dialog::Properties { entries, size: None, free, trash, stop });
+        self.dialog = Some(Dialog::Properties { entries, size: None, free, of: Default::default(), trash, stop });
     }
 
     pub fn set_mode(&mut self, change: impl FnOnce(u32) -> u32) {
@@ -1506,8 +1655,16 @@ impl App {
 
     // View settings
 
-    pub fn zoom(&mut self, by: isize) { self.prefs.zoom = self.prefs.zoom.saturating_add_signed(by).min(ZOOM.len() - 1); self.prefs.save(); }
+    pub fn zoom(&mut self, by: isize) { self.prefs.zoom = self.prefs.zoom.saturating_add_signed(by).min(ZOOM.len() - 1); self.prefs.save(); self.turn(); }
     pub fn set_prefs(&mut self, f: impl FnOnce(&mut Prefs)) { f(&mut self.prefs); self.prefs.save(); self.arrange_all(); }
+    /// The files are about to be shown in another size.
+    pub fn turn(&mut self) {
+        let now = Instant::now();
+        self.sized.set(Some((now, self.sized.get().is_some_and(|s| now - s.0 < Duration::from_millis(250)))));
+        self.turned = true;
+    }
+    /// When the size may be asked for, if one follows another right now and only the last will be needed.
+    pub fn turning(&self) -> Option<Instant> { self.sized.get().filter(|s| s.1).map(|s| s.0 + Duration::from_millis(120)).filter(|t| *t > Instant::now()) }
     /// Shows or hides the preview beside the files, where there can be one.
     pub fn toggle_preview(&mut self) {
         if self.prefs.view == View::Columns { return; }
@@ -1529,16 +1686,26 @@ impl App {
         self.ask_pic(key, !icon as usize);
         None
     }
-    fn ask_pic(&self, key: (PathBuf, u32, bool), who: usize) {
+    fn ask_pic(&self, key: (PathBuf, u32, bool), who: usize) -> u32 {
         let id = self.ui.next_id();
         self.decoders[who].ask(Want { id, file: key.0.clone(), px: key.1, high: key.1, mask: key.2, stop: None });
         self.asked.borrow_mut().insert(id, key.clone());
-        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon: who == 0 }));
+        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon: who == 0, full: Cell::default() }));
+        id
     }
     /// Forgets pictures that aren't on screen, once they take this much.
     pub fn trim_pictures(&self, most: usize) {
+        self.rough.borrow_mut().retain(|_, p| p.1 == self.frame);
         let mut v = self.pics.borrow_mut();
-        if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none()); v.shrink_to_fit(); self.quick.borrow_mut().clear(); }
+        if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most {
+            v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none());
+            v.shrink_to_fit();
+            self.quick.borrow_mut().clear();
+            // Where the largest is gone, a smaller one may still be there.
+            let mut best = HashMap::new();
+            for (k, p) in v.iter().filter(|(_, p)| !p.icon && p.pixels.borrow().is_some()) { let b = best.entry(&k.0).or_insert((k.1, p)); if b.0 < k.1 { *b = (k.1, p); } }
+            *self.best.borrow_mut() = best.into_iter().map(|(f, b)| (f.clone(), Rc::downgrade(b.1))).collect();
+        }
     }
     /// Waits a moment for icons on their way. True if anything came, which may be something else.
     pub fn await_icons(&mut self, most: Duration) -> bool {
@@ -1574,7 +1741,7 @@ impl App {
     /// The largest picture there is of a file so far. Something larger than what's in the folder is made once nothing else is.
     pub fn best_thumb(&self, e: &Entry) -> Option<Rc<Pixels>> {
         const LARGE: f32 = 256.0;
-        if let Some(p) = self.thumb(e, LARGE / self.scale.get(), Turn::Later) { return Some(p); }
+        if let Some(p) = self.thumb_now(e, LARGE / self.scale.get(), Turn::Later, false) { return Some(p); }
         let known = self.thumbs.borrow();
         let Some((_, Thumb::File(f))) = known.get(&e.path) else { return None };
         self.pics.borrow().iter().filter(|(k, _)| k.0 == *f).filter_map(|(_, p)| { let q = p.pixels.borrow().clone()?; p.used.set(self.frame); Some(q) }).max_by_key(|p| p.w.max(p.h))
@@ -1596,7 +1763,9 @@ impl App {
     }
 
     /// A preview once there is one. Asking starts making it.
-    pub fn thumb(&self, e: &Entry, size: f32, ask: Turn) -> Option<Rc<Pixels>> {
+    pub fn thumb(&self, e: &Entry, size: f32, ask: Turn) -> Option<Rc<Pixels>> { self.thumb_now(e, size, ask, true) }
+    /// `rough` is whether one of another size does until the right one is there.
+    fn thumb_now(&self, e: &Entry, size: f32, ask: Turn, rough: bool) -> Option<Rc<Pixels>> {
         // Every byte of a remote file comes over the wire.
         let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
@@ -1604,11 +1773,17 @@ impl App {
         match self.thumbs.borrow().get(&e.path) {
             Some((m, t)) if *m == e.modified || self.busy(e) => {
                 let (Thumb::File(f), px) = (t, (size * self.scale.get()).round() as u32) else { return None };
-                if ask == Turn::Now { return self.pic(f.clone(), px, false, false); }
                 let key = (f.clone(), px, false);
-                if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.borrow().clone(); }
+                let there = self.pics.borrow().get(&key).map(|p| { p.used.set(self.frame); p.pixels.borrow().clone() });
+                if let Some(p) = there { return p.or_else(|| rough.then(|| self.roughly(&key)).flatten()); }
+                let rough = rough.then(|| self.roughly(&key)).flatten();
+                if rough.is_some() && let Some(t) = self.turning() { self.settle.set(Some(self.settle.get().map_or(t, |o| o.min(t)))); return rough; }
+                if ask == Turn::Now {
+                    if rough.is_some() { self.finer.borrow_mut().push(key); } else { let id = self.ask_pic(key, 1); self.bare.borrow_mut().insert(id); }
+                    return rough;
+                }
                 if ask == Turn::Later && self.rests() && (key.0 != e.path || !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
-                return None;
+                return rough;
             }
             _ => {}
         }
@@ -1621,6 +1796,34 @@ impl App {
         // Two at a time leave the rest of the machine alone.
         if work.busy < 2 { work.busy += 1; self.make_thumbs(false); }
         None
+    }
+
+    /// A preview made from one of another size.
+    fn roughly(&self, key: &(PathBuf, u32, bool)) -> Option<Rc<Pixels>> {
+        let best = self.best.borrow();
+        let from = best.get(&key.0)?.upgrade()?;
+        from.used.set(self.frame);
+        if let Some((p, used)) = self.rough.borrow_mut().get_mut(key) { *used = self.frame; return Some(p.clone()); }
+        let p = Rc::new(resized(from.pixels.borrow().as_ref()?, self.ui.next_id(), from.full.get(), key.1)?);
+        self.rough.borrow_mut().insert(key.clone(), (p.clone(), self.frame));
+        Some(p)
+    }
+    /// Asks for what's to replace the rough ones, once the frame has asked for everything else.
+    pub fn ask_finer(&self) {
+        for k in self.finer.take() { if !self.pics.borrow().contains_key(&k) { self.ask_pic(k, 1); } }
+    }
+    /// Waits a moment for previews on their way, and longer for those that would show as an icon although they've been made.
+    pub fn await_thumbs(&mut self) {
+        let start = Instant::now();
+        let bare = self.bare.take();
+        self.ask_finer();
+        loop {
+            let (all, some) = { let (asked, pics) = (self.asked.borrow(), self.pics.borrow()); (asked.values().any(|k| pics.get(k).is_some_and(|p| !p.icon)), asked.keys().any(|k| bare.contains(k))) };
+            if !all { return; }
+            let end = start + Duration::from_millis(if some { 250 } else { 40 });
+            let Ok(m) = self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) else { return };
+            self.handle(m);
+        }
     }
 
     /// A thread that makes previews until there's nothing left to do.
@@ -1679,10 +1882,15 @@ impl App {
     // Messages
 
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        let mut any = !self.jobs.is_empty();
+        let (mut any, listed) = (!self.jobs.is_empty(), self.listed);
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         if self.dialog.is_none() && let Some(m) = self.unsaid.pop_front() { self.handle(m); any = true; }
+        // What was in the way of closing is done.
+        if self.gone || matches!(self.dialog, Some(Dialog::Quit)) && self.at_work().next().is_none() { self.save_tabs(); tx.close(); return false; }
         let (cur, now) = (self.cur, Instant::now());
+        if let Some(t) = self.list_jobs(now) { tx.wake_after(t); }
+        any |= self.listed != listed;
+        for j in &mut self.jobs { if let Some(p) = &mut j.pace { p.see(now, j.progress.done.load(Relaxed), j.progress.total.load(Relaxed)); } }
         if let Some(t) = self.settle.get() { if t > now { tx.wake_after(t - now); } else { self.settle.set(None); any = true; } }
         for t in [self.preview.next(), self.over.next(), self.above.next()].into_iter().flatten() { if t > now { tx.wake_after(t - now); } else { any = true; } }
         self.hide_quick(tx.is_hidden());
@@ -1697,7 +1905,7 @@ impl App {
             if self.tabs[i].search.is_none() { self.cur = i; self.load(false); any = true; }
         }
         self.cur = cur;
-        if !self.jobs.is_empty() { tx.wake_after(Duration::from_millis(150)); }
+        if !self.jobs.is_empty() { tx.wake_after(Duration::from_millis(250)); }
         any
     }
 
@@ -1712,12 +1920,8 @@ impl App {
 
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
         self.jobs.retain(|j| j.id != id);
-        if self.jobs.len() < 2 { self.jobs_open = false; }
         if !errors.is_empty() {
-            let more = errors.len().saturating_sub(8);
-            let mut s = errors.into_iter().take(8).collect::<Vec<_>>().join("\n");
-            if more > 0 { s.push_str(&format!("\n还有 {more} 个错误")); }
-            self.fail("部分文件处理失败", s);
+            self.fail("部分文件处理失败", brief(errors));
         }
     }
 
@@ -1845,17 +2049,27 @@ impl App {
             }
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
+            Msg::Of(v, st) => if let Some(Dialog::Properties { of, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *of = v; },
             Msg::Free(n, st) => if let Some(Dialog::Properties { free, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *free = n.map(Some); },
             Msg::Thumb(p, m, t) => {
                 self.thumb_queue.lock().unwrap().doing.remove(&p);
-                if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); }
+                if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); self.rough.borrow_mut().retain(|k, _| k.0 != *f); self.best.borrow_mut().remove(f); }
                 self.thumbs.borrow_mut().insert(p, (m, t.map_or(Thumb::None, Thumb::File)));
             }
             Msg::Preview(at, serial, e, l) => self.looked(at, serial, e, l),
             Msg::Live(serial, m) => self.heard(serial, m),
             Msg::Pixels(g) => {
                 let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
-                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() { *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None })); }
+                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() {
+                    p.full.set(g.full);
+                    *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }));
+                    self.rough.borrow_mut().remove(&k);
+                    if !p.icon {
+                        let mut best = self.best.borrow_mut();
+                        let more = best.get(&k.0).and_then(|b| b.upgrade()).is_none_or(|b| b.pixels.borrow().as_ref().is_none_or(|b| b.w <= g.w));
+                        if more { best.insert(k.0.clone(), Rc::downgrade(p)); }
+                    }
+                }
                 self.decode_later();
             }
         }
@@ -1884,10 +2098,19 @@ impl App {
     }
 }
 
+/// Every job there still is, for the end of the program.
+static LEFT: Mutex<Vec<std::sync::Weak<Progress>>> = Mutex::new(vec![]);
+/// Cancels them, however the window went, and waits while each cleans up after itself. Not forever: a share that's gone may never answer.
+pub fn end_jobs() {
+    let until = Instant::now() + Duration::from_secs(60);
+    for p in LEFT.lock().unwrap().iter().filter_map(|p| p.upgrade()) { p.cancel.store(true, SeqCst); }
+    while LEFT.lock().unwrap().iter().any(|p| p.strong_count() > 0) && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
+}
+
 /// The buttons of a dialog that only asks something, in their order. None where there's one button, or a field to type in.
 pub fn answers(d: &Dialog) -> Vec<Act> {
     match d {
-        Dialog::Delete(_) | Dialog::Trash(_) | Dialog::EmptyTrash | Dialog::Overwrite(_) => vec![Act::Cancel, Act::Ok],
+        Dialog::Delete(_) | Dialog::Trash(_) | Dialog::EmptyTrash | Dialog::Overwrite(_) | Dialog::Quit => vec![Act::Cancel, Act::Ok],
         // With a single file, skipping is the same as cancelling.
         Dialog::Conflict { sources, .. } => [Act::Cancel].into_iter().chain((sources.len() > 1).then_some(Act::Pick(Conflict::Skip))).chain([Act::Pick(Conflict::KeepBoth), Act::Pick(Conflict::Replace)]).collect(),
         Dialog::Actions => vec![Act::Action(None), Act::Cancel],
@@ -1895,6 +2118,23 @@ pub fn answers(d: &Dialog) -> Vec<Act> {
         _ => vec![],
     }
 }
+/// Errors in a few lines. Those that say the same of many files become one.
+fn brief(errors: Vec<String>) -> String {
+    let mut v: Vec<(String, String, usize)> = vec![];
+    let split = |e: &str| e.rsplit_once('：').map_or((String::new(), e.to_owned()), |(a, b)| (a.to_owned(), b.to_owned()));
+    let mut many: HashMap<String, usize> = HashMap::new();
+    for e in &errors { *many.entry(split(e).1).or_default() += 1; }
+    // A few are named one by one.
+    let most = if errors.len() > 8 { 1 } else { 3 };
+    for (of, what) in errors.iter().map(|e| split(e)) {
+        match v.iter_mut().find(|x| x.1 == what && many[&what] > most) { Some(x) => x.2 += 1, None => v.push((of, what, 1)) }
+    }
+    let more: usize = v.iter().skip(8).map(|x| x.2).sum();
+    let mut s: Vec<String> = v.into_iter().take(8).map(|(of, what, n)| match (&of[..], n) { ("", _) => what, (_, 1) => format!("{of}：{what}"), _ => format!("{of} 等 {n} 项：{what}") }).collect();
+    if more > 0 { s.push(format!("还有 {more} 个错误")); }
+    s.join("\n")
+}
+
 pub const REPO: &str = "https://github.com/Shorin-Linux/bowu";
 
 pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
@@ -1972,6 +2212,96 @@ pub mod tests {
     fn say(s: &mut App, t: &str) { key(s, Key::Text(t.into()), false); }
 
     #[test]
+    fn a_job_says_calmly_how_long() {
+        let t = Instant::now();
+        let run = |rate: fn(u64) -> u64, total: u64, secs: u64| {
+            let (mut p, mut done, mut v) = (Pace::new(t), 0, vec![]);
+            for i in 0..secs * 4 { done = (done + rate(i) / 4).min(total); p.see(t + Duration::from_millis(i * 250), done, total); v.push((p.speed.map(|s| s.0), p.left)); }
+            v
+        };
+        const MB: u64 = 1 << 20;
+        // Only the percentage for what's done in a few seconds.
+        assert!(run(|_| 100 * MB, 500 * MB, 5).iter().all(|v| *v == (None, None)));
+        // Pieces come unevenly, yet the time only goes down, in even steps.
+        let v = run(|i| if i % 4 == 0 { 96 * MB } else { 0 }, 2400 * MB, 98);
+        let left: Vec<u64> = v.iter().filter_map(|v| v.1).collect();
+        assert!(v[..12].iter().all(|v| v.1.is_none()) && left.len() > 300, "{}", left.len());
+        assert!(left.windows(2).all(|w| w[1] <= w[0]) && left.iter().all(|s| s % 10 == 0), "{left:?}");
+        assert!(v.iter().filter_map(|v| v.0).all(|s| (18 * MB..32 * MB).contains(&s)));
+        // Nothing about the time when nothing moves.
+        let v = run(|i| if i < 40 { 20 * MB } else { 0 }, 2400 * MB, 30);
+        assert_eq!(v.last().unwrap(), &(Some(0), None));
+        assert_eq!([59.0, 61.0, 3500.0, 3900.0].map(Pace::round), [60, 120, 3540, 3900]);
+    }
+
+    #[test]
+    fn the_list_of_jobs_comes_and_goes() {
+        let (mut s, _) = app("listed", "a");
+        let t = Instant::now();
+        let at = |s: &mut App, ms: u64| { let w = s.list_jobs(t + Duration::from_millis(ms)); (s.jobs_open(), w.is_some()) };
+        let job = |s: &mut App, label, ms: u64| { let id = s.job(label).0; s.jobs.last_mut().unwrap().began = t + Duration::from_millis(ms); id };
+        assert_eq!(at(&mut s, 0), (false, false));
+        // A quick one never shows it, and waiting for others doesn't either.
+        let a = job(&mut s, "复制", 0);
+        assert_eq!(at(&mut s, 499), (false, true));
+        s.end_job(a, vec![]);
+        let c = job(&mut s, "正在连接", 0);
+        assert_eq!(at(&mut s, 5000), (false, false));
+        let a = job(&mut s, "复制", 5000);
+        assert_eq!((at(&mut s, 5499), at(&mut s, 5500)), ((false, true), (true, false)));
+        // Closed by hand it stays so, whatever comes, until all of them are done.
+        s.flip_jobs();
+        let b = job(&mut s, "移动", 6000);
+        s.end_job(a, vec![]);
+        assert_eq!(at(&mut s, 9000), (false, false));
+        s.end_job(b, vec![]);
+        at(&mut s, 9000);
+        let a = job(&mut s, "移动", 9000);
+        assert_eq!((at(&mut s, 9100), at(&mut s, 9600)), ((false, true), (true, false)));
+        s.end_job(a, vec![]);
+        assert_eq!(at(&mut s, 9700), (false, false));
+        // By hand it opens at once, for anything.
+        s.flip_jobs();
+        assert_eq!(at(&mut s, 9800), (true, false));
+        s.end_job(c, vec![]);
+        assert_eq!((at(&mut s, 9900), s.listed), ((false, false), Listed::Not));
+    }
+
+    #[test]
+    fn many_errors_are_told_in_a_few_lines() {
+        let all = |v: Vec<String>| brief(v);
+        let same: Vec<String> = ["写入失败：坏了".into(), "已移动 1 项，99 项未移动".into()].into_iter().chain((0..99).map(|i| format!("/a/{i}：权限不足"))).chain(["/b：别的".into()]).collect();
+        assert_eq!(all(same), "写入失败：坏了\n已移动 1 项，99 项未移动\n/a/0 等 99 项：权限不足\n/b：别的");
+        assert_eq!(all((0..3).map(|i| format!("/a/{i}：权限不足")).collect()), "/a/0：权限不足\n/a/1：权限不足\n/a/2：权限不足");
+        assert_eq!(all((0..12).map(|i| format!("/a：{i}")).collect()).lines().last(), Some("还有 4 个错误"));
+        // With many of them two of a kind are enough.
+        assert_eq!(all((0..12).map(|i| format!("/a/{i}：{}", i / 2)).collect()).lines().count(), 6);
+    }
+
+    #[test]
+    fn closing_asks_while_there_are_jobs() {
+        let (mut s, d) = app("quit", "a b");
+        let (_, p) = s.job_for("复制", &[d.join("a")]);
+        s.dialog = Some(Dialog::Quit);
+        let other = Arc::downgrade(&p);
+        s.confirm();
+        assert!(p.cancel.load(Relaxed) && s.jobs.is_empty() && s.gone);
+        drop(p);
+        assert_eq!(other.strong_count(), 0);
+        // One that failed is told of instead.
+        let (id, _) = s.job_for("复制", &[d.join("a")]);
+        s.dialog = Some(Dialog::Quit);
+        s.end_job(id, vec!["x".into()]);
+        assert!(matches!(s.dialog, Some(Dialog::Message(..))));
+        // Nobody waits for a server.
+        s.dialog = None;
+        s.job("正在连接");
+        assert_eq!(s.at_work().count(), 0);
+        s.job("正在移除");
+        assert_eq!(s.at_work().count(), 1);
+    }
+
+    #[test]
     fn the_trash_gets_what_it_asked_about() {
         let (mut s, d) = app("ask", "a b c sub/x sub/y");
         on(&mut s, d.join("b"));
@@ -2017,8 +2347,8 @@ pub mod tests {
         let far = d.join("to");
         let conflict = |n: usize| Dialog::Conflict { kind: Kind::Copy, sources: vec![d.join("a"); n], dir: far.clone(), names: vec!["a".into()] };
         let show = |a: &Act| match a { Act::Ok => "ok", Act::Cancel => "cancel", Act::Pick(Conflict::Skip) => "skip", Act::Pick(Conflict::KeepBoth) => "both", Act::Pick(Conflict::Replace) => "replace", Act::Action(None) => "add", Act::OpenUrl(_) => "url", _ => "?" };
-        let all: [(Dialog, &str, &str); 8] = [
-            (Dialog::Delete(vec![]), "cancel ok", "ok"), (Dialog::Trash(vec![]), "cancel ok", "ok"), (Dialog::EmptyTrash, "cancel ok", "ok"), (Dialog::Overwrite(d.join("a")), "cancel ok", "cancel"),
+        let all: [(Dialog, &str, &str); 9] = [
+            (Dialog::Delete(vec![]), "cancel ok", "ok"), (Dialog::Trash(vec![]), "cancel ok", "ok"), (Dialog::EmptyTrash, "cancel ok", "ok"), (Dialog::Overwrite(d.join("a")), "cancel ok", "cancel"), (Dialog::Quit, "cancel ok", "cancel"),
             (conflict(1), "cancel both replace", "cancel"), (conflict(2), "cancel skip both replace", "cancel"), (Dialog::Actions, "add cancel", "cancel"), (Dialog::About, "url cancel", "cancel"),
         ];
         for (q, order, first) in all {
@@ -2132,6 +2462,48 @@ pub mod tests {
         s.thumb(&v[1], 40.0, Turn::Later);
         for (e, f) in [(&v[0], d.join("made.png")), (&v[2], v[2].path.clone())] { s.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::File(f))); s.thumb(e, 40.0, Turn::Later); }
         assert_eq!(*s.wishes.borrow(), (vec![], vec![(d.join("made.png"), 40)]));
+    }
+
+    #[test]
+    fn a_preview_stays_in_every_size() {
+        let of = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| Pixels { id: 1, w, h, mask: false, data: (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| f(x, y)).collect::<Vec<u8>>().into(), apart: None };
+        let halves = of(20, 15, &|x, _| if x < 10 { [200, 0, 0, 200] } else { [0, 100, 0, 255] });
+        for (full, px, size) in [((1600, 1200), 64, (64, 48)), ((1600, 1200), 7, (7, 5)), ((40, 30), 64, (40, 30)), ((0, 0), 64, (64, 48))] {
+            let p = resized(&halves, 2, full, px).unwrap();
+            assert_eq!(((p.w, p.h), p.data.len() as u32), (size, size.0 * size.1 * 4));
+            assert_eq!((&p.data[..4], &p.data[p.data.len() - 4..]), (&[200, 0, 0, 200][..], &[0, 100, 0, 255][..]));
+        }
+        assert!(resized(&of(3, 2, &|_, _| [9; 4]), 2, (3000, 1), 64).is_some_and(|p| (p.w, p.h) == (64, 1)));
+
+        let (mut s, d) = app("sizes", "one.png two.png");
+        let v: Vec<Entry> = s.tab().entries.clone();
+        for e in &v { s.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::File(e.path.clone()))); }
+        let come = |s: &mut App, e: &Entry, w: u32| {
+            let k = (e.path.clone(), w, false);
+            let id = s.asked.borrow().iter().find(|a| *a.1 == k).map(|a| *a.0).unwrap();
+            s.handle(Msg::Pixels(Got { id, w, h: w / 2, mask: false, full: (800, 400), data: vec![255; (w * w / 2 * 4) as usize] }));
+        };
+        let size = |s: &App, w: f32| s.thumb(&v[0], w, Turn::Now).map(|p| (p.w, p.h));
+        assert!(size(&s, 20.0).is_none() && s.bare.borrow().len() == 1);
+        come(&mut s, &v[0], 20);
+        // Another size is made from it, and the right one takes its place.
+        assert_eq!(size(&s, 64.0), Some((64, 32)));
+        s.ask_finer();
+        let rough = s.thumb(&v[0], 64.0, Turn::Now).unwrap().id;
+        come(&mut s, &v[0], 64);
+        assert!(s.thumb(&v[0], 64.0, Turn::Now).is_some_and(|p| p.id != rough) && s.rough.borrow().is_empty() && s.bare.borrow().len() == 1);
+        // The largest is dropped, but there's a smaller one.
+        s.frame += 1;
+        size(&s, 20.0);
+        s.trim_pictures(0);
+        assert_eq!((s.pics.borrow().len(), size(&s, 48.0)), (1, Some((48, 24))));
+        // Several steps in a row ask for the last one only.
+        (s.turn(), s.turn());
+        assert_eq!(size(&s, 96.0), Some((96, 48)));
+        assert!(!s.finer.borrow().iter().any(|k| k.1 == 96) && s.settle.get().is_some());
+        // One that's written anew has nothing to do with the old one.
+        s.handle(Msg::Thumb(v[0].path.clone(), v[0].modified, Some(d.join("one.png"))));
+        assert!(s.best.borrow().is_empty() && s.rough.borrow().is_empty());
     }
 
     #[test]
@@ -2432,6 +2804,24 @@ pub mod tests {
     }
 
     #[test]
+    fn an_appimage_opens_with_its_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, d) = app("appimage", "a.AppImage b.AppImage tool");
+        std::fs::write(d.join("tool"), b"\x7fELF\0").unwrap();
+        for (n, x) in [("a.AppImage", 0o755), ("b.AppImage", 0o644), ("tool", 0o755)] {
+            std::fs::set_permissions(d.join(n), std::fs::Permissions::from_mode(x)).unwrap();
+        }
+        s.load(true);
+        wait(&mut s);
+        let e = |s: &App, n: &str| s.shown().find(|e| e.name == n).unwrap().clone();
+        s.apps = Arc::default();
+        assert_eq!(e(&s, "a.AppImage").mime, "application/vnd.appimage");
+        assert_eq!(["a.AppImage", "b.AppImage", "tool"].map(|n| s.runs(&e(&s, n))), [true, false, true]);
+        let one = |m: &str| Program { id: "x.desktop".into(), name: "x".into(), icon: String::new(), file: PathBuf::new(), mimes: vec![m.into()] };
+        s.apps = Arc::new(vec![one("application/vnd.appimage"), one("application/x-executable")]);
+        assert_eq!(["a.AppImage", "b.AppImage", "tool"].map(|n| s.runs(&e(&s, n))), [false, false, true]);
+    }
+    #[test]
     fn a_menu_opens_with_nothing_lit() {
         let (mut s, d) = app("unlit", "a c");
         on(&mut s, d.join("a"));
@@ -2494,6 +2884,27 @@ pub mod tests {
         let r = ops::transfer(Kind::Move, &[d.join("a/x"), d.join("c/x")], &d.join("c"), Conflict::Replace, &Progress::default());
         assert!(r.replaced.is_empty() && r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(std::fs::read_to_string(d.join("c/x")).unwrap(), d.join("c/x").to_str().unwrap());
+    }
+
+    #[test]
+    fn moves_are_taken_back_together() {
+        let (_, d) = app("back", "a/1 b/1 to/1");
+        let at = |n: &str| d.join(n);
+        for (f, s) in [("a/x", "1"), ("a/x (1)", "2"), ("b/x", "3")] { std::fs::write(at(f), s).unwrap(); }
+        let all = ["a/x", "a/x (1)", "b/x"].map(at);
+        let r = ops::transfer(Kind::Move, &all, &at("to"), Conflict::KeepBoth, &Progress::default());
+        assert!(r.errors.is_empty() && !at("a/x").exists());
+        let p = Progress::default();
+        let u = Undo::Move(r.made);
+        let Undo::Move(again) = u.back(&p, &mut vec![]) else { panic!() };
+        assert_eq!((again.len(), names(&at("to")).len()), (3, 1));
+        assert_eq!(all.map(|f| std::fs::read_to_string(f).unwrap()), ["1", "2", "3"]);
+        // All of it is counted from the start.
+        let p = Progress::default();
+        ops::plan(&[at("a"), at("b")], &p);
+        let all = p.total.load(Relaxed);
+        for f in ["a/x", "b/x"] { ops::transfer(Kind::Copy, &[at(f)], &at("to"), Conflict::KeepBoth, &p); assert_eq!(p.total.load(Relaxed), all); }
+        assert_eq!(p.done.load(Relaxed), 2);
     }
 
     #[test]
@@ -2732,6 +3143,27 @@ pub mod tests {
         wait(&mut s);
         (s.band, s.drop_on) = (Some([0.0; 4]), Some("x".into()));
         assert!(s.open_quick() && s.band.is_none() && s.drop_on.is_none());
+    }
+
+    #[test]
+    fn moving_right_opens_no_file() {
+        let (mut s, d) = app("into", "a.zip");
+        // Without a program for it, opening asks for one.
+        s.apps = vec![Program { id: "x.desktop".into(), name: "x".into(), icon: String::new(), file: PathBuf::new(), mimes: vec!["text/plain".into()] }].into();
+        s.go_in();
+        assert!(s.dialog.is_none());
+        s.open_quick();
+        s.quick_key(&Key::Text("l".into()), Default::default(), false);
+        assert!(s.dialog.is_none() && s.large.is_some());
+        s.quick_key(&Key::Text("o".into()), Default::default(), false);
+        assert!(matches!(s.dialog, Some(Dialog::OpenWith { .. })) && s.large.is_none());
+        s.dialog = None;
+        std::fs::remove_file(d.join("a.zip")).unwrap();
+        std::fs::create_dir(d.join("b")).unwrap();
+        s.load(true);
+        wait(&mut s);
+        s.go_in();
+        assert_eq!(s.dir(), Some(d.join("b")));
     }
 
     #[test]

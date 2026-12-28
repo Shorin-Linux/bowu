@@ -9,7 +9,7 @@ use bowu_core::mime::describe;
 use bowu_core::ops::Conflict;
 use bowu_core::places::{Place, Target};
 use bowu_core::theme::Rgba;
-use bowu_core::{actions, archive, custom};
+use bowu_core::{archive, custom};
 use bowu_ui::edit::TextEdit;
 use bowu_ui::el::{Color, Cut, col, el, field, fit, picture, row, text};
 use bowu_ui::font::Style;
@@ -84,12 +84,12 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let b = &mut s.ui.side[2];
     match at { Some(at) => b.update(at, on), None => b.off() }
     let s = &*s;
-    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l) }));
+    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l, w - SIDE) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l, w)).child(main);
     root = root.children(s.ui.sort().map(|d| lifted(s, &l, d)));
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
-    if s.jobs_open && !s.jobs.is_empty() { root = root.child(jobs(s, &l).shown(f.jobs.shown())); }
+    if s.jobs_open() { root = root.child(jobs(s, &l, p, w, h).shown(f.jobs.shown())); }
     let whole = || col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     // The large preview is below the dialogs, and has a veil of its own.
     let shade = if s.large.is_some() { f.shade.shown().max(f.shade.left()) } else { f.shade.left() };
@@ -180,7 +180,7 @@ fn place(s: &App, l: &Look, p: Place, key: String) -> El {
     let mut r = row().key(key.clone()).h(34.0).grow(1.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if drop { l.selected } else if here { l.on } else { NONE })
         .child(glyph(s, p.icon, 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
     if !here { r = r.hover(l.hover); }
-    if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label(if p.drive.is_some() { "安全移除" } else { "卸载" }).size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
+    if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label("卸载").size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
     row().key(key).label(p.label.clone()).h(PLACE_H).w_full().px(8.0).center_y().child(r).on_press(Act::Place(p))
 }
 
@@ -257,7 +257,7 @@ pub fn filter_name(f: &Filter) -> String {
 
 /// What's going on, whatever is chosen.
 fn news(s: &App) -> Option<String> {
-    s.jobs.first().map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| "正在读取…".into()))
+    s.jobs.first().filter(|_| !s.jobs_open()).map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| "正在读取…".into()))
 }
 /// What the main button would take.
 fn picked_text(s: &App, c: &Choose) -> String {
@@ -312,41 +312,73 @@ fn footer(s: &App, l: &Look, c: &Choose, w: f32) -> El {
         .child(if on { main.hover(a(l.view, 0.15)).on_press(Act::Accept) } else { main }))
 }
 
-fn status(s: &App, l: &Look) -> El {
+fn status(s: &App, l: &Look, w: f32) -> El {
     let mode = s.tab().visual.as_ref().map(|_| row().h(20.0).px(8.0).center().radius(6.0).fill(l.accent).child(text("可视", l.small * 0.95, l.accent_text)));
-    let r = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
-    match &s.jobs[..] {
-        [] => r,
-        [j] => r.child(text(done(j).map_or(j.label.into(), |f| format!("{} {:.0}%", j.label, f * 100.0)), l.small, l.text)).child(bar(l, done(j).unwrap_or(0.0), 90.0)).child(stop(s, l, j)),
-        all => {
-            let f = all.iter().filter_map(done).sum::<f32>() / all.len() as f32;
-            r.child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if s.jobs_open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
-                .child(text(format!("{} 个任务 {:.0}%", all.len(), f * 100.0), l.small, l.text)).child(bar(l, f, 90.0)).child(glyph(s, if s.jobs_open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
-        }
-    }
+    let own = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
+    if s.jobs.is_empty() { return own; }
+    let (n, f, open) = (s.jobs.len(), together(&s.jobs), s.jobs_open());
+    let says = match f { Some(f) => format!("{n} 个任务 {}", percent(f)), None => format!("{n} 个任务") };
+    own.child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
+        .child(text(says, l.small, l.text)).children((w >= 240.0).then(|| bar(l, f.unwrap_or(0.0), if w < 320.0 { 40.0 } else { 90.0 }))).child(glyph(s, if open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
 }
 
-/// How far a job is, once that's known.
+/// How far a job is, once that's known. Comparing at its end is told apart, so that it never goes back.
 fn done(j: &Job) -> Option<f32> {
-    let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
-    (total > 0).then(|| (done as f32 / total as f32).min(1.0))
+    let p = &j.progress;
+    of(&p.done, &p.total).filter(|_| !p.blind.load(Relaxed))
+}
+fn of(a: &std::sync::atomic::AtomicU64, b: &std::sync::atomic::AtomicU64) -> Option<f32> { let n = b.load(Relaxed); (n > 0).then(|| (a.load(Relaxed) as f32 / n as f32).min(1.0)) }
+/// How far all of them are that can tell. Those that count bytes weigh as much as they have to do, the others as much as those do on average.
+fn together(v: &[Job]) -> Option<f32> {
+    let known: Vec<(f32, Option<f32>)> = v.iter().filter_map(|j| Some((done(j)?, j.bytes().then(|| j.progress.total.load(Relaxed).max(1) as f32)))).collect();
+    let bytes: Vec<f32> = known.iter().filter_map(|k| k.1).collect();
+    let mean = if bytes.is_empty() { 1.0 } else { bytes.iter().sum::<f32>() / bytes.len() as f32 };
+    let all: f32 = known.iter().map(|k| k.1.unwrap_or(mean)).sum();
+    (!known.is_empty()).then(|| known.iter().map(|k| k.0 * k.1.unwrap_or(mean)).sum::<f32>() / all)
+}
+/// It's never all done, as then it's gone.
+fn percent(f: f32) -> String { format!("{}%", ((f * 100.0) as u32).min(99)) }
+fn named(j: &Job) -> String { if j.what.is_empty() { j.label.into() } else { format!("{} {}", j.label, j.what) } }
+/// How far it is, how fast, and how long it still takes, or less of that.
+fn says(j: &Job, less: usize) -> String {
+    if let Some(f) = of(&j.progress.looked, &j.progress.to_look) { return format!("正在核对 {}", percent(f)); }
+    let Some(f) = done(j) else { return if j.progress.blind.load(Relaxed) { "正在写入".into() } else { String::new() } };
+    let mut v = vec![percent(f)];
+    if let Some(p) = &j.pace && let Some((n, _)) = p.speed {
+        if less < 1 { v.push(speed(n)); }
+        if less < 2 && let Some(t) = p.left { v.push(format!("剩余 {}", time_left(t))); }
+    }
+    v.join("  |  ")
+}
+fn speed(n: u64) -> String {
+    let s = bowu_core::human_size(n);
+    // Two digits are enough to follow.
+    match s.split_once('.') { Some((a, b)) if a.len() > 1 => format!("{a}{}/s", &b[1..]), _ => format!("{s}/s") }
+}
+fn time_left(s: u64) -> String {
+    match (s / 3600, s % 3600 / 60) { (0, 0) => format!("{s} 秒"), (0, m) => format!("{m} 分钟"), (h, 0) => format!("{h} 小时"), (h, m) => format!("{h} 小时 {m} 分钟") }
 }
 fn bar(l: &Look, f: f32, w: f32) -> El { el().size(w, 5.0).radius(2.5).fill(l.field).child(el().size(w * f, 5.0).radius(2.5).fill(l.accent)) }
 fn stop(s: &App, l: &Look, j: &Job) -> El {
-    if j.progress.settled.load(Relaxed) || done(j).is_none() && !j.stops { return el().size(22.0, 22.0); }
+    if j.progress.settled.load(Relaxed) || j.progress.total.load(Relaxed) == 0 && !j.stops { return el().size(22.0, 22.0); }
     row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
 }
 
-/// Every running job, above the status bar.
-fn jobs(s: &App, l: &Look) -> El {
-    const W: f32 = 320.0;
-    col().key("job-list").pin(None, None, Some(12.0), Some(36.0)).w(W).max_h(360.0).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
+/// Every running job, above the status bar. As much of it as fits below the toolbar.
+fn jobs(s: &App, l: &Look, p: &mut Painter, w: f32, h: f32) -> El {
+    let (w, up) = ((w - 24.0).clamp(0.0, 400.0), foot(s, w) + 6.0);
+    let (k, inner) = (s.scale.get(), (w - 64.0).max(0.0));
+    let mut wide = |t: &str| (p.line(t, Style { size: (l.small * k * 64.0) as i32, bold: false, mono: false }).width / k).ceil() + 1.0;
+    col().key("job-list").pin(None, None, Some(12.0), Some(up)).w(w).max_h((h - up - 54.0 - 6.0).clamp(0.0, 360.0)).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
         .children(s.jobs.iter().map(|j| {
-            let f = done(j);
-            row().w_full().px(10.0).py(7.0).gap(10.0).center_y()
+            // First the name gets shorter, then the speed goes, and then the time. In steps, so nothing shifts with every digit.
+            let (name, mut end, mut n) = (named(j), String::new(), 0.0);
+            let least = wide(&name).min(wide(j.label) + 50.0);
+            for i in 0..3 { end = says(j, i); n = (wide(&end) / 12.0).ceil() * 12.0; if inner - 8.0 - n >= least { break; } }
+            row().key(format!("job-{}", j.id)).w_full().px(10.0).py(7.0).gap(10.0).center_y()
                 .child(col().grow(1.0).gap(6.0)
-                    .child(row().w_full().gap(8.0).child(text(format!("{} {}", j.label, j.what), l.small, l.text).grow(1.0).cut(Cut::Middle)).child(l.s(f.map_or(String::new(), |f| format!("{:.0}%", f * 100.0)))))
-                    .child(bar(l, f.unwrap_or(0.0), W - 64.0)))
+                    .child(row().w_full().gap(8.0).child(text(name, l.small, l.text).grow(1.0).cut(Cut::Middle)).child(row().w(n).child(el().grow(1.0)).child(l.s(end))))
+                    .child(bar(l, done(j).unwrap_or(0.0), inner)))
                 .child(stop(s, l, j))
         }))
 }
@@ -610,10 +642,12 @@ pub fn menu(s: &App, m: &Menu, top: bool, h: f32) -> El {
     let key = if top { "menu" } else { "sub" };
     let mut v = col().key(key).padding(MENU_PAD).radius(radius).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing);
     if height(items) > h { v = v.scroll(s.ui.scrolls.get(key).copied().unwrap_or(0.0)); }
+    // Without any icon there's no room kept for them, but a list to tick mustn't move when nothing in it is.
+    let icons = items.iter().any(|i| match i { Item::Do { icon, cmd, .. } => !icon.is_empty() || matches!(cmd, menu::Cmd::Show(_) | menu::Cmd::Filter(_) | menu::Cmd::Option(..)), Item::Sub { icon, .. } => !icon.is_empty(), Item::Line => false });
     v.children(items.iter().enumerate().map(|(i, it)| {
         let base = |label: &str, icon: &str, on: bool| {
             let t = if on { l.text } else { a(l.text, 0.4) };
-            let e = row().key(format!("item-{top}-{i}")).label(label).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(inner(radius)).child(glyph(s, icon, 16.0, t)).child(text(label, l.size, t).grow(1.0).cut(Cut::End));
+            let e = row().key(format!("item-{top}-{i}")).label(label).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(inner(radius)).children(icons.then(|| glyph(s, icon, 16.0, t))).child(text(label, l.size, t).grow(1.0).cut(Cut::End));
             if on { e.hover(a(l.text, 0.1)).press(a(l.accent, 0.35)).on_press(Act::Item(top, i)) } else { e.on_press(Act::Nothing) }
         };
         match it {
@@ -682,6 +716,12 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         }
         Dialog::Delete(v) => (format!("永久删除{}？", names(v)), elsewhere(v, red).into_iter().chain([para("删除后无法恢复".into())]).collect(), vec![cancel(), danger("永久删除")]),
         Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text), ok("移到回收站")),
+        Dialog::Quit => {
+            let mut v: Vec<El> = s.at_work().take(5).map(|j| row().w_full().gap(12.0).child(text(named(j), l.size, a(l.text, 0.8)).grow(1.0).cut(Cut::Middle)).child(text(says(j, 2), l.size, a(l.text, 0.8)))).collect();
+            let more = s.at_work().count().saturating_sub(5);
+            if more > 0 { v.push(l.s(format!("还有 {more} 项"))); }
+            ("以下操作仍在进行中，确认退出？".into(), v, vec![cancel(), danger("退出")])
+        }
         Dialog::Overwrite(p) => (format!("替换已有的“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![], vec![cancel(), danger("替换")]),
         Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "*.jpg;*.png")], ok("选择")),
         Dialog::NameBookmark(_, e) => ("更改显示名称".into(), vec![field(e, 0, "留空为文件夹名称")], ok("确定")),
@@ -749,17 +789,17 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); format!("设为{}{d}{}的默认程序", if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }) }, *default, Act::Default).grow(1.0);
             ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
         }
-        Dialog::Properties { entries, size, free, trash, .. } => {
+        Dialog::Properties { entries, size, free, of, trash, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
             let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", bowu_core::human_size(b)) } else { format!("{}（{b} 字节）", bowu_core::human_size(b)) });
             let mut v = vec![];
             if let [e] = &entries[..] {
                 v.push(row().w_full().center_x().child(file_picture(s, e, 64.0, false, Turn::Now)));
                 v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
-                if e.is_link && let Ok(t) = std::fs::read_link(&e.path) { v.push(line("链接到", t.display().to_string())); }
+                if e.is_link { v.push(line("链接到", of.1.clone())); }
                 v.push(line("大小", total));
                 if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(bowu_core::human_size).collect::<Vec<_>>().join(" / ")))); }
-                v.extend([line("修改时间", when(e)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
+                v.extend([line("修改时间", when(e)), line("所有者", of.0.clone()), line("权限", mode(e.mode))]);
                 if !trash {
                     v.push(el().h(1.0).w_full().fill(l.rule(0.6)));
                     for (who, shift) in [("所有者", 6), ("群组", 3), ("其他人", 0)] {
@@ -832,6 +872,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                     item("打开 / 关闭", &["空格"]),
                     item("暂停", &["P"]),
                     item("静音", &["M"]),
+                    item("音量", &["Ctrl", "↑/↓"]),
                     item("快退 / 快进", &["Ctrl", "←/→"]),
                 ]));
 
@@ -843,7 +884,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             let grid = col().w_full().gap(16.0).child(grid).child(el().h(1.0).w_full().fill(l.rule(0.45)))
                 .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("分栏视图").bold()))
                     .child(row().w_full().gap(28.0).child(half(&[
-                        ("下移 / 上移", &["j", "k"]), ("上一级", &["h"]), ("打开", &["l", "o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动预览", &["J", "K"]),
+                        ("下移 / 上移", &["j", "k"]), ("上一级 / 进入文件夹", &["h", "l"]), ("打开", &["o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动预览", &["J", "K"]),
                         ("快速预览", &["Tab"]), ("选中并下移", &["空格"]), ("可视模式", &["v"]), ("取消选中", &["Esc"]),
                     ])).child(el().w(1.0)).child(half(&[
                         ("复制 / 剪切 / 粘贴", &["y", "x", "p"]), ("移到回收站", &["d"]), ("永久删除", &["D"]), ("撤销", &["u"]), ("新建文件（以 / 结尾为文件夹）", &["a"]), ("重命名", &["r"]),
@@ -909,6 +950,24 @@ mod tests {
     #[test]
     fn what_is_lit_follows_the_corners() {
         assert_eq!([0.0, 6.0, 12.0, 16.0, 32.0].map(inner), [0.0, 3.0, 6.0, 10.0, 16.0]);
+    }
+
+    #[test]
+    fn jobs_count_by_what_there_is_to_do() {
+        let (mut s, _) = crate::state::tests::app("weighed", "a");
+        assert!(together(&s.jobs).is_none());
+        s.start_for_test(&[("复制", 90, 900), ("移动", 10, 100), ("正在卸载", 0, 0)]);
+        assert_eq!(together(&s.jobs), Some(0.1));
+        s.start_for_test(&[("正在转换", 1000, 2000)]);
+        assert!((together(&s.jobs).unwrap() - (100.0 + 250.0) / 1500.0).abs() < 1e-5);
+        s.jobs.truncate(3);
+        s.jobs.drain(..2);
+        assert_eq!((together(&s.jobs), says(&s.jobs[0], 0)), (None, String::new()));
+        s.start_for_test(&[("移动", 100, 100)]);
+        let j = &s.jobs[1];
+        assert_eq!(says(j, 0), "99%");
+        j.progress.to_look.store(50, Relaxed); j.progress.looked.store(20, Relaxed);
+        assert_eq!((says(j, 0).as_str(), done(j)), ("正在核对 40%", Some(1.0)));
     }
 
     #[test]

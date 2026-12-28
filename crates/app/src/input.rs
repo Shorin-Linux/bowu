@@ -33,7 +33,7 @@ pub enum Act {
     OpenUrl(&'static str),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
     /** For another program: the main button. */ Accept, Leave, NewDir, View, /** Shows or hides the sidebar on the right. */ Preview, Filters, /** Opens a question's options. */ Options(usize), /** Turns a yes or no question over. */ Flip(usize),
-    /** Beside the large preview, and on it. */ Shut, Look, Pause, Sound, Seek,
+    /** Beside the large preview, and on it. */ Shut, Look, Pause, Sound, Seek, Volume,
 }
 /// What a scroll bar moves: the files, or in columns what's beside them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -43,7 +43,7 @@ impl Strip { pub fn key(self) -> &'static str { match self { Strip::Files => "ba
 pub enum Field { Path, Search, /** In columns, what the cursor is to jump to. */ Find, /** What a file is saved as. */ Name, /** In the dialog, by its place there. */ Dialog(usize) }
 
 #[derive(Default)]
-enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** One of the places, on its way to another spot. */ Sort(Sort), /** A file, which may be dragged off. Bool: select it when let go. */ File(PathBuf, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(Strip, f32), Text(Field), /** The bar for the time, in the large preview. */ Seek }
+enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** One of the places, on its way to another spot. */ Sort(Sort), /** A file, which may be dragged off. Bool: select it when let go. */ File(PathBuf, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(Strip, f32), Text(Field), /** The bar for the time, in the large preview, and how far from its middle the knob was taken. */ Seek(f32), /** The same for the volume. */ Volume(f32) }
 
 /// A place being dragged: which one, how far below its top it was taken, where the pointer is, and before which one it would go now.
 pub struct Sort { pub id: places::Id, pub place: Place, grab: f32, at: (f32, f32), pub to: Option<usize>, tick: Instant }
@@ -55,7 +55,7 @@ const SLIDE: f32 = 0.1;
 
 /// Everything that opens over the window. The veil darkens it behind dialogs.
 #[derive(Default)]
-pub struct Fades { pub dialog: Fade<Act>, pub veil: Fade<Act>, /** The large preview and what darkens the window behind it. */ pub look: Fade<Act>, pub shade: Fade<Act>, pub jobs: Fade<Act> }
+pub struct Fades { pub dialog: Fade<Act>, pub veil: Fade<Act>, /** The large preview and what darkens the window behind it. */ pub look: Fade<Act>, pub shade: Fade<Act>, pub jobs: Fade<Act>, /** The volume in it. */ pub loud: Fade<Act> }
 
 /// The large preview, a dialog and which kind, and a menu.
 type Front = (bool, Option<std::mem::Discriminant<crate::state::Dialog>>, bool);
@@ -93,8 +93,10 @@ pub struct Ui {
     /// Whether what's held over the window comes from it.
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
+    /// Whether the volume's slider was there in the last frame, and the part of a step fingers have gone.
+    pub loud: bool, turned: f32,
 }
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0 } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -196,15 +198,15 @@ impl App {
 
     fn act(&mut self, a: Act, w: &mut Window) {
         match a {
-            Act::Shut => self.large = None, Act::Pause => self.pause(), Act::Sound => self.sound(), Act::Look | Act::Seek => {}
+            Act::Shut => self.large = None, Act::Pause => self.pause(), Act::Sound => self.sound(), Act::Look | Act::Seek | Act::Volume => {}
             Act::Nothing | Act::Around | Act::Area | Act::Side | Act::File(_) | Act::Bar(_) | Act::Field(_) => {}
             Act::MainMenu => { let v = menu::main(self); self.menu_by("menu", Side::Below, v); }
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
             Act::Place(p) => self.open_place(&p.target, Goes::Here),
-            Act::Eject(p) => self.eject(&p, p.drive.is_some()),
+            Act::Eject(p) => self.eject(&p, false),
             Act::Tab(i) => self.switch(i), Act::CloseTab(i) => self.close_tab(i, w),
-            Act::Jobs => self.jobs_open = !self.jobs_open,
+            Act::Jobs => self.flip_jobs(),
             Act::CancelJob(id) => self.cancel_job(id),
             Act::Above(i) => self.press_above(i), Act::Under(i) => self.press_under(i),
             Act::Sort(b) => self.sort_by(b),
@@ -298,7 +300,6 @@ impl App {
 
     /// Where a scroll bar's strip begins.
     fn strip_top(&self, s: Strip) -> f32 { if s != Strip::Over { return self.ui.area[1]; } self.ui.tree.find(&|e| e.key == s.key()).map_or(0.0, |e| e.rect[1]) }
-    fn seek_rect(&self) -> Option<[f32; 4]> { self.ui.tree.find(&|e| e.key == "look-seek").map(|e| e.rect) }
 
     fn path_of(&self, i: usize) -> Option<PathBuf> { self.shown().nth(i).map(|e| e.path.clone()) }
 
@@ -360,7 +361,8 @@ impl App {
                 self.ui.held = Held::Bar(*s, if on >= top && on <= top + h { on - top } else { h / 2.0 });
                 self.motion(x, y, w);
             },
-            (Button::Left, Act::Seek) => { self.ui.held = Held::Seek; self.motion(x, y, w); }
+            (Button::Left, Act::Volume) => self.ui.held = Held::Volume(self.hold_loud(y)),
+            (Button::Left, Act::Seek) => self.ui.held = Held::Seek(self.hold_time(x)),
             (Button::Left, _) => self.ui.held = Held::On(key),
             (Button::Middle, Act::Place(p)) => { let t = p.target.clone(); self.open_place(&t, Goes::Tab); }
             (Button::Middle, Act::Tab(i)) => { let i = *i; self.close_tab(i, w); }
@@ -401,7 +403,8 @@ impl App {
                 if self.ui.presses.twice && !m.ctrl && !m.shift { self.open(&e, false); } else if wait { self.click(&e.path, m.ctrl, m.shift); }
             }
             Held::Band => self.band = None,
-            Held::Seek => if let Some(r) = self.seek_rect() { self.seek_quick((x - r[0]) / r[2].max(1.0), true); },
+            Held::Seek(_) => self.drop_time(),
+            Held::Volume(_) => self.drop_loud(),
             _ => {}
         }
     }
@@ -470,12 +473,13 @@ impl App {
                 }
                 w.redraw();
             }
-            Held::Seek => { if let Some(r) = self.seek_rect() { self.seek_quick((x - r[0]) / r[2].max(1.0), false); } w.redraw(); }
+            Held::Volume(off) => { self.drag_loud(y - off); w.redraw(); }
+            Held::Seek(off) => { self.drag_time(x - off, true); w.redraw(); }
             Held::Text(f) => { let to = self.byte_under(f, x); if let Some(e) = self.edit(f) { e.go(to, true); } w.redraw(); }
             _ => {
                 let (key, act) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.action.clone())).unwrap_or_default();
                 w.set_cursor(if matches!(act, Some(Act::Field(_))) { Cursor::Text } else { Cursor::Default });
-                if key == self.ui.hot { return; }
+                if key == self.ui.hot { if self.loud_open() != self.ui.loud { w.redraw(); } return; }
                 self.ui.hot = key;
                 if let Some(Act::Item(true, i)) = act && let Some(m) = &mut self.menu { m.sub = matches!(m.items.get(i), Some(Item::Sub { .. })).then_some(i); }
                 if self.menu.is_some() { w.redraw_popups(); } else { w.redraw(); }
@@ -487,6 +491,14 @@ impl App {
         let Some((x, y)) = self.ui.at else { return };
         let over = self.large.is_some() && self.dialog.is_none();
         let modal = self.menu.is_some() || self.dialog.is_some() || over;
+        if over && self.menu.is_none() && self.loud_open() {
+            // The wheel goes by steps, fingers as far as they go.
+            self.ui.turned = if wheel { 0.0 } else { self.ui.turned - dy * 0.4 };
+            let by = if wheel { -5.0 * dy.signum() * (dy != 0.0) as u8 as f32 } else { self.ui.turned.trunc() };
+            self.ui.turned -= if wheel { 0.0 } else { by };
+            if by != 0.0 { self.step_loud(by as i32); w.redraw(); }
+            return;
+        }
         let on = self.ui.under(x, y, &|e| if e.key == "area" || e.key == "files" { !modal } else { e.scroll.is_some() && (!over || e.key.starts_with("over-")) }).map(|e| (e.key.clone(), e.scroll));
         let Some((key, at)) = on else { return };
         let at = at.filter(|_| key != "area");
@@ -576,11 +588,25 @@ impl App {
         use std::hash::{DefaultHasher, Hash, Hasher};
         // One kind of dialog turning into another counts as a new one. Typing in it doesn't.
         let dialog = self.dialog.as_ref().map(|d| { let mut h = DefaultHasher::new(); std::mem::discriminant(d).hash(&mut h); h.finish() });
-        let (veil, jobs) = (dialog.map(|_| 0), (self.jobs_open && !self.jobs.is_empty()).then_some(0));
+        let (veil, jobs) = (dialog.map(|_| 0), self.jobs_open().then_some(0));
         let look = self.large.as_ref().map(|_| 0);
+        let loud = self.loud_open();
+        if loud && !self.ui.loud && self.loud_until().is_none() { self.mark_loud(); }
+        self.ui.loud = loud;
         let (f, t, hot) = (&mut self.ui.fades, &self.ui.tree, &self.ui.hot[..]);
         [f.dialog.update(dialog, |_| "dialog".into(), t, hot),
-            f.veil.update(veil, |_| "veil".into(), t, hot), f.look.update(look, |_| "look".into(), t, hot), f.shade.update(look, |_| "shade".into(), t, hot), f.jobs.update(jobs, |_| "job-list".into(), t, hot)].contains(&true)
+            f.veil.update(veil, |_| "veil".into(), t, hot), f.look.update(look, |_| "look".into(), t, hot), f.shade.update(look, |_| "shade".into(), t, hot), f.jobs.update(jobs, |_| "job-list".into(), t, hot), f.loud.update(loud.then_some(0), |_| "look-volume".into(), t, hot)].contains(&true)
+    }
+
+    /// Whether the volume's slider is to be there: while the pointer is on the speaker, on the slider or between them, while it's held, and for a moment after a key.
+    pub fn loud_open(&self) -> bool {
+        if self.large.is_none() || self.dialog.is_some() || self.menu.is_some() { return false; }
+        if self.loud_until().is_some() || matches!(self.ui.held, Held::Volume(_)) { return true; }
+        let (Some((x, y)), Held::None | Held::On(_)) = (self.ui.at, &self.ui.held) else { return false };
+        let of = |k: &str| self.ui.tree.find(&|e| e.key == k).map(|e| e.rect);
+        let Some(s) = of("look-sound") else { return false };
+        let v = of("look-volume").map_or(s, |v| [v[0], v[1], v[2], s[1] - v[1]]);
+        [s, v].iter().any(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3])
     }
 
     /// Moves the files along. True while there's more to do.
@@ -624,7 +650,7 @@ impl Program for App {
         match e {
             // As if its close button was pressed.
             Event::Wake if self.choose.is_none() && crate::cli::asked() => return self.event(Event::Close, w),
-            Event::Wake | Event::Timer => { if self.poll(w) { w.redraw(); } return; }
+            Event::Wake | Event::Timer => { self.gone |= crate::cli::ended(); if self.poll(w) { w.redraw(); } return; }
             Event::Motion(x, y) => return self.motion(x, y, w),
             Event::Scroll { dy, wheel, end, .. } => return self.wheel(dy, wheel, end, w),
             Event::DragOver(x, y) => return self.over(x, y, w),
@@ -655,7 +681,7 @@ impl Program for App {
             Event::DragEnd => {}
             Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m.id) { self.menu = None; } else if m.sub.is_some_and(|i| id == view::sub_id(m.id, i)) { m.sub = None; self.ui.unlight(); } },
             Event::Close if self.choose.is_some() => self.leave(),
-            Event::Close => { self.close(w); if self.jobs.is_empty() { return; } }
+            Event::Close => self.ask_to_close(w),
         }
         if let Some(a) = self.choose.as_mut().and_then(|c| c.answer.take()) {
             use std::io::Write;
@@ -677,16 +703,24 @@ impl Program for App {
         if self.sort_along() { w.redraw_briefly(); }
         if self.fade() { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
+        self.bare.get_mut().clear();
         let mut tree = view::view(self, p, pw, ph);
         // The icons of what just opened would otherwise pop up in it a moment later.
         let f = &self.ui.fades;
-        let opened = f.dialog.fresh() || f.jobs.fresh() || f.look.fresh();
+        let opened = f.dialog.fresh() || f.jobs.fresh() || f.look.fresh() || f.loud.fresh();
         if std::mem::take(&mut self.new_icons) || opened {
             // The first frame and a dialog are in more of a hurry than a frame that replaces another.
             // Some may be a menu's.
             if self.await_icons(Duration::from_millis(if self.frame == 1 || opened { 40 } else { 250 })) { w.redraw_popups(); }
             tree = view::view(self, p, pw, ph);
         }
+        if std::mem::take(&mut self.turned) && self.turning().is_none() {
+            // Most are ready before anyone could see the ones that stand in for them.
+            self.await_icons(Duration::from_millis(40));
+            self.await_thumbs();
+            tree = view::view(self, p, pw, ph);
+        }
+        self.ask_finer();
         // Asking about devices runs other programs, which would only slow the first frame down.
         if self.frame == 1 { self.setup(); }
         tree.layout(p, k, [0.0, 0.0, pw, ph]);

@@ -18,7 +18,7 @@ use crate::state::{App, Dialog, Goes, Loc};
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
     NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, View(View), Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
-    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Custom(custom::Action), Actions, Place(Target, Goes), /** The whole drive if the last one is set. */ Eject(Place, bool), PlaceProperties(PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
+    Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Upscale(usize), Custom(custom::Action), Actions, Place(Target, Goes), /** The whole drive if the last one is set. */ Eject(Place, bool), PlaceProperties(PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
 #[derive(Clone, Debug)]
@@ -35,7 +35,13 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
     for (t, label, icon) in actions::offers(files) {
         // With files selected it's beside "复制".
         if t == Tool::CopyPath && !files.is_empty() { continue; }
-        m.push(if t == Tool::Gif { Item::Sub { label: label.into(), icon: icon.into(), items: actions::GIFS.iter().enumerate().map(|(i, g)| item(&format!("{}（{} 宽，{} 帧）", g.0, g.1, g.2), icon, "", Cmd::Gif(i))).collect() } } else if t == Tool::Compress { Item::Sub { label: label.into(), icon: icon.into(), items: actions::LEVELS.iter().map(|(l, q)| item(l, icon, "", Cmd::Compress(*q))).collect() } } else { item(label, icon, "", Cmd::Tool(t)) });
+        let sub = |items| Item::Sub { label: label.into(), icon: icon.into(), items };
+        m.push(match t {
+            Tool::Gif => sub(actions::GIFS.iter().enumerate().map(|(i, g)| item(&format!("{}（{} 宽，{} 帧）", g.0, g.1, g.2), "", "", Cmd::Gif(i))).collect()),
+            Tool::Compress => sub(actions::LEVELS.iter().map(|(l, q)| item(l, "", "", Cmd::Compress(*q))).collect()),
+            Tool::Upscale => sub(actions::SCALES.iter().enumerate().map(|(i, x)| item(x.0, "", "", Cmd::Upscale(i))).collect()),
+            _ => item(label, icon, "", Cmd::Tool(t)),
+        });
     }
     let folder: Vec<Entry> = if files.is_empty() { s.dir().and_then(|d| Entry::read(d).ok()).into_iter().collect() } else { vec![] };
     let files = if files.is_empty() { &folder } else { files };
@@ -260,7 +266,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::NewDir => s.new_dialog(None, true),
         Cmd::NewFile(t) => s.new_dialog(t, false),
         Cmd::Properties => { let v = s.chosen(); if v.is_empty() { act(s, Cmd::DirProperties, tx) } else { s.properties(if s.columns() { columns::tops(v) } else { v }) } }
-        Cmd::DirProperties => if let Some(e) = s.dir().and_then(|d| bowu_core::list::Entry::read(d).ok()) { s.properties(vec![e]); },
+        Cmd::DirProperties => if let Some(d) = s.dir() { s.place_properties(d); },
         Cmd::SelectAll => s.select_all(),
         Cmd::Invert => s.invert(),
         Cmd::SelectBy => s.select_dialog(),
@@ -285,6 +291,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Tool(t) => s.tool(t),
         Cmd::Gif(i) => s.convert("正在转换 GIF", move |v, p| actions::to_gif(v, actions::GIFS[i], p)),
         Cmd::Compress(q) => s.convert("正在压缩视频", move |v, p| actions::compress(v, q, p)),
+        Cmd::Upscale(i) => s.convert("正在提高分辨率", move |v, p| actions::upscale(v, actions::SCALES[i], p)),
         Cmd::Custom(a) => {
             let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };

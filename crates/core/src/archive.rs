@@ -1,14 +1,18 @@
 //! Packing and unpacking. 7-Zip does most formats; libarchive's bsdtar does tar files, in one step
 //! and with their permissions, and stands in for 7-Zip where that's missing.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering::Relaxed;
+use std::time::{Duration, SystemTime};
 
+use crate::list::{self, Entry, SortBy};
 use crate::ops::{self, Progress};
+use crate::peek::{Folder, Pack};
 use crate::process::{self, TempDir};
 
 const TARS: [&str; 12] = ["application/x-tar", "application/x-compressed-tar", "application/x-xz-compressed-tar", "application/x-bzip-compressed-tar", "application/x-bzip1-compressed-tar", "application/x-bzip2-compressed-tar", "application/x-zstd-compressed-tar", "application/x-lzma-compressed-tar", "application/x-lzip-compressed-tar", "application/x-lz4-compressed-tar", "application/x-cpio", "application/x-cpio-compressed"];
@@ -18,11 +22,15 @@ const PACKS: [&str; 8] = ["application/zip", "application/x-7z-compressed", "app
 /// Can be unpacked, but is usually opened as what it is.
 const ALSO: [&str; 6] = ["application/vnd.efi.iso", "application/x-iso9660-image", "application/x-cd-image", "application/java-archive", "application/vnd.comicbook+zip", "application/vnd.comicbook-rar"];
 
-fn seven() -> Option<PathBuf> { ["7z", "7zz", "7za"].iter().find_map(|n| crate::find_program(n)) }
+pub fn seven() -> Option<PathBuf> { ["7z", "7zz", "7za"].iter().find_map(|n| crate::find_program(n)) }
 fn bsdtar() -> Option<PathBuf> { crate::find_program("bsdtar") }
 
 /// Whether a double click unpacks this type.
-pub fn is_archive(mime: &str) -> bool { (TARS.contains(&mime) || SINGLE.contains(&mime) || PACKS.contains(&mime)) && available() }
+pub fn is_archive(mime: &str) -> bool { is_packed(mime) && available() }
+/// The same, whatever is installed.
+pub fn is_packed(mime: &str) -> bool { is_tar(mime) || is_single(mime) || PACKS.contains(&mime) }
+pub fn is_tar(mime: &str) -> bool { TARS.contains(&mime) }
+pub fn is_single(mime: &str) -> bool { SINGLE.contains(&mime) }
 pub fn can_extract(mime: &str) -> bool { is_archive(mime) || ALSO.contains(&mime) && available() }
 pub fn available() -> bool { seven().is_some() || bsdtar().is_some() }
 
@@ -35,6 +43,118 @@ pub fn stem(name: &str) -> &str {
     let end = s[cut(s)..].to_ascii_lowercase();
     if end == ".tar" || end.strip_prefix(".part").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) { s = &s[..cut(s)]; }
     s
+}
+
+/// All the parts of an archive that's in several files, from the first on, or only the file itself.
+pub fn volumes(p: &Path) -> Vec<PathBuf> {
+    let one = vec![p.to_owned()];
+    let Some(name) = p.file_name().and_then(|n| n.to_str()) else { return one };
+    let lower = name.to_ascii_lowercase();
+    // "a.7z.001", and "a.part1.rar" or "a.part01.rar".
+    let (head, tail) = if lower.ends_with(".rar") { name.split_at(name.len() - 4) } else { (name, "") };
+    let digits = head.bytes().rev().take_while(u8::is_ascii_digit).count();
+    let start = &head[..head.len() - digits];
+    if digits == 0 || digits > 5 || !(if tail.is_empty() { digits == 3 && start.ends_with('.') } else { start.to_ascii_lowercase().ends_with(".part") }) { return one; }
+    let v: Vec<PathBuf> = (1..1000).map(|i| p.with_file_name(format!("{start}{i:0digits$}{tail}"))).take_while(|p| p.is_file()).collect();
+    if v.iter().any(|f| f == p) { v } else { one }
+}
+
+/// What's been found in an archive so far. Only what's at its top is kept, or in the one folder that's there, and of
+/// everything else how large it is.
+#[derive(Default)]
+pub struct Found { top: HashMap<Vec<u8>, Item>, under: HashMap<Vec<u8>, Item>, /** By a hash of the path, as one that comes again replaces the first. */ files: HashMap<u64, Option<u64>>, /** Names that aren't UTF-8, which show what they are. */ odd: Vec<u8>, kept: usize, /** One compressed file, not a list. */ pub single: bool }
+#[derive(Clone, Copy)]
+struct Item { mode: u32, size: Option<u64>, time: Option<i64> }
+const DIR: u32 = 0o040000;
+impl Item { fn is_dir(&self) -> bool { self.mode & 0o170000 == DIR } }
+
+/// As many bytes of names as are kept, and as many files as are counted.
+const NAMES: usize = 32 << 20;
+const FILES: usize = 4 << 20;
+/// No file system takes a longer name.
+const LONG: usize = 255;
+/// Stands for a size that isn't known.
+pub const UNSIZED: u64 = u64::MAX;
+
+impl Found {
+    pub fn is_empty(&self) -> bool { self.top.is_empty() }
+    /// False once there's too much of it.
+    pub fn add(&mut self, path: &[u8], mode: u32, size: Option<u64>, time: Option<i64>) -> bool {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        // Nothing leads out of it, as when it's unpacked.
+        let mut parts = path.split(|b| *b == b'/').filter(|p| !p.is_empty() && *p != b"." && *p != b"..").map(|p| &p[..p.len().min(LONG)]);
+        let Some(first) = parts.next() else { return true };
+        let item = Item { mode, size, time };
+        // It may never be mentioned itself.
+        let way = Item { mode: DIR | 0o755, size: None, time: None };
+        let mut h = DefaultHasher::new();
+        first.hash(&mut h);
+        if std::str::from_utf8(path).is_err() && self.odd.len() < 64 << 10 { for p in path.split(|b| *b == b'/').filter(|p| std::str::from_utf8(p).is_err()) { self.odd.extend(p); self.odd.push(b'\n'); } }
+        let second = parts.next();
+        self.kept += put(&mut self.top, first, if second.is_some() { way } else { item });
+        if let Some(second) = second {
+            second.hash(&mut h);
+            let mut deep = false;
+            for p in parts { p.hash(&mut h); deep = true; }
+            if self.top.len() == 1 { self.kept += put(&mut self.under, second, if deep { way } else { item }); }
+        }
+        if self.top.len() > 1 && !self.under.is_empty() { self.under = HashMap::new(); }
+        if !item.is_dir() { self.files.insert(h.finish(), size); }
+        self.kept < NAMES && self.files.len() < FILES
+    }
+    /// Sorted, and no more than `most` of it, as `Folder::unpack` takes it.
+    pub fn pack(self, by: SortBy, descending: bool, most: usize, cut: bool) -> Vec<u8> {
+        let list = if self.top.len() == 1 && self.top.values().all(Item::is_dir) { self.under } else { self.top };
+        let code = (!self.odd.is_empty()).then(|| guess(&self.odd));
+        let name = |b: &[u8]| shown(&String::from_utf8(b.to_vec()).ok().or_else(|| convert(b, code?)).unwrap_or_else(|| String::from_utf8_lossy(b).into_owned()));
+        let mut v: Vec<Entry> = list.into_iter().map(|(n, i)| { let name = name(&n); entry(name, i.mode, i.size.unwrap_or(if i.is_dir() { 0 } else { UNSIZED }), i.time, by == SortBy::Type) }).collect();
+        // Putting hundreds of thousands in order takes seconds, and only the first are shown.
+        let more = v.len().saturating_sub(most);
+        if more > 0 { v.select_nth_unstable_by(most, list::order(by, descending)); v.truncate(most); }
+        list::sort(&mut v, by, descending);
+        let sum = self.files.values().try_fold(0u64, |a, s| Some(a.saturating_add((*s)?)));
+        let mut out = vec![];
+        for n in [cut as u64, self.files.len() as u64, sum.unwrap_or(UNSIZED), more as u64] { out.extend(n.to_ne_bytes()); }
+        for e in v {
+            let t = e.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+            for n in [e.mode as u64, e.size, t, e.name.len() as u64] { out.extend(n.to_ne_bytes()); }
+            out.extend(e.name.as_bytes());
+        }
+        out
+    }
+}
+/// The answer is how much more there is to keep now.
+fn put(m: &mut HashMap<Vec<u8>, Item>, name: &[u8], i: Item) -> usize {
+    if let Some(old) = m.get_mut(name) { if i.time.is_some() || !old.is_dir() { *old = Item { mode: if old.is_dir() { old.mode } else { i.mode }, ..i }; } return 0; }
+    m.insert(name.to_vec(), i);
+    name.len() + 80
+}
+/// What can't be seen, or turns around what comes after it, shows as something odd.
+fn shown(s: &str) -> String { s.chars().map(|c| if c.is_control() || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}') { '\u{fffd}' } else { c }).collect() }
+fn entry(name: String, mode: u32, size: u64, time: Option<i64>, sort: bool) -> Entry {
+    let (is_dir, is_link) = (mode & 0o170000 == DIR, mode & 0o170000 == 0o120000);
+    // Every link may be run, which says nothing about what it leads to.
+    let mode = if is_link { 0o120644 } else { mode };
+    let mime = if is_dir { "inode/directory" } else if sort { crate::mime::of_name(&name) } else { "" };
+    Entry { path: PathBuf::new(), is_dir, is_link, size, modified: time.filter(|t| *t > 0).and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t as u64))), mode, mime, name }
+}
+impl Folder {
+    /// What `Found::pack` made, for the archive at `at`. None if it isn't that.
+    pub fn unpack(mut b: &[u8], at: &Path, most: usize) -> Option<Self> {
+        let four = |b: &mut &[u8]| { let (h, rest) = b.split_at_checked(32)?; *b = rest; Some([0, 1, 2, 3].map(|i| u64::from_ne_bytes(h[i * 8..][..8].try_into().unwrap()))) };
+        let [cut, files, size, more] = four(&mut b)?;
+        let mut entries = vec![];
+        while !b.is_empty() && entries.len() < most {
+            let [mode, size, time, n] = four(&mut b)?;
+            let (name, rest) = b.split_at_checked(usize::try_from(n).ok()?)?;
+            b = rest;
+            let name = shown(std::str::from_utf8(name).ok()?);
+            // There's nothing at this path, and never will be: the archive is a file.
+            let path = at.join(name.replace('/', "_"));
+            entries.push(Entry { path, ..entry(name, mode as u32, size, Some(time as i64), true) });
+        }
+        Some(Folder { entries, more: more as usize, pack: Some(Pack { cut: cut != 0, files, size: (size != UNSIZED).then_some(size) }) })
+    }
 }
 
 pub enum Failed { /** Wants a password; true when the one given was wrong. */ Password(bool), Other(String) }
@@ -54,6 +174,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     let mime = crate::mime::of_name(&name);
     let single = SINGLE.contains(&mime);
     let tmp = match TempDir::new(dir) { Ok(t) => t, Err(e) => return other(format!("不能写入“{}”：{e}", dir.display())) };
+    let disk = fs::File::open(dir);
     let mut c;
     match (seven(), bsdtar()) {
         (s, Some(b)) if TARS.contains(&mime) || s.is_none() && !single => { c = Command::new(b); c.arg("-xf").arg(a).arg("-C").arg(tmp.path()); }
@@ -77,6 +198,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     let inside: Vec<PathBuf> = fs::read_dir(tmp.path()).into_iter().flatten().flatten().map(|e| e.path()).collect();
     if inside.is_empty() && !ok { return other(reason(&out)); }
     let mut failed = (!ok).then(|| Failed::Other(format!("部分内容解压失败：\n{}", reason(&out))));
+    if let Err(e) = disk.and_then(|d| crate::disk::settle(&d, p)) { return if p.cancel.load(Relaxed) { (vec![], None) } else { other(format!("写入失败：{e}")) }; }
     let folder = stem(&name);
     let moves: Vec<(PathBuf, String)> = match &inside[..] {
         _ if here || single => inside.iter().map(|f| (f.clone(), f.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect(),
@@ -174,6 +296,7 @@ pub fn create(files: &[PathBuf], dir: &Path, name: &str, format: usize, password
     if p.cancel.load(Relaxed) { return Ok(None); }
     // An archive with something missing would look complete, so there's none at all.
     if !ok { return Err(reason(&text)); }
+    if let Err(e) = crate::disk::written(&out, p) { return if p.cancel.load(Relaxed) { Ok(None) } else { Err(format!("写入失败：{e}")) }; }
     ops::place(&out, dir, &format!("{name}.{ending}")).map(Some).map_err(|e| e.to_string())
 }
 
@@ -184,6 +307,45 @@ mod tests {
     #[test]
     fn folders_get_the_archive_name() {
         for (a, b) in [("README.zip", "README"), ("a.b.tar.gz", "a.b"), ("x.7z.001", "x"), ("x.part12.rar", "x"), ("v1.2.zip", "v1.2"), (".zip", ".zip"), ("plain", "plain"), ("资料.TAR.XZ", "资料"), ("a.part.zip", "a.part")] { assert_eq!(stem(a), b); }
+    }
+
+    #[test]
+    fn what_is_found_makes_a_list() {
+        let d = Path::new("/a.zip");
+        let list = |v: &[(&[u8], u32, u64)], most, cut| { let mut f = Found::default(); for (n, m, s) in v { assert!(f.add(n, *m, Some(*s), None)); } Folder::unpack(&f.pack(SortBy::Name, false, most, cut), d, most).unwrap() };
+        let names = |f: &Folder| f.entries.iter().map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect::<Vec<_>>().join(" ");
+        const F: u32 = 0o100644;
+        // Those shown are the first of all, whichever way they're ordered.
+        for (by, down) in [(SortBy::Name, false), (SortBy::Name, true), (SortBy::Size, false)] {
+            let all = |most| { let mut f = Found::default(); for i in 0..2000u64 { f.add(format!("f{i}{}", if i % 7 == 0 { "/x" } else { "" }).as_bytes(), F, Some(i * 37 % 50), None); } Folder::unpack(&f.pack(by, down, most, false), d, most).unwrap() };
+            let (some, whole) = (all(300), all(5000));
+            assert_eq!((names(&some), some.more), (whole.entries[..300].iter().map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect::<Vec<_>>().join(" "), 1700));
+        }
+        // Folders that are only on the way to something, twice the same file, and nothing that leads out.
+        let f = list(&[(b"b.txt", F, 3), (b"a/b/c.txt", F, 5), (b"./b.txt", F, 4), (b"../../up", F, 1), (b"/abs/x", F, 1), (b"/", DIR, 0)], 9, false);
+        assert_eq!((names(&f).as_str(), f.pack.as_ref().unwrap()), ("a/ abs/ b.txt up", &Pack { cut: false, files: 4, size: Some(11) }));
+        assert_eq!((f.entries[2].size, f.entries[2].mime, f.entries[2].path.as_path()), (4, "text/plain", Path::new("/a.zip/b.txt")));
+        // The one folder at the top is left out, but only if it's the one.
+        assert_eq!(names(&list(&[(b"p/", DIR, 0), (b"p/x/y", F, 1), (b"p/z", F, 1)], 9, false)), "x/ z");
+        assert_eq!(names(&list(&[(b"p/x/y", F, 1), (b"p/z", F, 1), (b"q", F, 1)], 9, false)), "p/ q");
+        assert_eq!(names(&list(&[(b"p/", DIR, 0)], 9, false)), "");
+        assert_eq!(names(&list(&[(b"p", F, 0)], 9, false)), "p");
+        // More than there's room for, and one that ended early.
+        let f = list(&[(b"3", F, 1), (b"10", F, 1), (b"2", F, 1)], 2, true);
+        assert!(names(&f) == "2 3" && f.more == 1 && f.pack.unwrap().cut);
+        // From Windows, and made to mislead.
+        assert_eq!(names(&list(&[(b"\xd7\xca\xc1\xcf/\xcb\xb5\xc3\xf7\xca\xe9.txt", F, 1), (b"\xd7\xca\xc1\xcf/\xd5\xd5\xc6\xac/1", F, 1)], 9, false)), "照片/ 说明书.txt");
+        assert_eq!(names(&list(&[("a\nb".as_bytes(), F, 1), ("\u{202e}gpj.exe".as_bytes(), F, 1), (&[b'x'; 5000], F, 1)], 9, false)), format!("a\u{fffd}b {} \u{fffd}gpj.exe", "x".repeat(255)));
+        for b in [&b""[..], &[0; 31], &[9; 64], &[0xff; 200]] { assert!(Folder::unpack(b, d, 9).is_none()); }
+    }
+
+    #[test]
+    fn parts_are_found() {
+        let t = tempfile::tempdir().unwrap();
+        for n in ["a.7z.001", "a.7z.002", "a.7z.004", "b.part01.rar", "b.part02.rar", "c.part2.rar", "2024.rar", "d.001"] { fs::write(t.path().join(n), "").unwrap(); }
+        for (n, all) in [("a.7z.001", "a.7z.001 a.7z.002"), ("a.7z.002", "a.7z.001 a.7z.002"), ("a.7z.004", "a.7z.004"), ("b.part02.rar", "b.part01.rar b.part02.rar"), ("c.part2.rar", "c.part2.rar"), ("2024.rar", "2024.rar"), ("d.001", "d.001"), ("none.zip", "none.zip")] {
+            assert_eq!(volumes(&t.path().join(n)).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect::<Vec<_>>().join(" "), all);
+        }
     }
 
     #[test]

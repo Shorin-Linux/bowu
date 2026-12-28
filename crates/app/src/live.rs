@@ -8,6 +8,7 @@ use std::io::{BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -46,7 +47,7 @@ pub fn moves(p: &Path) -> bool {
 /// News from a helper.
 pub enum Said {
     /** The library for it isn't there. */ Lacks, Failed, Locked,
-    Size { w: u32, h: u32, sound: bool, cover: bool, long: f64 }, Frame(Frame, f64), Time(f64), State { paused: bool, ended: bool },
+    Size { w: u32, h: u32, sound: bool, cover: bool, long: f64 }, /** With where the film is, and the number of the last seek that's over. */ Frame(Frame, f64, u32), Time(f64, u32), State { paused: bool, ended: bool },
     /** How big each page is, and how many there are. */ Document(Vec<[f32; 2]>, usize), Page(usize, Drawn),
     /** The next of a moving picture, and whether it's the last. */ Move(Drawn, bool),
 }
@@ -226,15 +227,49 @@ impl Frame { fn pixels(self, id: u32) -> Rc<Pixels> { let (w, h) = (self.w, self
 
 fn tell(to: &Mutex<ChildStdin>, l: &str) { to.lock().unwrap().write_all(format!("{l}\n").as_bytes()).ok(); }
 
+/// Where a film is, as it's shown. Between what the helper says it moves on by the clock, and it never steps back for a trifle.
+pub struct Place {
+    /// What was said last or asked for, and when.
+    at: f64, when: Instant,
+    /// The number of the last seek. Until that's over, whatever the helper says is about somewhere else.
+    asked: u32, waits: bool,
+    shown: Cell<f64>,
+}
+impl Place {
+    /// Less than this is a trifle: a picture isn't at the very place asked for, and what's said comes a little early or late.
+    const NEAR: f64 = 0.3;
+    fn new() -> Self { Place { at: 0.0, when: Instant::now(), asked: 0, waits: true, shown: Cell::new(0.0) } }
+    /// Goes somewhere else. The answer is that seek's number.
+    fn go(&mut self, to: f64) -> u32 { self.asked = self.asked.wrapping_add(1); (self.at, self.waits) = (to, true); self.shown.set(to); self.asked }
+    /// It's about to stop or go on, from where it's shown.
+    fn turn(&mut self, now: Instant, plays: bool, long: f64) { (self.at, self.when) = (self.now(now, plays, long), now); }
+    fn told(&mut self, at: f64, n: u32, now: Instant, plays: bool) {
+        if n != self.asked { return; }
+        // What the clock says already is only led towards what's said, so that it moves evenly.
+        let by = if plays && !self.waits { self.at + (now - self.when).as_secs_f64() } else { at };
+        self.at = if (at - by).abs() < Self::NEAR { by + (at - by) * 0.1 } else { at };
+        (self.when, self.waits) = (now, false);
+    }
+    /// Where it's shown at this moment.
+    pub fn now(&self, now: Instant, plays: bool, long: f64) -> f64 {
+        // If nothing's said for a while, it isn't going on either.
+        let mut t = self.at + if plays && !self.waits { (now - self.when).as_secs_f64().min(Self::NEAR) } else { 0.0 };
+        if (0.0..Self::NEAR).contains(&(self.shown.get() - t)) { t = self.shown.get(); }
+        if long > 0.0 { t = t.min(long); }
+        self.shown.set(t);
+        t
+    }
+}
+
 pub struct Film {
     to: Arc<Mutex<ChildStdin>>, _leash: Leash,
     /// The picture's own size, or 0. Known once `ready`.
     pub w: u32, pub h: u32, pub sound: bool, pub cover: bool, pub ready: bool,
-    pub frame: Option<Rc<Pixels>>, pub at: f64, pub long: f64, pub paused: bool, pub ended: bool,
-    size: [u32; 2], hidden: bool, /** It was playing when it went out of sight. */ halted: bool,
+    pub frame: Option<Rc<Pixels>>, place: Place, pub long: f64, pub paused: bool, pub ended: bool,
+    size: [u32; 2], hidden: bool, /** It was playing when it went out of sight. */ halted: bool, /** Whether it has the speakers. */ loud: bool,
 }
 impl Film {
-    pub fn open(file: &Path, loud: bool, say: impl Fn(Said) + Send + 'static) -> std::io::Result<Self> {
+    pub fn open(file: &Path, loud: bool, volume: u8, say: impl Fn(Said) + Send + 'static) -> std::io::Result<Self> {
         let memory = Arc::new(Shared::new()?);
         let (tx, rx) = channel();
         let m = memory.clone();
@@ -251,31 +286,50 @@ impl Film {
             c.wait().ok();
         });
         let (child, to) = rx.recv().map_err(|_| std::io::ErrorKind::Other)??;
+        // Before the first of it is heard.
+        tell(&to, &format!("volume {volume}"));
         if loud { tell(&to, "sound 1"); }
         tell(&to, &format!("open {}", hex(file)));
-        Ok(Film { to, _leash: Leash(child), w: 0, h: 0, sound: false, cover: false, ready: false, frame: None, at: 0.0, long: 0.0, paused: false, ended: false, size: [0; 2], hidden: false, halted: false })
+        Ok(Film { to, _leash: Leash(child), w: 0, h: 0, sound: false, cover: false, ready: false, frame: None, place: Place::new(), long: 0.0, paused: false, ended: false, size: [0; 2], hidden: false, halted: false, loud })
     }
     fn tell(&self, l: &str) { tell(&self.to, l); }
     /// Has frames come in this size.
     pub fn resize(&mut self, [w, h]: [u32; 2]) { if self.size != [w, h] && w > 0 && h > 0 { self.size = [w, h]; self.tell(&format!("size {w} {h}")); } }
-    pub fn pause(&mut self) { self.paused = !self.paused; self.halted = false; self.tell(if self.paused { "pause 1" } else { "pause 0" }); if !self.paused && self.ended { (self.ended, self.at) = (false, 0.0); } }
-    pub fn hear(&self, on: bool) { self.tell(if on { "sound 1" } else { "sound 0" }); }
-    pub fn by(&mut self, s: f64) { if self.long > 0.0 { self.at = (self.at + s).clamp(0.0, self.long); } self.tell(&format!("by {s}")); }
+    pub fn pause(&mut self) { self.turn(); self.paused = !self.paused; self.halted = false; self.tell(if self.paused { "pause 1" } else { "pause 0" }); if !self.paused && self.ended { self.ended = false; self.to(0.0, false); } }
+    pub fn hear(&mut self, on: bool) { if std::mem::replace(&mut self.loud, on) != on { self.tell(if on { "sound 1" } else { "sound 0" }); } }
+    pub fn volume(&self, v: u8) { self.tell(&format!("volume {v}")); }
+    fn plays(&self) -> bool { !self.paused && !self.ended && !self.hidden }
+    fn turn(&mut self) { self.place.turn(Instant::now(), self.plays(), self.long); }
+    /// Where it's shown.
+    pub fn at(&self) -> f64 { self.place.now(Instant::now(), self.plays(), self.long) }
+    /// The place nearest to this that there is. The very end would be over at once.
+    pub fn within(&self, s: f64) -> f64 { s.min(self.long - 0.05).max(0.0) }
+    pub fn by(&mut self, s: f64) {
+        if self.long > 0.0 { return self.to(self.at() + s, false); }
+        let n = self.place.go(self.at());
+        self.tell(&format!("by {n} {s}"));
+    }
     /// Goes to a place. While a hand drags along it's enough to be near.
-    pub fn to(&mut self, s: f64, near: bool) { self.at = s; self.tell(&format!("{} {s:.3}", if near { "near" } else { "to" })); }
+    pub fn to(&mut self, s: f64, near: bool) {
+        let s = self.within(s);
+        let n = self.place.go(s);
+        self.tell(&format!("{} {n} {s:.3}", if near { "near" } else { "to" }));
+    }
     /// Nobody sees it. What can't be heard either stops.
     pub fn hide(&mut self, on: bool, loud: bool) {
         if self.hidden == on { return; }
+        self.turn();
         self.hidden = on;
         self.tell(if on { "hide 1" } else { "hide 0" });
         if on && !self.paused && !(loud && self.sound) { self.halted = true; self.tell("pause 1"); } else if !on && std::mem::take(&mut self.halted) { self.tell("pause 0"); }
     }
     pub fn heard(&mut self, id: u32, m: Said) {
+        let (now, plays) = (Instant::now(), self.plays());
         match m {
             Said::Size { w, h, sound, cover, long } => (self.w, self.h, self.sound, self.cover, self.long, self.ready) = (w, h, sound, cover, long, true),
-            Said::Frame(f, at) => { self.frame = Some(f.pixels(id)); self.at = at; }
-            Said::Time(at) => self.at = at,
-            Said::State { paused, ended } => (self.paused, self.ended) = (paused && !self.halted, ended),
+            Said::Frame(f, at, n) => { self.frame = Some(f.pixels(id)); self.place.told(at, n, now, plays); }
+            Said::Time(at, n) => self.place.told(at, n, now, plays),
+            Said::State { paused, ended } => { self.turn(); (self.paused, self.ended) = (paused && !self.halted, ended); }
             _ => {}
         }
     }
@@ -296,8 +350,8 @@ fn listen(from: ChildStdout, memory: &Arc<Shared>, to: &Arc<Mutex<ChildStdin>>, 
             player::LACKS => return say(Said::Lacks),
             player::FAILED => return say(Said::Failed),
             player::SIZE => { known = true; say(Said::Size { w: n(1), h: n(2), sound: n(3) & 1 != 0, cover: n(3) & 2 != 0, long: t(0) }); }
-            player::FRAME if (n(1) as usize) < SLOTS && n(2) > 0 && n(3) > 0 && n(2) <= 1 << 14 && n(3) <= 1 << 14 && player::stride(n(2)) as usize * n(3) as usize * 4 <= SLOT => say(Said::Frame(Frame { memory: memory.clone(), to: to.clone(), slot: n(1) as usize, w: n(2), h: n(3) }, t(0))),
-            player::TIME => say(Said::Time(t(0))),
+            player::FRAME if (n(1) as usize) < SLOTS && n(2) > 0 && n(3) > 0 && n(2) <= 1 << 14 && n(3) <= 1 << 14 && player::stride(n(2)) as usize * n(3) as usize * 4 <= SLOT => say(Said::Frame(Frame { memory: memory.clone(), to: to.clone(), slot: n(1) as usize, w: n(2), h: n(3) }, t(0), t(1) as u32)),
+            player::TIME => say(Said::Time(t(0), t(1) as u32)),
             player::STATE => say(Said::State { paused: n(1) != 0, ended: n(2) != 0 }),
             _ => return say(Said::Failed),
         }
@@ -387,13 +441,47 @@ mod tests {
     }
 
     #[test]
+    fn a_film_stays_where_its_put() {
+        let (start, mut p) = (Instant::now(), Place::new());
+        p.told(0.0, 0, start, true);
+        let ms = |t: u64| start + Duration::from_millis(t);
+        // Playing evenly, although what's said comes early or late.
+        let mut last = 0.0;
+        for i in 1..50u64 {
+            let t = i * 40;
+            p.told(t as f64 / 1000.0 + [0.0, 0.03, -0.03][i as usize % 3], 0, ms(t), true);
+            let v = p.now(ms(t), true, 100.0);
+            assert!(i < 3 || (0.03..0.05).contains(&(v - last)), "{i} {v} {last}");
+            last = v;
+        }
+        // Somewhere else: nothing about the old place counts, and time stands still until it's there.
+        let (a, b) = (p.go(50.0), p.go(60.0));
+        p.told(2.0, 0, ms(2000), true);
+        p.told(48.0, a, ms(2100), true);
+        assert_eq!(p.now(ms(2200), true, 100.0), 60.0);
+        // It arrives a little before that place, and goes on once it's past it.
+        p.told(59.9, b, ms(2300), true);
+        assert_eq!(p.now(ms(2310), true, 100.0), 60.0);
+        assert!((60.05..60.15).contains(&p.now(ms(2500), true, 100.0)));
+        // Paused it stays. What's silent for long isn't going on, and nothing goes past the end.
+        assert_eq!(p.now(ms(9000), false, 100.0), p.now(ms(9999), false, 100.0));
+        assert!(p.now(ms(9999), true, 100.0) < 60.5 && p.now(ms(9999), true, 60.0) == 60.0);
+        // Back to the start on its own, and a seek that led nowhere.
+        p.told(0.02, b, ms(10_000), true);
+        assert!(p.now(ms(10_000), true, 100.0) < 0.1);
+        let c = p.go(80.0);
+        p.told(0.5, c, ms(10_500), true);
+        assert_eq!(p.now(ms(10_500), true, 100.0), 0.5);
+    }
+
+    #[test]
     fn films_are_not_trusted() {
         let said = |script: &str| {
             let mut c = Command::new("sh").args(["-c", script]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
             let (to, v) = (Arc::new(Mutex::new(c.stdin.take().unwrap())), RefCell::new(vec![]));
             listen(c.stdout.take().unwrap(), &Arc::new(Shared::new().unwrap()), &to, &|m| v.borrow_mut().push(match m {
                 Said::Lacks => "lacks".to_owned(), Said::Failed => "failed".into(), Said::Size { w, h, sound, cover, long } => format!("{w} {h} {sound} {cover} {long}"),
-                Said::Frame(f, _) => { assert_eq!(f.as_ref().len(), 16 * 2 * 4); format!("frame {}", f.slot) } _ => "other".into(),
+                Said::Frame(f, ..) => { assert_eq!(f.as_ref().len(), 16 * 2 * 4); format!("frame {}", f.slot) } _ => "other".into(),
             }));
             c.wait().unwrap();
             v.take().join(", ")

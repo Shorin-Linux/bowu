@@ -3,9 +3,11 @@ mod choose;
 mod cli;
 mod columns;
 mod input;
+mod inside;
 mod keys;
 mod live;
 mod menu;
+mod office;
 mod pictures;
 mod portal;
 mod player;
@@ -23,6 +25,8 @@ fn main() {
     let mut request = None;
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--pictures") => return pictures::serve(),
+        Some("--list") => return inside::serve(),
+        Some("--read") => return office::serve(),
         Some("--show") => return player::serve(),
         Some("--portal") => return portal::serve(),
         // What to choose comes in on stdin and the answer goes out on stdout.
@@ -36,8 +40,9 @@ fn main() {
     // X11 windows can't be told apart from here.
     let parent = choose.as_ref().and_then(|c| c.request.parent.strip_prefix("wayland:")).filter(|p| !p.is_empty()).map(str::to_owned);
     let (id, title, size) = match &choose { Some(c) => ("bowu-chooser", c.title(), (980, 680)), None => ("bowu", "bowu".into(), (1000, 740)) };
-    let r = bowu_ui::window::run(id, &title, parent.as_deref(), size, (480, 320), &family, |w| { if choose.is_none() { cli::listen(w.waker()); } state::App::new(theme, w.waker(), choose, places) });
+    let r = bowu_ui::window::run(id, &title, parent.as_deref(), size, (480, 320), &family, |w| { cli::listen(w.waker(), choose.is_some()); state::App::new(theme, w.waker(), choose, places) });
     // The window may have gone without asking.
+    state::end_jobs();
     bowu_core::drives::finish();
     if let Err(e) = r { eprintln!("bowu: {e}"); std::process::exit(1); }
 }

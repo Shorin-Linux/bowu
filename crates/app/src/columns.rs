@@ -217,6 +217,7 @@ impl App {
         }
         self.stepped += 1;
         self.set_prefs(|p| p.view = v);
+        self.turn();
         if v != View::Columns { self.kept = vec![]; }
         if old != v && (v == View::Columns || old == View::Columns) { self.want_row = self.tab().cursor_row(); }
     }
@@ -260,7 +261,7 @@ impl App {
         // What's in the middle now will be at the right.
         let seed = if t.search.is_none() && !t.loading && t.error.is_none() {
             let all = t.shown.len();
-            self.above.at.and_then(|r| self.above.entry(r)).map(|e| (e.clone(), Folder { entries: self.shown().take(preview::MOST).cloned().collect(), more: all.saturating_sub(preview::MOST) }))
+            self.above.at.and_then(|r| self.above.entry(r)).map(|e| (e.clone(), Folder { entries: self.shown().take(preview::MOST).cloned().collect(), more: all.saturating_sub(preview::MOST), pack: None }))
         } else { None };
         self.go_onto(up, d.clone());
         if let Some((e, f)) = seed.filter(|s| s.0.path == d) { self.preview.seed(e, f); }
@@ -436,6 +437,9 @@ impl App {
         if self.choose.is_some() && !e.is_dir && !self.tab().selected.is_empty() { return self.accept(); }
         self.open(&e, launch);
     }
+    /// Whether moving right goes into it. A file isn't opened by that, as one press too many is easy.
+    pub fn leads(&self, e: &Entry) -> bool { e.is_dir && self.tab().loc != Loc::Trash }
+    pub fn go_in(&mut self) { if self.tab().under_cursor().is_some_and(|e| self.leads(e)) { self.enter(true); } }
 
     // Finding
 
@@ -531,7 +535,7 @@ pub fn on_key(s: &mut App, key: &Key, w: &mut Window) -> bool {
         Key::Left => s.up(),
         // Holding these down would open file after file, or throw away one after another.
         Key::Right | Key::Enter | Key::Delete if held => {}
-        Key::Right => s.enter(true),
+        Key::Right => s.go_in(),
         Key::Enter => s.enter(false),
         Key::Tab if !m.shift && !held => { s.open_quick(); }
         Key::Escape => {
@@ -550,7 +554,8 @@ fn letter(s: &mut App, t: &str, g: bool, held: bool, w: &mut Window) {
         "j" => s.step(1, false),
         "k" => s.step(-1, false),
         "h" => s.up(),
-        "l" | "o" => s.enter(true),
+        "l" => s.go_in(),
+        "o" => s.enter(true),
         "g" if g => s.cursor_to(0, false),
         "g" => s.chord = Some(Instant::now()),
         "G" => s.to_end(false),

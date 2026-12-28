@@ -55,9 +55,21 @@ pub fn serve() {
     let mut a = std::env::args().skip(2);
     match (a.next().as_deref(), a.next().and_then(|n| n.parse().ok())) {
         (Some("film"), Some(fd)) => { shut_in(Needs::Sound); if film(fd).is_none() { say(LACKS, [0; 3], [0.0; 2]); } }
-        (Some("pages"), _) => { shut_in(Needs::Nothing); pages(); }
+        (Some("pages"), _) => { know_fonts(); shut_in(Needs::Nothing); pages(); }
         (Some("moves"), _) => { shut_in(Needs::Programs); moves(); }
         _ => {}
+    }
+}
+
+/// Has the list of fonts brought up to date beside the document, if there are new ones. Going through them takes a while,
+/// and whoever is shut in can't keep what it finds, so it would for every document.
+fn know_fonts() {
+    // SAFETY: there's only this thread yet. The other process lets go of the pipes, does this one thing and ends.
+    unsafe {
+        if libc::fork() != 0 { return; }
+        for f in 0..2 { libc::close(f); }
+        if let Some(l) = Lib::open(c"libfontconfig.so.1") && let Some(f) = l.get::<unsafe extern "C" fn() -> c_int>(c"FcInit") { f(); }
+        libc::_exit(0);
     }
 }
 
@@ -199,12 +211,13 @@ fn film(shared: c_int) -> Option<()> {
         let set = |k: &CStr, v: &CStr| -> Option<c_int> { Some(call!(m, c"mpv_set_property_string", (P, *const c_char, *const c_char) -> c_int, h, k.as_ptr(), v.as_ptr())) };
         let get = |k: &CStr| -> Option<f64> { let mut v = 0.0f64; (call!(m, c"mpv_get_property", (P, *const c_char, c_int, *mut c_void) -> c_int, h, k.as_ptr(), 5, (&raw mut v).cast()) >= 0).then_some(v) };
         let flag = |k: &CStr| -> Option<bool> { let mut v: c_int = 0; (call!(m, c"mpv_get_property", (P, *const c_char, c_int, *mut c_void) -> c_int, h, k.as_ptr(), 3, (&raw mut v).cast()) >= 0).then_some(v != 0) };
-        let run = |a: &[&str]| -> Option<()> {
+        let run_as = |id: u64, a: &[&str]| -> Option<()> {
             let a: Vec<CString> = a.iter().filter_map(|s| CString::new(*s).ok()).collect();
             let v: Vec<*const c_char> = a.iter().map(|s| s.as_ptr()).chain([null()]).collect();
-            call!(m, c"mpv_command_async", (P, u64, *const *const c_char) -> c_int, h, 0, v.as_ptr());
+            call!(m, c"mpv_command_async", (P, u64, *const *const c_char) -> c_int, h, id, v.as_ptr());
             Some(())
         };
+        let run = |a: &[&str]| run_as(0, a);
         // From here on nothing may wait for mpv, which itself waits for its frames to be drawn.
         let hear = |on: bool| { run(&["set", "ao", if on { "" } else { "null" }]); run(&["set", "mute", if on { "no" } else { "yes" }]); };
         (set(c"ao", c"null"), set(c"mute", c"yes"));
@@ -223,11 +236,10 @@ fn film(shared: c_int) -> Option<()> {
         let (mut pos, mut long, mut paused, mut ended, mut loaded, mut dims, mut told) = (0.0f64, 0.0f64, false, false, false, [0.0f64; 2], (0u32, 0u32, 0u32));
         let (mut film, mut cover, mut sound) = (false, false, false);
         let (mut moved, mut spoke) = (Instant::now(), Instant::now());
+        let (mut seeks, mut can, mut told_at) = (Seeks::default(), true, 0);
         loop {
             let going = !(loaded && paused);
-            input.wait(wake, if going { Some(Duration::from_secs(1)) } else { None });
-            // Of many places asked for while a hand drags along, only the last one counts.
-            let mut seek = None;
+            input.wait(wake, if going || seeks.on.is_some() { Some(Duration::from_secs(1)) } else { None });
             while let Some(l) = input.line() {
                 let (word, rest) = l.split_once(' ').unwrap_or((&l, ""));
                 let on = rest == "1";
@@ -235,23 +247,38 @@ fn film(shared: c_int) -> Option<()> {
                     "open" => { let Ok(f) = peek::open(&unhex(rest)) else { say(FAILED, [0; 3], [0.0; 2]); return Some(()) }; moved = Instant::now(); run(&["loadfile", &format!("fd://{}", f.into_raw_fd())]); }
                     "size" => if let [w, h] = numbers(rest)[..] && w > 0 && h > 0 && stride(w) as usize * h as usize * 4 <= SLOT { size = [w, h]; due = true; },
                     "free" => if let Some(b) = rest.parse().ok().and_then(|i: usize| busy.get_mut(i)) { *b = false; },
-                    "pause" => { if ended && !on { seek = Some(["0".to_owned(), "absolute".into()]); } run(&["set", "pause", if on { "yes" } else { "no" }]); }
+                    "pause" => { run(&["set", "pause", if on { "yes" } else { "no" }]); }
                     // The sound comes back where the film is now.
                     "sound" => { hear(on); run(&["ao-reload"]); }
+                    // mpv takes the third power of it, so that it's heard to rise evenly.
+                    "volume" => if let Ok(n @ 0..=100) = rest.parse::<u32>() { run(&["set", "volume", &n.to_string()]); },
                     "hide" => { hidden = on; due |= !on; }
-                    "to" | "near" | "by" => { if ended { run(&["set", "pause", "no"]); } seek = Some([rest.to_owned(), if word == "to" { "absolute+exact" } else if word == "near" { "absolute+keyframes" } else { "relative+exact" }.into()]); }
+"to" | "near" | "by" => if let Some((n, to)) = rest.split_once(' ') && let (Ok(n), Ok(to)) = (n.parse(), to.parse()) {
+                        if ended { run(&["set", "pause", "no"]); }
+                        seeks.ask(Seek { n, to, how: match word { "to" => How::Exact, "near" => How::Near, _ => How::By } });
+                    },
                     _ => {}
                 }
             }
             if !input.open { return Some(()); }
-            if let Some([t, how]) = seek { run(&["seek", &t, &how]); }
             let mut state = false;
+            // What's been arrived at, with the place that is once mpv has told.
+            let mut here = seeks.lost();
             loop {
                 let e = call!(m, c"mpv_wait_event", (P, f64) -> *const MpvEvent, h, 0.0);
                 match (*e).id {
                     0 => break,
                     1 => return Some(()),
                     // The end of a file: whether it went wrong comes first in what there's to know.
+                    // How the command went, that it has begun, and that the film goes on from there.
+                    5 if (*e).user == SEEK => here |= seeks.answered((*e).error >= 0),
+                    20 => seeks.begun(),
+                    21 => if seeks.arrived() && seeks.next.is_none() { call!(m, c"mpv_get_property_async", (P, u64, *const c_char, c_int) -> c_int, h, SEEK, c"time-pos".as_ptr(), 5); },
+                    3 => {
+                        let v = (*e).data as *const MpvProperty;
+                        if (*e).error >= 0 && !v.is_null() && (*v).format == 5 { pos = *((*v).data as *const f64); }
+                        here = true;
+                    }
                     7 => if *((*e).data as *const c_int) == 4 { say(FAILED, [0; 3], [0.0; 2]); return Some(()); },
                     8 => {
                         (loaded, moved) = (true, Instant::now());
@@ -260,6 +287,7 @@ fn film(shared: c_int) -> Option<()> {
                         (film, cover, sound) = (get(c"current-tracks/video/id").is_some(), flag(c"current-tracks/video/albumart") == Some(true), get(c"current-tracks/audio/id").is_some());
                         // A cover takes its time, but its size is known.
                         if cover { dims = [c"current-tracks/video/demux-w", c"current-tracks/video/demux-h"].map(|k| get(k).unwrap_or(0.0)); }
+                        can = flag(c"seekable") != Some(false) || flag(c"partially-seekable") == Some(true);
                         if long > 0.0 && long < SHORT { run(&["set", "loop-file", "inf"]); }
                     }
                     22 => {
@@ -272,6 +300,10 @@ fn film(shared: c_int) -> Option<()> {
                     _ => {}
                 }
             }
+            if loaded && let Some((to, how)) = seeks.go(can) { moved = Instant::now(); run_as(SEEK, &["seek", &to, how]); }
+            // One that can't be done is over at once.
+            here |= !can && seeks.done != told_at;
+            if here && seeks.on.is_none() { (spoke, told_at) = (Instant::now(), seeks.done); if !say(TIME, [0; 3], [pos, told_at as f64]) { return Some(()); } }
             if state { moved = Instant::now(); if !say(STATE, [paused as u32, ended as u32, 0], [pos, long]) { return Some(()); } }
             if loaded {
                 let now = (dims[0] as u32, dims[1] as u32, sound as u32 | (cover as u32) << 1);
@@ -292,12 +324,60 @@ fn film(shared: c_int) -> Option<()> {
                     MpvParam { kind: 13, data: (&raw mut skip).cast() }, MpvParam { kind: 12, data: (&raw mut wait).cast() }, MpvParam { kind: 0, data: null_mut() }];
                 let ok = call!(m, c"mpv_render_context_render", (P, *const MpvParam) -> c_int, r, v.as_ptr()) >= 0;
                 (due, fresh) = (blind, false);
-                if ok && !blind { busy[i] = true; spoke = Instant::now(); if !say(FRAME, [i as u32, w, high], [pos, long]) { return Some(()); } }
+                if ok && !blind { busy[i] = true; spoke = Instant::now(); if !say(FRAME, [i as u32, w, high], [pos, told_at as f64]) { return Some(()); } }
             }
             // Between frames that stay for long, and in music.
-            if loaded && spoke.elapsed() > Duration::from_millis(200) && !hidden { spoke = Instant::now(); if !say(TIME, [0; 3], [pos, long]) { return Some(()); } }
+            if loaded && spoke.elapsed() > Duration::from_millis(200) && !hidden { spoke = Instant::now(); if !say(TIME, [0; 3], [pos, told_at as f64]) { return Some(()); } }
             if going && moved.elapsed() > STUCK { say(FAILED, [0; 3], [0.0; 2]); return Some(()); }
         }
+    }
+}
+
+/// Marks what's asked of mpv for a seek.
+const SEEK: u64 = 1;
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum How { Exact, /** The nearest picture that can be had quickly. */ Near, By }
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Seek { n: u32, to: f64, how: How }
+/// Goes to one place at a time. Of those asked for meanwhile, while a hand drags along, only the last counts.
+#[derive(Default)]
+struct Seeks {
+    /// The one that's going on, how far it is, and since when.
+    on: Option<(Seek, Stage, Instant)>,
+    next: Option<Seek>,
+    /// The number of the last one that's over.
+    done: u32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Stage { Asked, Taken, Begun }
+impl Seeks {
+    fn ask(&mut self, mut s: Seek) {
+        // Steps add up.
+        if s.how == How::By && let Some(o) = self.next && o.how == How::By { s.to += o.to; }
+        self.next = Some(s);
+    }
+    /// What to ask mpv for now. If the file `can`'t be sought, it's over without that.
+    fn go(&mut self, can: bool) -> Option<(String, &'static str)> {
+        if self.on.is_some() { return None; }
+        let s = self.next.take()?;
+        if !can { self.done = s.n; return None; }
+        let r = (format!("{:.3}", s.to), match s.how { How::Exact => "absolute+exact", How::Near => "absolute+keyframes", How::By => "relative+exact" });
+        self.on = Some((s, Stage::Asked, Instant::now()));
+        Some(r)
+    }
+    /// Whether it's over, as mpv didn't take it.
+    fn answered(&mut self, well: bool) -> bool { if let Some(s) = &mut self.on && well { if s.1 == Stage::Asked { s.1 = Stage::Taken; } return false; } self.end() }
+    /// mpv also goes back to the start by itself, but not between an answer and what follows from it.
+    fn begun(&mut self) { if let Some(s) = &mut self.on && s.1 == Stage::Taken { s.1 = Stage::Begun; } }
+    fn arrived(&mut self) -> bool { self.on.as_ref().is_some_and(|s| s.1 == Stage::Begun) && self.end() }
+    /// Whether mpv dropped it without a word, so that nobody waits for ever.
+    fn lost(&mut self) -> bool { self.on.as_ref().is_some_and(|s| s.1 != Stage::Begun && s.2.elapsed() > Duration::from_secs(2)) && self.end() }
+    fn end(&mut self) -> bool {
+        let Some((s, ..)) = self.on.take() else { return false };
+        self.done = s.n;
+        // Where the hand rests, it's to be the picture of that very place.
+        if s.how == How::Near && self.next.is_none() { self.next = Some(Seek { how: How::Exact, ..s }); }
+        true
     }
 }
 
@@ -323,5 +403,37 @@ impl Input {
         let n = self.rest.iter().position(|b| *b == b'\n')?;
         let l = self.rest.drain(..=n).take(n).collect();
         String::from_utf8(l).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_place_at_a_time() {
+        let mut s = Seeks::default();
+        let at = |n: u32, how| Seek { n, to: n as f64, how };
+        s.ask(at(1, How::Near));
+        assert_eq!(s.go(true), Some(("1.000".into(), "absolute+keyframes")));
+        // What comes meanwhile waits, and only the last of it counts. What mpv did before it took this one isn't about it.
+        for n in 2..5 { s.ask(at(n, How::Near)); }
+        s.begun();
+        assert!(s.go(true).is_none() && !s.arrived() && !s.answered(true));
+        s.begun();
+        assert!(s.arrived() && s.done == 1);
+        assert_eq!(s.go(true), Some(("4.000".into(), "absolute+keyframes")));
+        (s.answered(true), s.begun());
+        // The hand rests, so the very picture follows.
+        assert!(s.arrived() && s.done == 4);
+        assert_eq!(s.go(true), Some(("4.000".into(), "absolute+exact")));
+        // One that's refused, one mpv says nothing about, and a file that can't be sought.
+        assert!(s.answered(false) && s.on.is_none() && s.next.is_none());
+        (s.ask(at(4, How::By)), s.ask(at(5, How::By)));
+        assert!(s.go(true) == Some(("9.000".into(), "relative+exact")) && !s.lost());
+        s.on.as_mut().unwrap().2 -= Duration::from_secs(3);
+        assert!(s.lost() && s.done == 5);
+        s.ask(at(6, How::Exact));
+        assert!(s.go(false).is_none() && s.done == 6 && s.on.is_none());
     }
 }

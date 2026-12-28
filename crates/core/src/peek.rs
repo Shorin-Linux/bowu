@@ -11,8 +11,8 @@ use crate::list::{self, Entry, SortBy};
 pub const TEXT: usize = 64 << 10;
 
 /// The start of a text, ready to draw: lines end in "\n", tabs are spaces and nothing in it is invisible.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Text { pub text: String, /** The file goes on. */ pub more: bool }
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Text { pub text: String, /** The file goes on. */ pub more: bool, /** Which of it are headings. */ pub heads: Vec<(u32, u32)>, /** Its lines are cut where there's no more room. */ pub flat: bool }
 
 /// Opens a regular file. A pipe would wait for someone to write to it, and opening a device can set something off.
 pub fn open(p: &Path) -> io::Result<File> {
@@ -31,7 +31,7 @@ pub fn text(f: File, sure: bool) -> io::Result<Option<Text>> {
     f.take(TEXT as u64 + 1).read_to_end(&mut b)?;
     let more = b.len() > TEXT;
     b.truncate(TEXT);
-    Ok(decode(&b, more, sure).map(|s| Text { text: tidy(&s), more }))
+    Ok(decode(&b, more, sure).map(|s| Text { text: tidy(&s), more, ..Text::default() }))
 }
 
 fn decode(b: &[u8], more: bool, sure: bool) -> Option<String> {
@@ -73,7 +73,7 @@ pub fn columns(c: char) -> usize {
     }
 }
 
-fn tidy(s: &str) -> String {
+pub(crate) fn tidy(s: &str) -> String {
     let (mut out, mut at) = (String::with_capacity(s.len()), 0);
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
@@ -93,8 +93,11 @@ fn tidy(s: &str) -> String {
 }
 
 /// A folder's first entries, sorted, and how many come after them.
-#[derive(Debug, Default)]
-pub struct Folder { pub entries: Vec<Entry>, pub more: usize }
+#[derive(Clone, Debug, Default)]
+pub struct Folder { pub entries: Vec<Entry>, pub more: usize, /** It's what's in an archive. */ pub pack: Option<Pack> }
+/// Whether there's more in an archive than was read, how many files that was, and how large they are unpacked, if that's known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pack { pub cut: bool, pub files: u64, pub size: Option<u64> }
 
 /// Lists `dir`, but stops at `most` entries. None when `stop` was set meanwhile.
 ///
@@ -119,7 +122,7 @@ pub fn folder(dir: &Path, by: SortBy, descending: bool, hidden: bool, most: usiz
     v.truncate(most);
     if quick { let Some(f) = full(v) else { return Ok(None) }; v = f; }
     v.shrink_to_fit();
-    Ok(Some(Folder { entries: v, more }))
+    Ok(Some(Folder { entries: v, more, pack: None }))
 }
 
 #[cfg(test)]

@@ -8,7 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::ffi::OsString;
 
-use crate::ops;
+use crate::ops::{self, Progress};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct TrashItem { pub info: PathBuf, pub name: OsString, original: PathBuf, /** Local time, written so that it sorts. */ deleted: String }
@@ -17,7 +17,11 @@ impl TrashItem {
     pub fn file(&self) -> Option<PathBuf> { Some(self.info.parent()?.parent()?.join("files").join(self.info.file_stem()?)) }
 }
 
-fn home() -> PathBuf { crate::data_dir().join("Trash") }
+fn home() -> PathBuf {
+    // Beside the test program.
+    if cfg!(test) { return std::env::current_exe().unwrap().with_file_name("bowu-core-tests").join("Trash"); }
+    crate::data_dir().join("Trash")
+}
 
 /// Where things are mounted, deepest first.
 fn mounts() -> Vec<PathBuf> {
@@ -45,9 +49,9 @@ fn on_disk(top: &Path) -> Vec<PathBuf> {
 }
 
 /// Moves a file to the trash. A disk's own is used where there can be one, otherwise the user's.
-pub fn delete(p: &Path) -> io::Result<TrashItem> { delete_with(p, &home(), &mounts()) }
+pub fn delete(p: &Path, job: &Progress) -> io::Result<TrashItem> { delete_with(p, &home(), &mounts(), job) }
 
-fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf]) -> io::Result<TrashItem> {
+fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf], job: &Progress) -> io::Result<TrashItem> {
     let name = p.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
     // Only the folder: a link itself goes to the trash, not what it points to.
     let p = p.parent().unwrap_or(Path::new("/")).canonicalize()?.join(name);
@@ -64,16 +68,16 @@ fn delete_with(p: &Path, home: &Path, mounts: &[PathBuf]) -> io::Result<TrashIte
             fs::DirBuilder::new().mode(0o700).create(&d).map(|()| d)
         });
         match own {
-            Ok(d) => return put(&p, &d, p.strip_prefix(&t).unwrap_or(&p)),
+            Ok(d) => return put(&p, &d, p.strip_prefix(&t).unwrap_or(&p), job),
             // No trash can be made there, so it's copied over.
             Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem | io::ErrorKind::AlreadyExists) => {}
             Err(e) => return Err(e),
         }
     }
-    put(&p, &home, &p)
+    put(&p, &home, &p, job)
 }
 
-fn put(p: &Path, trash: &Path, original: &Path) -> io::Result<TrashItem> {
+fn put(p: &Path, trash: &Path, original: &Path, job: &Progress) -> io::Result<TrashItem> {
     let (files, infos) = (trash.join("files"), trash.join("info"));
     for d in [&files, &infos] { fs::DirBuilder::new().recursive(true).mode(0o700).create(d)?; }
     let name = p.file_name().unwrap_or_default().as_bytes();
@@ -89,7 +93,7 @@ fn put(p: &Path, trash: &Path, original: &Path) -> io::Result<TrashItem> {
         as_.extend(b".trashinfo");
         let info = infos.join(OsString::from_vec(as_));
         let mut f = match OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info) { Ok(f) => f, Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue, Err(e) => return Err(e) };
-        match f.write_all(note.as_bytes()).and_then(|()| ops::move_new(p, &to)) {
+        match f.write_all(note.as_bytes()).and_then(|()| ops::move_new(p, &to, job)) {
             Ok(()) => return Ok(TrashItem { info, name: p.file_name().unwrap_or_default().into(), original: p.to_owned(), deleted }),
             Err(e) => {
                 // If it did get there, only the original couldn't be removed: keep the note.
@@ -126,11 +130,11 @@ fn read(trash: &Path, base: &Path) -> Vec<TrashItem> {
 }
 
 /// Puts one back where it was, never over something else.
-pub fn restore(i: &TrashItem) -> io::Result<()> {
+pub fn restore(i: &TrashItem, job: &Progress) -> io::Result<()> {
     let from = i.file().ok_or(io::ErrorKind::NotFound)?;
     from.symlink_metadata()?;
     if let Some(d) = i.original.parent() { fs::create_dir_all(d)?; }
-    ops::move_new(&from, &i.original).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("原位置已有同名文件：{}", i.original.display())) } else { e })?;
+    ops::move_new(&from, &i.original, job).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("原位置已有同名文件：{}", i.original.display())) } else { e })?;
     fs::remove_file(&i.info)
 }
 
@@ -143,8 +147,10 @@ pub fn purge(i: &TrashItem) -> io::Result<()> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub fn bin(p: &Path, trash: &Path) -> TrashItem { delete_with(p, trash, &[], &Progress::default()).unwrap() }
 
     #[test]
     fn goes_and_comes_back() {
@@ -152,26 +158,26 @@ mod tests {
         let d = t.path().canonicalize().unwrap();
         let (trash, long) = (d.join("data/Trash"), "长".repeat(80) + ".txt");
         for n in ["a b%.txt", &long] {
-            for text in ["one", "two"] { fs::write(d.join(n), text).unwrap(); delete_with(&d.join(n), &trash, &[]).unwrap(); }
+            for text in ["one", "two"] { fs::write(d.join(n), text).unwrap(); delete_with(&d.join(n), &trash, &[], &Progress::default()).unwrap(); }
             assert!(!d.join(n).exists());
         }
         fs::create_dir(d.join("dir")).unwrap();
         fs::write(d.join("dir/in"), "in").unwrap();
         std::os::unix::fs::symlink("dir", d.join("link")).unwrap();
-        delete_with(&d.join("link"), &trash, &[]).unwrap();
-        delete_with(&d.join("dir"), &trash, &[]).unwrap();
+        delete_with(&d.join("link"), &trash, &[], &Progress::default()).unwrap();
+        delete_with(&d.join("dir"), &trash, &[], &Progress::default()).unwrap();
         let all = read(&trash, &d);
         assert_eq!(all.len(), 6);
         let two = all.iter().find(|i| i.info.ends_with("a b%.txt.2.trashinfo")).unwrap();
         assert_eq!((two.original_path(), two.deleted.len()), (d.join("a b%.txt"), 19));
-        restore(two).unwrap();
+        restore(two, &Progress::default()).unwrap();
         assert_eq!(fs::read_to_string(d.join("a b%.txt")).unwrap(), "two");
         // The other one stays: its place is taken.
         let one = all.iter().find(|i| i.info.ends_with("a b%.txt.trashinfo")).unwrap();
-        assert_eq!(restore(one).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(restore(one, &Progress::default()).unwrap_err().kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read_to_string(one.file().unwrap()).unwrap(), "one");
         purge(one).unwrap();
-        for n in ["dir", "link", &long] { restore(all.iter().find(|i| i.name == n).unwrap()).unwrap(); }
+        for n in ["dir", "link", &long] { restore(all.iter().find(|i| i.name == n).unwrap(), &Progress::default()).unwrap(); }
         assert_eq!((fs::read_to_string(d.join("dir/in")).unwrap(), fs::read_link(d.join("link")).unwrap()), ("in".into(), "dir".into()));
         assert_eq!(read(&trash, &d).len(), 1);
     }
@@ -184,12 +190,12 @@ mod tests {
         fs::write(f.join("x"), "data").unwrap();
         // Not a mount, but as unwilling as a read-only one: the name is taken by a file.
         fs::write(a.path().join(format!(".Trash-{}", rustix::process::getuid().as_raw())), "").unwrap();
-        delete_with(&f, &b.path().join("Trash"), &[a.path().canonicalize().unwrap()]).unwrap();
+        delete_with(&f, &b.path().join("Trash"), &[a.path().canonicalize().unwrap()], &Progress::default()).unwrap();
         assert!(!f.exists());
         assert_eq!(fs::read_to_string(b.path().join("Trash/files/d/x")).unwrap(), "data");
         fs::write(&f, "y").unwrap();
         fs::remove_file(a.path().join(format!(".Trash-{}", rustix::process::getuid().as_raw()))).unwrap();
-        delete_with(&f, &b.path().join("Trash"), &[a.path().canonicalize().unwrap()]).unwrap();
+        delete_with(&f, &b.path().join("Trash"), &[a.path().canonicalize().unwrap()], &Progress::default()).unwrap();
         let own = read(&on_disk(&a.path().canonicalize().unwrap())[0], a.path());
         assert_eq!(own[0].original_path(), f);
     }
@@ -200,8 +206,8 @@ mod tests {
         let d = t.path().canonicalize().unwrap();
         let trash = d.join("data/Trash");
         fs::create_dir_all(&trash).unwrap();
-        for p in [d.join("data"), trash.clone(), d.join("nothing")] { assert!(delete_with(&p, &trash, &[]).is_err()); }
-        assert!(delete_with(&d.join("data"), &d.join("else/Trash"), &[d.join("data")]).is_err());
+        for p in [d.join("data"), trash.clone(), d.join("nothing")] { assert!(delete_with(&p, &trash, &[], &Progress::default()).is_err()); }
+        assert!(delete_with(&d.join("data"), &d.join("else/Trash"), &[d.join("data")], &Progress::default()).is_err());
         assert!(trash.is_dir());
     }
 }
