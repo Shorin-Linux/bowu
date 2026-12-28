@@ -180,7 +180,7 @@ pub fn place(p: &Place) -> Vec<Item> {
     if !matches!(v.last(), Some(Item::Line)) { v.push(Item::Line); }
     if places::is_bookmark(&p.key()) {
         let k = p.key();
-        v.extend([item("显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
+        v.extend([item("更改显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
     }
     v.push(item("在侧栏隐藏", "view-conceal-symbolic", "", Cmd::Show(p.key())));
     if let Target::Dir(d) = &p.target { v.extend([Item::Line, item("属性…", "document-properties-symbolic", "", Cmd::PlaceProperties(d.clone()))]); }

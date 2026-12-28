@@ -684,7 +684,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text), ok("移到回收站")),
         Dialog::Overwrite(p) => (format!("替换已有的“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![], vec![cancel(), danger("替换")]),
         Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "*.jpg;*.png")], ok("选择")),
-        Dialog::NameBookmark(_, e) => ("显示名称".into(), vec![field(e, 0, "留空为文件夹名称")], ok("确定")),
+        Dialog::NameBookmark(_, e) => ("更改显示名称".into(), vec![field(e, 0, "留空为文件夹名称")], ok("确定")),
         Dialog::Info(name, v) => (name.clone(), v.iter().map(|(k, t)| row().w_full().gap(12.0).child(text(*k, l.size, l.dim).w(60.0)).child(l.t(t.clone()).grow(1.0).cut(Cut::Wrap(9)))).collect(), vec![push("ok", "关闭", true, Act::Cancel)]),
         Dialog::Unlock { paths, password, wrong, .. } => (format!("解压{}", names(paths)), wrong.then(|| para("密码错误".into())).into_iter().chain([field(password, 0, "密码")]).collect(), ok("解压")),
         Dialog::Archive { paths, name, format, password } => {
