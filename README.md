@@ -8,9 +8,13 @@
 
 ![分栏视图](data/screenshots/columns.webp)
 
-| 快速预览 | 图标视图 | 列表视图和预览侧栏 |
-|---|---|---|
-| ![快速预览](data/screenshots/quick.webp) | ![图标视图](data/screenshots/icons.webp) | ![列表视图和预览侧栏](data/screenshots/list.webp) |
+| 图标视图 | 列表视图和预览侧栏 | 右键菜单 |
+|:-:|:-:|:-:|
+| ![图标视图](data/screenshots/icons.webp) | ![列表视图和预览侧栏](data/screenshots/list.webp) | ![右键菜单](data/screenshots/menu.webp) |
+| **图片预览** | **视频预览** | **PDF 预览** |
+| ![图片预览](data/screenshots/image.webp) | ![视频预览](data/screenshots/video.webp) | ![PDF 预览](data/screenshots/pdf.webp) |
+| **Office 预览** | **压缩包预览** | **文件选择器** |
+| ![Office 预览](data/screenshots/office.webp) | ![压缩包预览](data/screenshots/archive.webp) | ![文件选择器](data/screenshots/chooser.webp) |
 
 ## 设为文件选择器
 
