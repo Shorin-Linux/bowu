@@ -9,7 +9,9 @@ depends=('glibc' 'wayland' 'fontconfig' 'freetype2' 'harfbuzz' 'libxkbcommon' 'l
          'glib2' 'hicolor-icon-theme' 'util-linux' 'coreutils' '7zip' 'libarchive')
 # The smallest build also needs a nightly Rust with its source: rustup component add rust-src
 makedepends=('cargo' 'git' 'lld')
-optdepends=('xdg-desktop-portal: choose files for other programs'
+checkdepends=('adwaita-icon-theme' 'ttf-dejavu')
+optdepends=('adwaita-icon-theme: icons where no other theme is installed'
+            'xdg-desktop-portal: choose files for other programs'
             'systemd-libs: choose files for other programs'
             'vulkan-driver: draw with the GPU'
             'gvfs: network places'

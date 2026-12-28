@@ -1003,6 +1003,8 @@ mod tests {
     fn cancelling_leaves_whole_files_only() {
         let Some((a, b)) = apart() else { return };
         let big = a.path().join("big");
+        // Containers often have only 64 MB there.
+        if rustix::fs::statvfs(a.path()).is_ok_and(|v| v.f_bavail * v.f_frsize < 200 << 20) { return; }
         fs::write(&big, vec![7u8; 80 << 20]).unwrap();
         for kind in [Kind::Copy, Kind::Move] {
             let p = Progress::default();
