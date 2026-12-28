@@ -45,6 +45,8 @@ pub(crate) struct Made {
     /// Its number or its times may not tell it from another one.
     loose: bool,
     vague: bool,
+    /// Something else had its name before it was even finished.
+    other: bool,
     /// The folder it's in, if that's watched.
     place: Option<(Rc<Watch>, i32, (u64, u64))>,
     /// Given up already. Whatever has its name isn't looked at any more.
@@ -57,17 +59,15 @@ impl Made {
         if m.file_type() != self.kind { return Some(false); }
         let same = (m.dev(), m.ino()) == self.id;
         if self.kind.is_dir() { return Some(same || self.loose); }
-        if m.len() != self.len { return Some(false); }
-        if let Some((w, wd, id)) = &self.place {
-            if !self.to.parent().and_then(|d| d.metadata().ok()).is_some_and(|m| (m.dev(), m.ino()) == *id) { return Some(false); }
-            match w.touched(*wd, &self.to) {
-                Some(true) => return Some(false),
-                // Written to with the file in memory only its time tells.
-                None if times(&m)[0] == self.times[0] => return Some(true),
-                _ => return None,
-            }
-        }
-        if same && times(&m) == self.times && !self.vague { Some(true) } else if self.loose || self.vague { None } else { Some(false) }
+        if self.other || m.len() != self.len || !same && !self.loose { return Some(false); }
+        let heard = match &self.place {
+            Some((_, _, id)) if !self.to.parent().and_then(|d| d.metadata().ok()).is_some_and(|m| (m.dev(), m.ino()) == *id) => return Some(false),
+            Some((w, wd, _)) => w.touched(*wd, &self.to),
+            None => None,
+        };
+        if heard == Some(true) { return Some(false); }
+        let known = if self.loose { self.place.is_some() && heard.is_none() && times(&m)[0] == self.times[0] } else { times(&m) == self.times };
+        if known && !self.vague { Some(true) } else if self.loose || known { None } else { Some(false) }
     }
     /// Removes it, but only if it's that one, or no different from the original. It's read for up to `spare` to find out.
     pub fn remove(&self, spare: &mut Duration) {
@@ -93,15 +93,19 @@ impl Made {
     }
 }
 
+/// What was heard: another file may have the name, it was written to, or it was opened.
+const OTHER: u8 = 1;
+const CHANGED: u8 = 2;
+const OPENED: u8 = 4;
 /// Hears what happens to files in the folders something is made in. FAT keeps a single time for each, in steps of two seconds,
 /// and anyone can set that, so nothing else tells for certain whether a file is still as it was made.
-struct Watch { fd: OwnedFd, dirs: RefCell<HashMap<PathBuf, Option<(i32, (u64, u64))>>>, /** By the name in small letters. True if another file may have it. */ heard: RefCell<HashMap<(i32, String), bool>>, deaf: Cell<bool> }
+struct Watch { fd: OwnedFd, dirs: RefCell<HashMap<PathBuf, Option<(i32, (u64, u64))>>>, /** By the name in small letters. */ heard: RefCell<HashMap<(i32, String), u8>>, deaf: Cell<bool> }
 impl Watch {
     fn new() -> Option<Rc<Self>> { Some(Rc::new(Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?, dirs: RefCell::default(), heard: RefCell::default(), deaf: Cell::new(false) })) }
     fn dir(&self, d: &Path) -> Option<(i32, (u64, u64))> {
         let mut dirs = self.dirs.borrow_mut();
         if let Some(r) = dirs.get(d) { return *r; }
-        let f = WatchFlags::MODIFY | WatchFlags::ATTRIB | WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVE | WatchFlags::ONLYDIR;
+        let f = WatchFlags::OPEN | WatchFlags::MODIFY | WatchFlags::ATTRIB | WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVE | WatchFlags::ONLYDIR;
         // Each one takes a little of the kernel's memory.
         let r = if dirs.len() < 20_000 { inotify::add_watch(&self.fd, d, f).ok().and_then(|wd| Some((wd, d.metadata().ok().map(|m| (m.dev(), m.ino()))?))) } else { None };
         dirs.insert(d.to_owned(), r);
@@ -120,16 +124,23 @@ impl Watch {
             let n = n.to_string_lossy().to_lowercase();
             // It may be the short name of any of them.
             let n = if n.contains('~') { "~".into() } else { n };
-            *heard.entry((e.wd(), n)).or_default() |= f.intersects(ReadFlags::CREATE | ReadFlags::DELETE | ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
+            *heard.entry((e.wd(), n)).or_default() |= if f.intersects(ReadFlags::CREATE | ReadFlags::DELETE | ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO) { OTHER } else if f.contains(ReadFlags::OPEN) { OPENED } else { CHANGED };
         }
     }
-    /// What happened up to now was making it.
-    fn made(&self, wd: i32, p: &Path) { self.hear(); self.heard.borrow_mut().remove(&(wd, Self::name(p))); }
+    /// It was only just made. What was heard of its name before is about others.
+    fn born(&self, wd: i32, p: &Path) { self.hear(); self.heard.borrow_mut().remove(&(wd, Self::name(p))); }
+    /// It's finished. Whether another one may have taken its name since, or someone else had it open and could have written to it.
+    fn done(&self, wd: i32, p: &Path) -> (bool, bool) {
+        self.hear();
+        let mut h = self.heard.borrow_mut();
+        let b = h.remove(&(wd, Self::name(p))).unwrap_or(0);
+        (b & OTHER != 0, b & OPENED != 0 || self.deaf.get() || h.contains_key(&(wd, "~".into())))
+    }
     /// Whether another file may have its name, or only something was done to it. None if nothing was.
     fn touched(&self, wd: i32, p: &Path) -> Option<bool> {
         self.hear();
         let h = self.heard.borrow();
-        h.get(&(wd, Self::name(p))).copied().or_else(|| (self.deaf.get() || h.contains_key(&(wd, "~".into()))).then_some(false))
+        match h.get(&(wd, Self::name(p))).map_or(0, |b| b & !OPENED) { 0 => (self.deaf.get() || h.contains_key(&(wd, "~".into()))).then_some(false), b => Some(b & OTHER != 0) }
     }
 }
 
@@ -179,7 +190,7 @@ pub(crate) struct Disk<'a> {
     pub sum: Option<DefaultHasher>,
     /// How much may still be read to find out whether something is what was made.
     pub spare: Duration,
-    /// Only for places where times say too little, and only this computer writes.
+    /// Only for places where only this computer writes.
     watch: Option<Rc<Watch>>,
     /// A folder that was given up halfway, if some of it is left.
     pub half: Option<Rc<Made>>,
@@ -303,7 +314,7 @@ impl<'a> Disk<'a> {
         let (dark, quick) = (blind(&kind, dir), !each && quick(&source) && !(cfg!(test) && (dir.to_string_lossy().contains("breaks-") || dir.ends_with("slow"))));
         let frail = !each && !SOUND.contains(&kind.as_str());
         if counts { p.blind.store(dark, Relaxed); }
-        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, spare: Duration::from_secs(3), watch: if !each && LOOSE.contains(&magic) { Watch::new() } else { None }, half: None, until: None, buf: vec![] }
+        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, spare: Duration::from_secs(3), watch: if each { None } else { Watch::new() }, half: None, until: None, buf: vec![] }
     }
 
     pub fn check(&self) -> io::Result<()> { self.p.check() }
@@ -315,16 +326,27 @@ impl<'a> Disk<'a> {
         self.now.made.extend(to);
     }
     #[cfg(test)]
-    pub fn like_fat(mut self) -> Self { self.watch = Watch::new(); self }
+    pub fn like_fat(mut self, dir: &Path) -> Self { self.ways.insert(dir.metadata().unwrap().dev(), (true, false)); self }
+    /// For a folder that was just made. There may have been another one before.
+    pub fn enter(&self, dir: &Path) { if let Some(w) = &self.watch { w.dirs.borrow_mut().remove(dir); w.dir(dir); } }
     /// Has to come before anything is made in `dir`.
     pub fn watch(&self, dir: Option<&Path>) { if let (Some(w), Some(d)) = (&self.watch, dir) { w.dir(d); } }
-    /// What `to` is now that it's made.
+    /// Right after that.
+    pub fn born(&self, to: &Path) { if let Some(w) = &self.watch && let Some((wd, _)) = to.parent().and_then(|d| w.dir(d)) { w.born(wd, to); } }
+    /// What `to` is now that it's made. `m` is about the open file, if it's one.
     pub fn mark(&mut self, from: &Path, to: &Path, m: &fs::Metadata) -> Rc<Made> {
         let t = times(m);
         // Whole seconds, and it could have been changed in the same ones.
         let vague = t[0].1 == 0 && t[1].1 == 0 && t[0].0.abs_diff(t[1].0) <= 2;
-        let place = self.watch.as_ref().filter(|_| !m.is_dir()).and_then(|w| { let (wd, id) = w.dir(to.parent()?)?; w.made(wd, to); Some((w.clone(), wd, id)) });
-        Rc::new(Made { place, from: from.to_owned(), to: to.to_owned(), kind: m.file_type(), id: (m.dev(), m.ino()), len: m.len(), times: t, loose: self.ways(m, to).0, vague, gone: Cell::new(false) })
+        let place = self.watch.as_ref().filter(|_| !m.is_dir()).and_then(|w| { let (wd, id) = w.dir(to.parent()?)?; Some((w.clone(), wd, id)) });
+        let (mut other, open) = place.as_ref().map_or((false, false), |(w, wd, _)| w.done(*wd, to));
+        // As long as it's open its number is its own.
+        other |= !self.each && !to.symlink_metadata().is_ok_and(|n| (n.dev(), n.ino()) == (m.dev(), m.ino()));
+        let loose = self.ways(m, to).0;
+        // FAT's times move in steps of two seconds, and not everything that's written through the memory is heard of.
+        let young = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|n| t[0].0 + 4 > n.as_secs() as i64);
+        let vague = open || if loose && place.is_some() { young } else { vague };
+        Rc::new(Made { place, other, from: from.to_owned(), to: to.to_owned(), kind: m.file_type(), id: (m.dev(), m.ino()), len: m.len(), times: t, loose, vague, gone: Cell::new(false) })
     }
     /// A folder was made, or a link, which has to go again if it's lost.
     pub fn made(&mut self, link: Option<Rc<Made>>) { self.add(FILE, link); }

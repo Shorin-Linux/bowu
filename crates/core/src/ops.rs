@@ -253,6 +253,7 @@ fn copy_data(from: &Path, to: &Path, d: &mut Disk) -> io::Result<Seen> {
     // Private until it's complete; the real mode comes last.
     let dst = OpenOptions::new().write(true).create_new(true).mode(0o600).open(to);
     let dst = d.target(dst)?;
+    d.born(to);
     let own = dst.metadata().ok().map(|m| (m.dev(), m.ino()));
     let shared = rustix::fs::ioctl_ficlone(&dst, &src).is_ok();
     let r = if shared { finish(&dst, &m); d.cloned(&dst, from, to, m.len()) } else { d.write(&mut src, dst, (from, to), m.len(), |f| finish(f, &m)) };
@@ -278,16 +279,18 @@ fn copy_tree(from: &Path, to: &Path, d: &mut Disk, copied: &mut Vec<Seen>) -> io
     let m = from.symlink_metadata()?;
     let kind = m.file_type();
     let seen = if kind.is_symlink() {
+        d.watch(to.parent());
         let r = std::os::unix::fs::symlink(fs::read_link(from)?, to);
         // Many places have none, and say so in all kinds of ways.
         if let Err(e) = r { return if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) { d.target(Err(e)) } else { Err(e) }; }
+        d.born(to);
         let made = to.symlink_metadata().ok().map(|n| d.mark(from, to, &n));
         d.made(made.clone());
         Seen { made, ..Seen::new(from, to, &m, d) }
     } else if kind.is_dir() {
         let r = fs::DirBuilder::new().mode(0o700).create(to);
         d.target(r)?;
-        d.watch(Some(to));
+        d.enter(to);
         let seen = Seen { made: to.symlink_metadata().ok().map(|n| d.mark(from, to, &n)), ..Seen::new(from, to, &m, d) };
         let mut inside = || {
             for e in fs::read_dir(from)? {
@@ -876,7 +879,7 @@ mod tests {
         let set = |p: &Path| File::options().write(true).open(p).unwrap().set_modified(long_ago).unwrap();
         set(&from);
         let after = |time: Duration, change: &dyn Fn(&Path)| {
-            let (to, mut d, mut copied) = (dir.join("f"), Disk::new(&dir, &p).like_fat(), vec![]);
+            let (to, mut d, mut copied) = (dir.join("f"), Disk::new(&dir, &p).like_fat(&dir), vec![]);
             d.spare = time;
             copy_tree(&from, &to, &mut d, &mut copied).unwrap();
             change(&to);
@@ -897,6 +900,51 @@ mod tests {
         assert!(after(some, &|p| { let d = p.parent().unwrap(); fs::rename(d, d.with_file_name("moved")).unwrap(); fs::create_dir(d).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
         // Only touched, it's looked inside if there's time.
         assert!(!after(some, &set) && after(none, &set));
+    }
+
+    #[test]
+    fn what_happens_while_it_is_written_counts_too() {
+        let Some((a, b)) = apart() else { return };
+        use std::os::unix::fs::FileExt;
+        let (p, dir) = (Progress::default(), b.path().join("in"));
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let (from, to) = (a.path().join("f"), dir.join("f"));
+        File::create(&from).unwrap().set_len(3 << 20).unwrap();
+        let after = |fat: bool, young: bool, time: Duration, meanwhile: &dyn Fn(), then: &dyn Fn()| {
+            File::options().write(true).open(&from).unwrap().set_modified(if young { std::time::SystemTime::now() } else { long_ago }).unwrap();
+            let mut d = Disk::new(&dir, &p);
+            if fat { d = d.like_fat(&dir); }
+            d.spare = time;
+            // As `copy_data` does it.
+            d.watch(to.parent());
+            let dst = OpenOptions::new().write(true).create_new(true).open(&to).unwrap();
+            d.born(&to);
+            let made = d.write(&mut File::open(&from).unwrap(), dst, (&from, &to), 3 << 20, |f| { meanwhile(); finish(f, &from.metadata().unwrap()); }).unwrap();
+            then();
+            made.remove(&mut d.spare);
+            let left = exists(&to);
+            fs::remove_file(&to).ok();
+            left
+        };
+        let (none, some, quiet) = (Duration::ZERO, Duration::from_secs(3), || ());
+        let like = |p: &Path| { fs::copy(&from, p).unwrap(); File::options().write(true).open(p).unwrap().set_modified(from.metadata().unwrap().modified().unwrap()).unwrap(); };
+        for fat in [true, false] {
+            assert!(!after(fat, false, none, &quiet, &quiet));
+            // Another one of the same size and time comes over it, or it goes and comes back.
+            assert!(after(fat, false, some, &|| { let o = dir.join("other"); like(&o); fs::rename(&o, &to).unwrap(); }, &quiet));
+            assert!(after(fat, false, some, &|| { fs::rename(&to, dir.join("away")).unwrap(); fs::rename(dir.join("away"), &to).unwrap(); }, &quiet));
+            // Someone writes to it, or only reads it.
+            assert!(after(fat, false, some, &|| { File::options().write(true).open(&to).unwrap().write_at(b"x", 9).unwrap(); }, &quiet));
+            assert!(!after(fat, false, some, &|| { fs::read(&to).unwrap(); }, &quiet));
+        }
+        // Through the memory nothing is heard, and the time of a new one may stay the same.
+        let mapped = || {
+            let f = File::options().read(true).write(true).open(&to).unwrap();
+            // SAFETY: it's as long as that, and nothing else uses it.
+            unsafe { let m = libc::mmap(std::ptr::null_mut(), 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_SHARED, f.as_raw_fd(), 0); assert!(m != libc::MAP_FAILED); *m.cast::<u8>() = b'x'; libc::msync(m, 4096, libc::MS_SYNC); libc::munmap(m, 4096); }
+            f.set_modified(from.metadata().unwrap().modified().unwrap()).unwrap();
+        };
+        assert!(after(true, true, some, &quiet, &mapped) && after(true, true, none, &quiet, &quiet) && !after(true, true, some, &quiet, &quiet));
     }
 
     #[test]
