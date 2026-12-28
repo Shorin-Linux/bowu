@@ -13,7 +13,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::mime::{describe, is_a};
-use bowu_core::peek::{self, Folder, Text};
+use bowu_core::peek::{self, Folder, Pack, Text};
+use bowu_core::archive::{self, UNSIZED};
 use bowu_core::{human_size, remote::is_remote, thumbs};
 use bowu_ui::el::{Cut, col, el, picture, row, text};
 use bowu_ui::font::Style;
@@ -21,6 +22,7 @@ use bowu_ui::paint::{Painter, Pixels};
 
 use crate::columns;
 use crate::input::Act;
+use crate::inside::{self, Seen};
 use crate::pictures::{Got, Pictures, Want};
 use crate::live::{self, Sort};
 use crate::state::{App, Loc, Msg, Turn, Watcher};
@@ -107,7 +109,7 @@ impl Eyes {
     }
 }
 
-struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Eyes, stop: Arc<AtomicBool>, /** Whether there's room for more than a first look. */ live: bool }
+struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Eyes, stop: Arc<AtomicBool>, /** Whether there's room for more than a first look. */ live: bool, /** What's in it, if the other place has that. */ had: Option<Folder> }
 
 fn why(e: std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
@@ -143,6 +145,10 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     if let Err(x) = peek::open(&e.path) { return one(Loaded::Note(why(x))); }
     let image = e.mime.starts_with("image/");
     if e.size > 0 {
+        if !far && archive::is_archive(e.mime) {
+            if let Some(f) = &q.had && (e.modified, e.size) == (old.modified, old.size) { return one(Loaded::Folder(f.clone())); }
+            return one(match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => Loaded::Folder(f), Seen::Locked => Loaded::Note("已加密"), Seen::Failed => Loaded::Note("无法读取") });
+        }
         // What would play has to be read from end to end. Not all that's called ".ts" is a film, nor is a playlist.
         if q.live && !far && let Some(s) = live::sort(e.mime) && (s == Sort::Pages || !peek::open(&e.path).and_then(|f| peek::text(f, false)).is_ok_and(|t| t.is_some())) { return one(Loaded::Live(s)); }
         // Every byte of a remote file comes over the wire, so there it's only pictures that aren't too big, as in the folder.
@@ -173,7 +179,7 @@ impl App {
     pub fn look_in(&mut self, at: Spot, p: &mut Painter, want: Option<Entry>, wide: f32, px: [u32; 2]) {
         let Some(e) = want else { return self.look_away(at) };
         let (now, k) = (Instant::now(), self.scale.get());
-        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: e.is_dir.then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
+        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
         let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }
@@ -191,9 +197,9 @@ impl App {
             v.show(e.clone(), Content::Wait);
         }
         if v.due.is_some_and(|d| d <= now) {
-            let picture = matches!(v.shown, Some(Shown { content: Content::Picture(..) | Content::Live(_), ref entry, .. }) if entry.path == e.path);
+            let slow = matches!(v.shown, Some(Shown { content: Content::Picture(..) | Content::Live(_) | Content::Folder(Folder { pack: Some(_), .. }), ref entry, .. }) if entry.path == e.path);
             // One that's still being written would be decoded over and over.
-            if picture && self.busy(&e) { self.spot(at).due = Some(now + Duration::from_millis(500)); } else { self.start_look(at, e, px); }
+            if slow && self.busy(&e) { self.spot(at).due = Some(now + Duration::from_millis(500)); } else { self.start_look(at, e, px); }
         }
         let l = crate::view::look(self);
         self.spot(at).lay(p, wide, k, l);
@@ -220,11 +226,15 @@ impl App {
         if !watch { let old = self.spot(at).watch.take(); self.unwatch(old); }
         let (watcher, send) = (self.watcher.clone(), self.sender());
         let order = (self.prefs.sort, self.prefs.desc, self.prefs.hidden);
+        let (path, sort) = (&e.path, Some(order));
+        let other = if at == Spot::Side { &self.over } else { &self.preview };
+        let had = other.shown.as_ref().filter(|s| s.entry.path == *path && (s.entry.modified, s.entry.size) == (e.modified, e.size) && other.want.as_ref().is_some_and(|w| w.0.path == *path && w.0.order == sort) && other.due.is_none());
+        let had = had.and_then(|s| match &s.content { Content::Folder(f) if f.pack.is_some() => Some(f.clone()), _ => None });
         let v = self.spot(at);
         v.serial += 1;
         v.stop = Arc::default();
         v.began = Some(Instant::now());
-        let (serial, q) = (v.serial, Ask { entry: e, room, order, eyes: v.eyes.get_or_insert_with(Eyes::new).clone(), stop: v.stop.clone(), live: at == Spot::Over && v.poor.is_none() });
+        let (serial, q) = (v.serial, Ask { entry: e, room, order, eyes: v.eyes.get_or_insert_with(Eyes::new).clone(), stop: v.stop.clone(), live: at == Spot::Over && v.poor.is_none(), had });
         self.spawn(move || {
             // Even this waits for ever on a drive that's gone.
             if watch { send(Msg::Watched { wd: watcher.add(&q.entry.path), path: q.entry.path.clone(), by: if at == Spot::Side { Watcher::Side } else { Watcher::Over } }); }
@@ -253,8 +263,8 @@ impl App {
 }
 
 impl Preview {
-    /// The folder on screen here and what's listed of it, if it is one.
-    pub fn folder(&self) -> Option<(&Entry, &Folder)> { match &self.shown { Some(Shown { entry, content: Content::Folder(f), .. }) => Some((entry, f)), _ => None } }
+    /// The folder on screen here and what's listed of it, if it is one. Nothing can be done with what's in an archive.
+    pub fn folder(&self) -> Option<(&Entry, &Folder)> { match &self.shown { Some(Shown { entry, content: Content::Folder(f), .. }) if f.pack.is_none() => Some((entry, f)), _ => None } }
     /// Shows a folder that's known already. It's read again all the same once it's asked for.
     pub fn seed(&mut self, e: Entry, f: Folder) { self.stop.store(true, Relaxed); self.show(e, Content::Folder(f)); }
 
@@ -311,6 +321,13 @@ fn wrap(s: &str, room: f32, one: f32, two: f32) -> Vec<(u32, u32)> {
     out
 }
 
+/// The line after what's listed of a folder.
+pub fn rest(f: &Folder) -> Option<String> { if f.pack.as_ref().is_some_and(|p| p.cut) { Some("…".into()) } else { (f.more > 0).then(|| format!("还有 {} 项", f.more)) } }
+/// How many files are in an archive, and how large they are, if all of it was read.
+pub fn sums(p: &Pack) -> Option<String> { (!p.cut).then(|| format!("{} 个文件{}", p.files, p.size.map_or(String::new(), |s| format!("：{}", human_size(s))))) }
+/// How large something in a list is, if it says so.
+pub fn size_of(e: &Entry) -> String { if e.is_dir || e.size == UNSIZED { String::new() } else { human_size(e.size) } }
+
 fn name_line(l: &Look) -> f32 { (l.size * 1.35).round() }
 fn fact_line(l: &Look) -> f32 { (l.small * 1.6).round() }
 
@@ -318,6 +335,7 @@ fn facts(s: &Shown) -> Vec<(&'static str, String)> {
     let e = &s.entry;
     let mut v = vec![("类型", match kind(e) { 0o010000 => "管道", 0o140000 => "套接字", 0o020000 | 0o060000 => "设备", _ => describe(e.mime) }.to_owned())];
     match &s.content {
+        Content::Folder(Folder { pack: Some(p), .. }) => { v.push(("大小", human_size(e.size))); v.extend(sums(p).map(|t| ("内容", t))); }
         Content::Folder(f) => v.push(("内容", format!("{} 项", f.entries.len() + f.more))),
         _ if e.is_dir || e.modified.is_none() => {}
         _ => v.push(("大小", human_size(e.size))),
@@ -347,7 +365,7 @@ pub fn extent(s: &App, [w, h]: [f32; 2]) -> Option<(String, f32, f32, f32)> {
     let (key, high) = (scroll_key(v), (h - v.foot).max(0.0));
     let total = match &v.content {
         Content::Text { text, rows, line, .. } => (rows.len() + text.more as usize) as f32 * line + EDGE * 2.0,
-        Content::Folder(f) => { let n = (f.entries.len() + (f.more > 0) as usize) as f32; if s.columns() { n * columns::ROW + columns::EDGE * 2.0 } else { n * 28.0 + EDGE * 2.0 } }
+        Content::Folder(f) => { let n = (f.entries.len() + rest(f).is_some() as usize) as f32; if s.columns() { n * columns::ROW + columns::EDGE * 2.0 } else { n * 28.0 + EDGE * 2.0 } }
         Content::Picture(p, ..) => p.h as f32 / fit(s, p, w) + EDGE * 2.0,
         _ => 0.0,
     };
@@ -384,14 +402,17 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
         }),
         Content::Shut(e) => words(&shut(e)),
         Content::Folder(f) if f.entries.is_empty() => words(crate::view::EMPTY),
-        Content::Folder(f) if s.columns() => rows(key, at, high, f.entries.len() + (f.more > 0) as usize, columns::ROW, columns::EDGE, |i| match f.entries.get(i) {
-            Some(e) => columns::line(l, format!("under-{i}"), Some(Act::Under(i)), row_picture(s, e, ask), e.name.clone(), !s.usable(e), None, s.lit_beside(&e.path)),
-            None => quiet(i, columns::ROW, format!("还有 {} 项", f.more)),
-        }),
-        Content::Folder(f) => rows(key, at, high, f.entries.len() + (f.more > 0) as usize, 28.0, EDGE, |i| match f.entries.get(i) {
-            Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, ask)).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)),
-            None => quiet(i, 28.0, format!("还有 {} 项", f.more)),
-        }),
+        Content::Folder(f) => {
+            let (rest, columns, pack) = (rest(f), s.columns(), f.pack.is_some());
+            // What's in an archive has no file to make a picture of, and can't be pressed.
+            let ask = if pack { Turn::Never } else { ask };
+            let (line, edge) = if columns { (columns::ROW, columns::EDGE) } else { (28.0, EDGE) };
+            rows(key, at, high, f.entries.len() + rest.is_some() as usize, line, edge, |i| match f.entries.get(i) {
+                Some(e) if columns => columns::line(l, format!("under-{i}"), (!pack).then_some(Act::Under(i)), row_picture(s, e, ask), e.name.clone(), !s.usable(e), pack.then(|| size_of(e)), s.lit_beside(&e.path)),
+                Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, ask)).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)).children(pack.then(|| l.s(size_of(e)))),
+                None => quiet(i, line, rest.clone().unwrap_or_default()),
+            })
+        }
         Content::Picture(p, ..) => {
             let k = fit(s, p, w);
             col().key(key).w_full().h(high).py(EDGE).scroll(at).center().child(picture(Some(p.clone()), 0.0, [255; 4]).size(p.w as f32 / k, p.h as f32 / k))
@@ -454,21 +475,21 @@ mod tests {
     fn a_look_inside_says_what_it_is() {
         let d = std::env::temp_dir().join(format!("bowu-look-{}", std::process::id()));
         std::fs::create_dir_all(d.join("dir")).unwrap();
-        for (n, b) in [("a.txt", &b"x\r\ny"[..]), ("bin.txt", b"\0\x01"), ("empty.zip", b""), ("data.zip", b"PK\x03\x04\0"), ("dir/in", b"")] { std::fs::write(d.join(n), b).unwrap(); }
+        for (n, b) in [("a.txt", &b"x\r\ny"[..]), ("bin.txt", b"\0\x01"), ("empty.zip", b""), ("dir/in", b"")] { std::fs::write(d.join(n), b).unwrap(); }
         std::os::unix::fs::symlink("nowhere", d.join("link")).ok();
-        let look = |n: &str| load(&Ask { entry: Entry::read(d.join(n)).unwrap(), room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false }).unwrap().1;
+        let look = |n: &str| load(&Ask { entry: Entry::read(d.join(n)).unwrap(), room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false, had: None }).unwrap().1;
         assert!(matches!(look("a.txt"), Loaded::Text(t) if t.text == "x\ny"));
         assert!(matches!(look("empty.zip"), Loaded::Text(t) if t.text.is_empty()));
-        assert!(matches!(look("bin.txt"), Loaded::Plain) && matches!(look("data.zip"), Loaded::Plain));
+        assert!(matches!(look("bin.txt"), Loaded::Plain));
         assert!(matches!(look("dir"), Loaded::Folder(f) if f.entries.len() == 1 && f.more == 0));
         assert!(matches!(look("link"), Loaded::Note(_)));
         // What can't be opened says the same here as once it was entered.
         let shut = Entry { is_dir: true, ..Entry::read(d.join("dir")).unwrap() };
         std::fs::remove_dir_all(d.join("dir")).unwrap();
         let why = bowu_core::list::list(&d.join("dir")).err().unwrap().to_string();
-        assert!(matches!(load(&Ask { entry: shut, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false }).unwrap().1, Loaded::Shut(e) if e == why));
+        assert!(matches!(load(&Ask { entry: shut, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false, had: None }).unwrap().1, Loaded::Shut(e) if e == why));
         let gone = Entry::read(d.join("a.txt")).unwrap();
         std::fs::remove_dir_all(&d).unwrap();
-        assert!(matches!(load(&Ask { entry: gone, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false }).unwrap().1, Loaded::Note(_)));
+        assert!(matches!(load(&Ask { entry: gone, room: [9, 9], order: (SortBy::Name, false, false), eyes: Eyes::new(), stop: Arc::default(), live: false, had: None }).unwrap().1, Loaded::Note(_)));
     }
 }

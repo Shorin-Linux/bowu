@@ -4,6 +4,7 @@ mod cli;
 mod columns;
 mod fade;
 mod input;
+mod inside;
 mod keys;
 mod live;
 mod menu;
@@ -22,6 +23,7 @@ fn main() {
     let mut request = None;
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--pictures") => return pictures::serve(),
+        Some("--list") => return inside::serve(),
         Some("--show") => return player::serve(),
         Some("--portal") => return portal::serve(),
         // What to choose comes in on stdin and the answer goes out on stdout.

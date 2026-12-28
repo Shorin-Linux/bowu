@@ -19,7 +19,7 @@ use bowu_ui::paint::{Painter, Pixels};
 use crate::input::{Act, Strip};
 use crate::live::{Film, Moves, PAGES, Pages, Said, Sort};
 use crate::pictures::cut;
-use crate::preview::{Content, EDGE, Shown, Spot, kind, rows};
+use crate::preview::{Content, EDGE, Shown, Spot, kind, rest, rows, size_of, sums};
 use crate::state::{App, Msg, Turn};
 use crate::view::{EMPTY, El, Look, glyph, handle, look, row_picture, scroll_bar, shut};
 
@@ -413,7 +413,7 @@ impl App {
                 (Content::Text { text, .. }, _) if text.text.is_empty() => { size = [240.0, 210.0]; Show::Icon("空文件".into()) }
                 (Content::Text { text, rows, line, .. }, _) => { total = (rows.len() + text.more as usize) as f32 * line + EDGE * 2.0; size = [wide, total.min(room[1])]; Show::Text }
                 (Content::Folder(f), _) if f.entries.is_empty() => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(EMPTY.into()) }
-                (Content::Folder(f), _) => { dims = Some(format!("{} 项", f.entries.len() + f.more)); total = (f.entries.len() + (f.more > 0) as usize) as f32 * ROW + EDGE * 2.0; size = [LIST.min(room[0]), total.min(room[1])]; Show::Folder }
+                (Content::Folder(f), _) => { dims = match &f.pack { Some(p) => sums(p), None => Some(format!("{} 项", f.entries.len() + f.more)) }; total = (f.entries.len() + rest(f).is_some() as usize) as f32 * ROW + EDGE * 2.0; size = [LIST.min(room[0]), total.min(room[1])]; Show::Folder }
                 (Content::Shut(e), _) => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(shut(e)) }
                 (Content::Live(_), Some(Live::Pages(d))) => {
                     let widest = (0..d.count.min(d.sizes.len())).map(|i| d.size(i)[0]).fold(1.0, f32::max);
@@ -504,9 +504,9 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
             Some(&(a, b)) => row().h(*line).w_full().pl(EDGE).child(text(&t.text[a as usize..b as usize], l.small, l.text).mono()),
             None => quiet(*line, "已截断".into()),
         })),
-        (Show::Folder, Some(Content::Folder(d))) => ground(rows(f.key.clone(), at, h, d.entries.len() + (d.more > 0) as usize, ROW, EDGE, |i| match d.entries.get(i) {
-            Some(e) => row().h(ROW).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, Turn::Later)).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)).child(l.s(if e.is_dir { String::new() } else { human_size(e.size) })),
-            None => quiet(ROW, format!("还有 {} 项", d.more)),
+        (Show::Folder, Some(Content::Folder(d))) => ground(rows(f.key.clone(), at, h, d.entries.len() + rest(d).is_some() as usize, ROW, EDGE, |i| match d.entries.get(i) {
+            Some(e) => row().h(ROW).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, if d.pack.is_some() { Turn::Never } else { Turn::Later })).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)).child(l.s(size_of(e))),
+            None => quiet(ROW, rest(d).unwrap_or_default()),
         })),
         (Show::Pages(v), _) => {
             let mut c = col().key(f.key.clone()).size(w, h).radius(10.0).fill(l.field).scroll(at);

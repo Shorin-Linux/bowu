@@ -261,7 +261,7 @@ impl App {
         // What's in the middle now will be at the right.
         let seed = if t.search.is_none() && !t.loading && t.error.is_none() {
             let all = t.shown.len();
-            self.above.at.and_then(|r| self.above.entry(r)).map(|e| (e.clone(), Folder { entries: self.shown().take(preview::MOST).cloned().collect(), more: all.saturating_sub(preview::MOST) }))
+            self.above.at.and_then(|r| self.above.entry(r)).map(|e| (e.clone(), Folder { entries: self.shown().take(preview::MOST).cloned().collect(), more: all.saturating_sub(preview::MOST), pack: None }))
         } else { None };
         self.go_onto(up, d.clone());
         if let Some((e, f)) = seed.filter(|s| s.0.path == d) { self.preview.seed(e, f); }

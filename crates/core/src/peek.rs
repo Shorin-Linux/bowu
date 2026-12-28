@@ -93,8 +93,11 @@ fn tidy(s: &str) -> String {
 }
 
 /// A folder's first entries, sorted, and how many come after them.
-#[derive(Debug, Default)]
-pub struct Folder { pub entries: Vec<Entry>, pub more: usize }
+#[derive(Clone, Debug, Default)]
+pub struct Folder { pub entries: Vec<Entry>, pub more: usize, /** It's what's in an archive. */ pub pack: Option<Pack> }
+/// Whether there's more in an archive than was read, how many files that was, and how large they are unpacked, if that's known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pack { pub cut: bool, pub files: u64, pub size: Option<u64> }
 
 /// Lists `dir`, but stops at `most` entries. None when `stop` was set meanwhile.
 ///
@@ -119,7 +122,7 @@ pub fn folder(dir: &Path, by: SortBy, descending: bool, hidden: bool, most: usiz
     v.truncate(most);
     if quick { let Some(f) = full(v) else { return Ok(None) }; v = f; }
     v.shrink_to_fit();
-    Ok(Some(Folder { entries: v, more }))
+    Ok(Some(Folder { entries: v, more, pack: None }))
 }
 
 #[cfg(test)]
