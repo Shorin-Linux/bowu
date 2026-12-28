@@ -19,7 +19,7 @@ use bowu_ui::paint::{Painter, Pixels};
 use crate::input::{Act, Strip};
 use crate::live::{Film, Moves, PAGES, Pages, Said, Sort};
 use crate::pictures::cut;
-use crate::preview::{Content, EDGE, Shown, Spot, kind, nothing, rest, rows, size_of, sums};
+use crate::preview::{Content, EDGE, Shown, Spot, kind, nothing, rest, rows, size_of, sums, written};
 use crate::state::{App, Msg, Turn};
 use crate::view::{El, Look, glyph, handle, look, row_picture, scroll_bar, shut};
 
@@ -501,7 +501,7 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
         (Show::Icon(t), _) => { let c = col().size(w, h).gap(16.0).center().child(icon(128f32.min(h - 40.0))); if t.is_empty() { c } else { c.child(l.s(t.clone()).text_center().cut(Cut::Wrap(3))) } }
         (Show::Words(t), _) => ground(col()).h(h).center().px(20.0).child(text(t.clone(), l.size, l.dim).text_center().cut(Cut::Wrap(5))),
         (Show::Text, Some(Content::Text { text: t, rows: r, line, .. })) => ground(rows(f.key.clone(), at, h, r.len() + t.more as usize, *line, EDGE, |i| match r.get(i) {
-            Some(&(a, b)) => row().h(*line).w_full().pl(EDGE).child(text(&t.text[a as usize..b as usize], l.small, l.text).mono()),
+            Some(&at) => written(l, t, at, *line),
             None => quiet(*line, "已截断".into()),
         })),
         (Show::Folder, Some(Content::Folder(d))) => ground(rows(f.key.clone(), at, h, d.entries.len() + rest(d).is_some() as usize, ROW, EDGE, |i| match d.entries.get(i) {

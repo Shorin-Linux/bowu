@@ -8,6 +8,7 @@ mod inside;
 mod keys;
 mod live;
 mod menu;
+mod office;
 mod pictures;
 mod portal;
 mod player;
@@ -24,6 +25,7 @@ fn main() {
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--pictures") => return pictures::serve(),
         Some("--list") => return inside::serve(),
+        Some("--read") => return office::serve(),
         Some("--show") => return player::serve(),
         Some("--portal") => return portal::serve(),
         // What to choose comes in on stdin and the answer goes out on stdout.

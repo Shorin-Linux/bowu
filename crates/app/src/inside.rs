@@ -18,12 +18,12 @@ use bowu_core::list::{Entry, SortBy};
 use bowu_core::peek::Folder;
 use bowu_core::process;
 
-use crate::pictures::{Lib, P, Timed, call, confine, give, reply};
+use crate::pictures::{Drawn, Lib, P, Timed, call, confine, give, reply};
 use crate::preview::MOST;
 use crate::shut::{Needs, shut_in};
 
 /// As long as it may read. Some have to be unpacked from end to end to find out.
-const LIMIT: Duration = Duration::from_millis(1500);
+pub const LIMIT: Duration = Duration::from_millis(1500);
 /// For starting, and for sorting what was found.
 const MORE: Duration = Duration::from_millis(1500);
 /// The most memory it may take. What xz and zstd want at most unless someone insists is far below.
@@ -55,23 +55,30 @@ pub fn list(e: &Entry, (by, down): (SortBy, bool), stop: &Arc<AtomicBool>) -> Op
 }
 
 fn ask(with: &str, e: &Entry, by: SortBy, down: bool, left: Duration, stop: &Arc<AtomicBool>) -> Option<(End, Vec<u8>)> {
-    let mut c = Command::new("/proc/self/exe");
-    c.args(["--list", with, &ORDERS.iter().position(|o| *o == by)?.to_string(), &(down as u8).to_string(), &left.as_millis().to_string()]).arg(&e.path);
-    let mut c = c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let r = run(&["--list", with, &ORDERS.iter().position(|o| *o == by)?.to_string(), &(down as u8).to_string(), &left.as_millis().to_string()], &e.path, left, stop);
+    r.and_then(|r| Some((*ENDS.get(r.0 as usize)?, r.3)))
+}
+/// Has a helper look at `file`, and gives its one answer. It's ended at once when nobody wants that any more.
+pub fn run(how: &[&str], file: &Path, left: Duration, stop: &Arc<AtomicBool>) -> Option<Drawn> {
+    let mut c = Command::new("/proc/self/exe").args(how).arg(file).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
     let mut from = Timed::new(c.stdout.take()?);
     from.start(left + MORE, Some((stop.clone(), Duration::ZERO)));
     let r = reply(&mut from).ok();
     c.kill().ok();
     c.wait().ok();
-    r.and_then(|r| Some((*ENDS.get(r.0 as usize)?, r.3)))
+    r
 }
-
-/// The helper's side.
-pub fn serve() {
+/// For such a helper, before it does anything.
+pub fn begin() {
     confine();
     let most = libc::rlimit { rlim_cur: MEMORY, rlim_max: MEMORY };
     // SAFETY: only tells the kernel.
     unsafe { libc::setrlimit(libc::RLIMIT_AS, &most); }
+}
+
+/// The helper's side.
+pub fn serve() {
+    begin();
     let a: Vec<_> = std::env::args_os().skip(2).collect();
     let [with, by, down, ms, file] = &a[..] else { return };
     let number = |s: &OsStr| s.to_str().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);

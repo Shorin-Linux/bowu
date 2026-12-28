@@ -13,7 +13,7 @@
 | ![快速预览](data/screenshots/quick.webp) | ![图标视图](data/screenshots/icons.webp) | ![列表视图和预览侧栏](data/screenshots/list.webp) |
 
 - 图标、列表、分栏三种视图，分栏视图支持 vim 键位
-- 按空格预览图片、动图、视频、音频、PDF、文本和压缩包，分栏视图里按 Tab
+- 按空格预览图片、动图、视频、音频、PDF、文本、Office 文档和压缩包，分栏视图里按 Tab
 - 跟随 GTK 的颜色、图标和字体，有浅色和深色
 
 ## 命令行
