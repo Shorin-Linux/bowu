@@ -16,6 +16,27 @@
 - 按空格预览图片、动图、视频、音频、PDF、文本、Office 文档和压缩包，分栏视图里按 Tab
 - 跟随 GTK 的颜色、图标和字体，有浅色和深色
 
+## 安装
+
+Arch Linux 可以从 AUR 安装 `bowu`（正式版）或 `bowu-git`（最新代码）：
+
+```
+yay -S bowu
+```
+
+## 设为文件选择器
+
+以 niri 为例，复制系统的 portal 配置，再加一行。已经有这个文件的话只加那一行，其他桌面换成对应的文件名：
+
+```
+mkdir -p ~/.config/xdg-desktop-portal
+cp /usr/share/xdg-desktop-portal/niri-portals.conf ~/.config/xdg-desktop-portal/
+echo 'org.freedesktop.impl.portal.FileChooser=bowu;' >> ~/.config/xdg-desktop-portal/niri-portals.conf
+systemctl --user restart xdg-desktop-portal
+```
+
+Firefox 还要在 `about:config` 里把 `widget.use-xdg-desktop-portal.file-picker` 设为 `1`。
+
 ## 命令行
 
 ```
