@@ -1,8 +1,12 @@
 [Desktop Entry]
 Type=Application
 Name=bowu
+Name[zh_CN]=博物
+Name[zh_TW]=博物
 GenericName=File Manager
 GenericName[zh_CN]=文件管理器
+GenericName[zh_TW]=檔案管理員
+Keywords=bowu;files;folders;
 Exec=bowu %U
 Icon=bowu
 Categories=System;FileTools;FileManager;

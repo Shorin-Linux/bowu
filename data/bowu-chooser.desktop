@@ -2,6 +2,7 @@
 Type=Application
 Name=bowu
 Name[zh_CN]=选择文件
+Name[zh_TW]=選擇檔案
 Exec=bowu
 Icon=bowu
 NoDisplay=true
