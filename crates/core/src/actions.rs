@@ -6,8 +6,9 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::time::Duration;
 
 use crate::find_program;
 use crate::list::Entry;
@@ -63,12 +64,12 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
 
 /// Which pictures ImageMagick may read, by where it says so inside. Left to find out itself, it would run whatever is in there,
 /// so that PostScript named .png starts Ghostscript. Nothing that ends up there is listed.
-const KINDS: [(usize, &[u8], &str); 82] = [
+const KINDS: [(usize, &[u8], &str); 80] = [
     (0, b"\x89PNG\r\n\x1a\n", "png"), (0, b"\xff\xd8\xff", "jpeg"), (8, b"WEBP", "webp"), (0, b"GIF8", "gif"),
     (4, b"ftypavif", "avif"), (4, b"ftypavis", "avif"), (4, b"ftypavci", "avci"), (4, b"ftypheic", "heic"), (4, b"ftypheix", "heic"), (4, b"ftyphevc", "heic"), (4, b"ftypheim", "heic"), (4, b"ftypheis", "heic"), (4, b"ftyphevm", "heic"), (4, b"ftyphevs", "heic"), (4, b"ftypmif1", "heic"), (4, b"ftypmsf1", "heic"),
     (0, b"\0\0\0\x0cJXL \r\n\x87\n", "jxl"), (0, b"\xff\x0a", "jxl"), (0, b"BM", "bmp"), (0, b"BA", "bmp"), (0, b"CI", "bmp"), (0, b"CP", "bmp"), (0, b"IC", "bmp"), (0, b"PT", "bmp"),
-    // Raw photos first, as some of them begin like a TIFF.
-    (0, b"MM\0*\0\x10\0\0RC\x02", "cr2"), (0, b"II*\0\x10\0\0\0CR\x02", "cr2"), (4, b"ftypcrx ", "cr3"), (0, b"II\x1a\0\0\0HEAPCCDR", "crw"), (0, b"\0MRM", "mrw"), (0, b"IIRO\x08\0\0\0", "orf"), (0, b"FUJIFILMCCD-RAW ", "raf"), (0, b"IIU\0\x18\0\0\0", "rw2"), (0, b"IIU\0\x08\0\0\0", "raw"), (0, b"MM\0*\0\0\0\x12APPLEDNG", "raw"),
+    // Raw photos first, as some of them begin like a TIFF. Canon's CR2 goes as one: that gives the finished picture in there.
+    (4, b"ftypcrx ", "cr3"), (0, b"II\x1a\0\0\0HEAPCCDR", "crw"), (0, b"\0MRM", "mrw"), (0, b"IIRO\x08\0\0\0", "orf"), (0, b"FUJIFILMCCD-RAW ", "raf"), (0, b"IIU\0\x18\0\0\0", "rw2"), (0, b"IIU\0\x08\0\0\0", "raw"), (0, b"MM\0*\0\0\0\x12APPLEDNG", "raw"),
     (0, b"II*\0", "tiff"), (0, b"MM\0*", "tiff"), (0, b"II+\0\x08\0\0\0", "tiff64"), (0, b"MM\0+\0\x08\0\0", "tiff64"),
     (1, b"?xml", "svg"), (1, b"?XML", "svg"), (1, b"svg", "svg"), (1, b"SVG", "svg"),
     (0, b"8BPS", "psd"), (0, b"8BPB", "psb"), (0, b"gimp xcf", "xcf"), (0, b"\0\0\0\x0cjP  \r\n\x87\n", "jp2"), (0, b"\xff\x4f\xff\x51", "j2k"), (0, b"\r\n\x87\n", "jpc"),
@@ -96,6 +97,24 @@ fn in_memory(b: &[u8]) -> io::Result<File> {
     Ok(f)
 }
 
+/// What's in a packed picture, like .svgz, or the file as it is. ImageMagick would unpack it too, and then run whatever comes out.
+fn unpacked(f: File, most: u64) -> Result<File, String> {
+    let mut b = [0; 3];
+    let n = f.read_at(&mut b, 0).map_err(plain)?;
+    if !b[..n].starts_with(b"\x1f\x8b") && &b[..n] != b"BZh" { return Ok(f); }
+    // Comes with libarchive.
+    let mut c = Command::new("bsdcat");
+    process::die_with_us(&mut c);
+    let mut c = c.stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "无法读取图片")?;
+    let r = in_memory(b"").and_then(|mut to| Ok((io::copy(&mut c.stdout.take().unwrap().take(most + 1), &mut to)?, to)));
+    // A few bytes can unpack to any number of them.
+    let whole = r.as_ref().is_ok_and(|r| r.0 <= most);
+    if !whole { c.kill().ok(); }
+    let ok = c.wait().is_ok_and(|s| s.success());
+    let (_, to) = r.map_err(plain)?;
+    if !whole { Err("图片太大".into()) } else if ok { Ok(to) } else { Err("无法读取图片".into()) }
+}
+
 /// An open file for ImageMagick, which could read something into the file's own name. It stays readable when that's deleted.
 fn named(kind: &str, f: &File) -> String { format!("{kind}:/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()) }
 
@@ -115,7 +134,7 @@ pub fn to_png(files: &[PathBuf], p: &Progress) -> Report {
     p.total.store(files.len() as u64, Relaxed);
     let (next, r) = (AtomicUsize::new(0), Mutex::new(Report::default()));
     let one = |f: &PathBuf| -> Result<PathBuf, String> {
-        let input = File::open(f).map_err(plain)?;
+        let input = unpacked(File::open(f).map_err(plain)?, 256 << 20)?;
         let from = named(kind(&input)?, &input);
         let first = format!("{from}[0]");
         let colours = Command::new("magick").args(["identify", "-ping", "-format", "%[colorspace]", &first]).stdin(Stdio::null()).output().map_err(plain)?.stdout;
@@ -125,7 +144,7 @@ pub fn to_png(files: &[PathBuf], p: &Progress) -> Report {
         let turn = icc.as_ref().map_or(vec![], |i| to_srgb(i));
         // PNG has no rotation tag, so turn the picture itself.
         let o = Command::new("magick").args(["-background", "none", &from, "-delete", "1--1", "-auto-orient"]).args(turn).arg("png:-").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-        if !o.status.success() || o.stdout.is_empty() { return Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("转换失败").into()); }
+        if !o.status.success() || o.stdout.is_empty() { return Err("转换失败".into()); }
         ops::save_new(f.parent().unwrap_or(Path::new("/")), &format!("{}.png", stem(f)), &o.stdout).map_err(plain)
     };
     std::thread::scope(|s| for _ in 0..files.len().min(4) {
@@ -240,6 +259,14 @@ const MOST: u64 = 27_000_000;
 /// Draws each picture larger, as a PNG beside it.
 pub fn upscale(files: &[PathBuf], how: (&str, &str, u32), p: &Progress) -> Report { enlarge(files, how, "realesrgan-ncnn-vulkan", p) }
 fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, p: &Progress) -> Report {
+    // One at a time, as each takes all of the graphics card and much memory. The total is what makes a waiting one show as at the start.
+    static BUSY: Mutex<()> = Mutex::new(());
+    p.total.store(files.len() as u64 * 1000, Relaxed);
+    let _turn = loop {
+        match BUSY.try_lock() { Ok(g) => break g, Err(TryLockError::Poisoned(g)) => break g.into_inner(), Err(TryLockError::WouldBlock) => {} }
+        if p.cancel.load(Relaxed) { return Report { cancelled: true, ..Report::default() }; }
+        std::thread::sleep(Duration::from_millis(100));
+    };
     each(files, &format!("_{by}x.png"), p, |f, tmp, base| {
         let bar = |n: f64| p.done.store(base + n as u64, Relaxed);
         // Working in there with plain names, no path can be taken for an option or a pattern, or show up in what's printed.
@@ -260,10 +287,12 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
         let clear = alpha != "Undefined" || kind.starts_with("tiff");
         let to = if clear { "PNG32" } else { "PNG24" };
         // ImageMagick keeps the large picture, the small one and one between, at 4 bytes a channel. What's over the limit goes to a file in there.
-        let (needs, limit) = (w * h * 28 * if clear { 16 } else { 12 }, available() / 2);
-        // PNGs of photos take about 2 bytes a pixel. The last one is there twice for a moment if it has a colour profile.
+        let needs = w * h * 28 * if clear { 16 } else { 12 };
+        let share = || { let limit = available() / 2; (limit, if by != 4 && needs > limit { needs } else { 0 }) };
+        let (limit, over) = share();
+        // PNGs of photos take about 2 bytes a pixel; noise can take more, and then it stops half-way. The last one is there twice for a moment if it has a colour profile.
         let files = w * h * if by == 4 { 4 + 32 + 32 } else { 4 + 32 + 8 + 8 };
-        if space() < files + if by != 4 && needs > limit { needs } else { 0 } { return Err("磁盘空间不足".into()); }
+        if space() < files + over { return Err("磁盘空间不足".into()); }
         let mut args = vec!["-limit".into(), "memory".into(), limit.to_string(), format!("{from}[0]"), "-auto-orient".into()];
         // Its own profile says what the colours are, and it can't go with the RGB they become.
         if colours != "sRGB" {
@@ -288,6 +317,9 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
         bar(950.0);
         let mut out = "big.png";
         if by != 4 || tiny {
+            // Minutes may have passed, and other programs taken their part.
+            let (limit, over) = share();
+            if !tiny && space() < over { return Err("磁盘空间不足".into()); }
             let (w, h) = (w * by, h * by);
             let (ok, _) = run("magick", &["-limit", "memory", &limit.to_string(), if tiny { "png:in.png" } else { "png:big.png" }, "-filter", "Lanczos", "-resize", &format!("{w}x{h}!"), "-quality", "45", "-define", "png:exclude-chunks=all", &format!("{to}:small.png")], &|_| {})?;
             if !ok || png_size(&tmp.join("small.png")) != Some((w, h)) { return Err(failed("处理失败")); }
@@ -550,7 +582,7 @@ mod tests {
         let p = Progress::default();
         let r = std::thread::scope(|s| {
             let job = s.spawn(|| enlarge(&[f.clone(), f.clone()], SCALES[0], &x, &p));
-            while p.done.load(Relaxed) != 485 { assert!(!job.is_finished()); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            while p.done.load(Relaxed) != 485 { assert!(!job.is_finished()); std::thread::sleep(Duration::from_millis(5)); }
             p.cancel.store(true, Relaxed);
             job.join().unwrap()
         });
@@ -621,6 +653,51 @@ mod tests {
             let kept = fs::read(png).unwrap().windows(4).any(|w| w == b"iCCP");
             match red { Some(n) => assert!(!kept && (there.split(' ').next().unwrap().parse::<f64>().unwrap() - n).abs() < 4.0, "{profile}: {there}"), None => assert!(kept && there == look(&f), "{profile}: {there}") }
         }
+    }
+
+    #[test]
+    fn packed_pictures_are_looked_into() {
+        if ["magick", "bsdcat", "gzip", "bzip2"].iter().any(|p| find_program(p).is_none()) { return; }
+        let t = tempfile::tempdir().unwrap();
+        let pack = |with: &str, n: &str, b: &[u8]| { let (a, f) = (t.path().join("in"), t.path().join(n)); fs::write(&a, b).unwrap(); assert!(Command::new(with).arg("-c").stdin(File::open(&a).unwrap()).stdout(File::create(&f).unwrap()).status().unwrap().success()); f };
+        let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='9' height='9'/></svg>";
+        let r = to_png(&[pack("gzip", "a.svgz", svg), pack("bzip2", "b.svgz", svg)], &Progress::default());
+        assert_eq!(r.made.iter().map(|m| png_size(&m.1)).collect::<Vec<_>>(), [Some((20, 10)); 2], "{:?}", r.errors);
+        let half = t.path().join("half.svgz");
+        fs::write(&half, &fs::read(t.path().join("a.svgz")).unwrap()[..40]).unwrap();
+        let r = to_png(&[pack("gzip", "c.svgz", b"%!PS\n{ } loop\n"), half], &Progress::default());
+        assert!(r.made.is_empty() && r.errors.len() == 2 && r.errors.iter().all(|e| e.ends_with("：无法读取图片")), "{r:?}");
+        let big = pack("gzip", "d.svgz", &vec![b' '; 5_000_000]);
+        let of = |most| unpacked(File::open(&big).unwrap(), most).map(|f| f.metadata().unwrap().len());
+        assert_eq!((of(5_000_000), of(4_999_999)), (Ok(5_000_000), Err("图片太大".into())));
+        // What ImageMagick says stays out of it.
+        let bad = t.path().join("e.jpg");
+        fs::write(&bad, b"\xff\xd8\xffnothing").unwrap();
+        assert!(to_png(&[bad], &Progress::default()).errors[0].ends_with("e.jpg：转换失败"));
+    }
+
+    #[test]
+    fn enlargements_take_turns() {
+        let Some((b, x, _t, f)) = stand_in("echo 50.00% >&2; exec sleep 60") else { return };
+        let Some((b2, x2, t2, f2)) = stand_in("magick in.png -scale 400% big.png") else { return };
+        let (p, q, last) = (Progress::default(), Progress::default(), Progress::default());
+        let nap = || std::thread::sleep(Duration::from_millis(5));
+        std::thread::scope(|s| {
+            let one = s.spawn(|| enlarge(&[f], SCALES[0], &x, &p));
+            while p.done.load(Relaxed) != 485 { assert!(!one.is_finished()); nap(); }
+            let two = s.spawn(|| enlarge(&[f2.clone()], SCALES[0], &x2, &q));
+            let three = s.spawn(|| enlarge(&[f2.clone()], SCALES[0], &x2, &last));
+            while last.total.load(Relaxed) == 0 || q.total.load(Relaxed) == 0 { nap(); }
+            std::thread::sleep(Duration::from_millis(250));
+            assert!(!two.is_finished() && !three.is_finished() && left(b2.path()) == 1 && left(t2.path()) == 1);
+            q.cancel.store(true, Relaxed);
+            let r = two.join().unwrap();
+            assert!(r.cancelled && r.made.is_empty() && !one.is_finished());
+            p.cancel.store(true, Relaxed);
+            assert!(one.join().unwrap().cancelled);
+            assert_eq!(three.join().unwrap().made.len(), 1);
+        });
+        assert_eq!(left(b.path()), 2);
     }
 
     #[test]
