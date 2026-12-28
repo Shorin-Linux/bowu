@@ -1,6 +1,8 @@
 //! What the context menu can do with files besides moving them around.
 
 use std::fs::{self, File};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -13,7 +15,7 @@ use crate::ops::{self, Progress, Report};
 use crate::process::{self, TempDir};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Tool { Terminal, CopyPath, Code, Winc, Png, Gif, Compress, Info, Own }
+pub enum Tool { Terminal, CopyPath, Code, Winc, Png, Upscale, Gif, Compress, Info, Own }
 
 pub fn writable(d: &Path) -> bool { rustix::fs::access(d, rustix::fs::Access::WRITE_OK | rustix::fs::Access::EXEC_OK).is_ok() }
 
@@ -31,6 +33,7 @@ pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
     add(folders && has("code"), Tool::Code, "在此处打开 VSCode", "format-text-code-symbolic");
     add(folders && has("winc"), Tool::Winc, "在此处打开 Winc", "winc-symbolic");
     add(png && place && has("magick"), Tool::Png, "图片转 PNG", "image-x-generic-symbolic");
+    add(files.iter().all(|f| STILL.contains(&f.mime)) && !files.is_empty() && place && has("realesrgan-ncnn-vulkan") && has("magick"), Tool::Upscale, "超分辨率", "view-fullscreen-symbolic");
     let video = is("video/");
     add(video && place && has("ffmpeg"), Tool::Gif, "视频转 GIF", "video-x-generic-symbolic");
     add(video && place && has("ffmpeg"), Tool::Compress, "压缩视频", "view-restore-symbolic");
@@ -96,7 +99,7 @@ fn encode(c: &mut Command, seconds: f64, base: u64, from: f64, to: f64, p: &Prog
 }
 
 /// Makes one file from each, in a folder that's cleaned up whatever happens.
-fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, f64, u64) -> Result<(PathBuf, String), String>) -> Report {
+fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, u64) -> Result<(PathBuf, String), String>) -> Report {
     p.total.store(files.len() as u64 * 1000, Relaxed);
     let mut r = Report::default();
     for (i, f) in files.iter().enumerate() {
@@ -104,8 +107,7 @@ fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, f64, u64) -
         p.done.store(base, Relaxed);
         let dir = f.parent().unwrap_or(Path::new("/"));
         let x = TempDir::new(dir).map_err(|e| e.to_string()).and_then(|t| {
-            let seconds = probe(f).map_or(0.0, |i| i.seconds);
-            let (from, name) = make(f, t.path(), seconds, base)?;
+            let (from, name) = make(f, t.path(), base)?;
             crate::disk::written(&from, p).and_then(|()| ops::place(&from, dir, &name)).map_err(|e| e.to_string())
         });
         if p.cancel.load(Relaxed) { r.cancelled = true; break; }
@@ -114,11 +116,14 @@ fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, f64, u64) -
     r
 }
 
+fn seconds(f: &Path) -> f64 { probe(f).map_or(0.0, |i| i.seconds) }
+
 /// Name, width, frames a second and colours. GIF barely compresses, so these decide its size.
 pub const GIFS: [(&str, u32, u32, u32); 3] = [("小", 360, 10, 128), ("标准", 480, 15, 128), ("清晰", 720, 25, 256)];
 
 pub fn to_gif(files: &[PathBuf], (_, width, fps, colours): (&str, u32, u32, u32), p: &Progress) -> Report {
-    each(files, p, |f, tmp, seconds, base| {
+    each(files, p, |f, tmp, base| {
+        let seconds = seconds(f);
         let scale = format!("fps=min({fps}\\,source_fps),scale=min({width}\\,iw):-1:flags=lanczos");
         let (palette, out) = (tmp.join("palette.png"), tmp.join("out.gif"));
         // Finding the colours first and drawing in a second run needs little memory however long the video is.
@@ -139,7 +144,8 @@ fn vaapi() -> Option<PathBuf> {
 
 /// H.264 in MP4, which plays everywhere. Uses the first graphics card that can, or else the processor.
 pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
-    each(files, p, |f, tmp, seconds, base| {
+    each(files, p, |f, tmp, base| {
+        let seconds = seconds(f);
         let out = tmp.join("out.mp4");
         let q = level.to_string();
         const EVEN: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
@@ -162,6 +168,87 @@ pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
         if new >= old { return Err(format!("压缩后没有变小（{} → {}），未保留", crate::human_size(old), crate::human_size(new))); }
         Ok((out, format!("{}_compressed.mp4", stem(f))))
     })
+}
+
+/// Pictures that are one still image made of pixels.
+const STILL: [&str; 9] = ["image/jpeg", "image/png", "image/webp", "image/heif", "image/heic", "image/avif", "image/jxl", "image/bmp", "image/tiff"];
+
+/// Name, model and factor for "super resolution".
+pub const SCALES: [(&str, &str, u32); 4] = [("照片 2 倍", "realesrgan-x4plus", 2), ("照片 4 倍", "realesrgan-x4plus", 4), ("插画 2 倍", "realesrgan-x4plus-anime", 2), ("插画 4 倍", "realesrgan-x4plus-anime", 4)];
+
+/// The most pixels a picture may have, about what a camera makes. That's minutes and 4 GB of memory, and not much more fits the 2 GB the backend can count.
+const MOST: u64 = 27_000_000;
+
+/// Draws each picture larger, as a PNG beside it.
+pub fn upscale(files: &[PathBuf], how: (&str, &str, u32), p: &Progress) -> Report { enlarge(files, how, "realesrgan-ncnn-vulkan", p) }
+fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, p: &Progress) -> Report {
+    each(files, p, |f, tmp, base| {
+        let bar = |n: f64| p.done.store(base + n as u64, Relaxed);
+        // Working in there with plain names, no path can be taken for an option or a pattern, or show up in what's printed.
+        let run = |program: &str, args: &[&str], line: &(dyn Fn(&str) + Sync)| process::run(Command::new(program).current_dir(tmp).env("MAGICK_TEMPORARY_PATH", ".").args(args), "", p, |_| {}, line).map_err(|e| e.to_string());
+        let open = File::open(f).map_err(|_| "无法读取图片")?;
+        let from = format!("/proc/{}/fd/{}", std::process::id(), open.as_raw_fd());
+        let (_, about) = run("magick", &["identify", "-ping", "-format", "%m %w %h %n %A\n", &from], &|_| {})?;
+        let about: Vec<&str> = about.lines().next().unwrap_or("").split(' ').collect();
+        let &[kind, w, h, frames, alpha] = &about[..] else { return Err("无法读取图片".into()) };
+        let (Ok(w), Ok(h)) = (w.parse::<u64>(), h.parse::<u64>()) else { return Err("无法读取图片".into()) };
+        if kind == "WEBP" && frames != "1" { return Err("不支持动态图片".into()); }
+        if w * h > MOST { return Err("图片太大".into()); }
+        // Upright, as PNG has no rotation tag, and with no more channels than needed. A TIFF doesn't tell before it's read.
+        let to = if alpha == "Undefined" && kind != "TIFF" { "PNG24" } else { "PNG32" };
+        let (ok, _) = run("magick", &[&format!("{from}[0]"), "-auto-orient", "-colorspace", "sRGB", "-depth", "8", &format!("{to}:in.png")], &|_| {})?;
+        let Some((w, h)) = png_size(&tmp.join("in.png")).filter(|_| ok) else { return Err("无法读取图片".into()) };
+        bar(20.0);
+        // These models only know 4: asked for 2, the tiles end up in the wrong places.
+        let (ok, said) = run(backend, &["-i", "in.png", "-o", "big.png", "-n", model, "-s", "4"], &|l| if let Some(n) = l.trim().strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) { bar(20.0 + 9.3 * n.clamp(0.0, 100.0)); })?;
+        // It also ends well after drawing nothing at all.
+        if !ok || said.contains("failed") || png_size(&tmp.join("big.png")) != Some((w * 4, h * 4)) {
+            return Err(if said.contains("invalid gpu") { "没有可用的显卡" } else if said.contains("vkAllocateMemory failed") { "显存不足" } else if crate::free_space(tmp).is_some_and(|(n, _)| n < w as u64 * h as u64 * 64) { "磁盘空间不足" } else { "处理失败" }.into());
+        }
+        bar(950.0);
+        let mut out = "big.png";
+        if by != 4 {
+            let (w, h) = (w * by, h * by);
+            // It needs 16 bytes a pixel. What's over the limit goes to a file in there instead of filling the memory.
+            let (ok, _) = run("magick", &["-limit", "memory", "2GiB", "big.png", "-filter", "Lanczos", "-resize", &format!("{w}x{h}!"), "-quality", "45", "-define", "png:exclude-chunks=all", &format!("{to}:small.png")], &|_| {})?;
+            if !ok || png_size(&tmp.join("small.png")) != Some((w, h)) { return Err("处理失败".into()); }
+            out = "small.png";
+        }
+        let out = same_colours(&tmp.join("in.png"), tmp.join(out)).map_err(|e| e.to_string())?;
+        Ok((out, format!("{}_{by}x.png", stem(f))))
+    })
+}
+
+/// Width and height of a PNG that's all there.
+fn png_size(f: &Path) -> Option<(u32, u32)> {
+    let mut f = File::open(f).ok()?;
+    let (mut a, mut z) = ([0; 24], [0; 8]);
+    f.read_exact(&mut a).ok()?;
+    f.seek(SeekFrom::End(-8)).ok()?;
+    f.read_exact(&mut z).ok()?;
+    let n = |i: usize| u32::from_be_bytes(a[i..i + 4].try_into().unwrap());
+    (a.starts_with(b"\x89PNG\r\n\x1a\n") && z.starts_with(b"IEND")).then(|| (n(16), n(20)))
+}
+
+/// Gives one PNG the colour profile of another, if that has one. Much quicker than having ImageMagick draw it again.
+fn same_colours(from: &Path, to: PathBuf) -> io::Result<PathBuf> {
+    // After the signature and the size, which always come first.
+    const START: u64 = 33;
+    let mut f = File::open(from)?;
+    f.seek(SeekFrom::Start(START))?;
+    let mut head = [0; 8];
+    while f.read_exact(&mut head).is_ok() && &head[4..] != b"IDAT" {
+        let n = u32::from_be_bytes(head[..4].try_into().unwrap()) as u64 + 4;
+        if &head[4..] != b"iCCP" { f.seek(SeekFrom::Current(n as i64))?; continue; }
+        let new = to.with_file_name("coloured.png");
+        let (mut old, mut out) = (File::open(&to)?, File::create_new(&new)?);
+        io::copy(&mut (&mut old).take(START), &mut out)?;
+        out.write_all(&head)?;
+        io::copy(&mut f.take(n), &mut out)?;
+        io::copy(&mut old, &mut out)?;
+        return Ok(new);
+    }
+    Ok(to)
 }
 
 pub struct Info { pub seconds: f64, pub lines: Vec<(&'static str, String)> }
@@ -293,5 +380,109 @@ mod tests {
         let r = to_png(&[g.made[0].1.clone(), t.path().join("none.jpg")], &p);
         assert_eq!((r.made[0].1.clone(), r.errors.len()), (t.path().join("a 'b.png"), 1));
         assert_eq!(fs::read_dir(t.path()).unwrap().count(), 4);
+    }
+
+    /// A folder for a stand-in backend that runs `sh`, and one with a picture of 30×20.
+    fn stand_in(sh: &str) -> Option<(tempfile::TempDir, String, tempfile::TempDir, PathBuf)> {
+        find_program("magick")?;
+        let (b, t) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (x, f) = (b.path().join("backend"), t.path().join("-a %d [0].jpg"));
+        // Written by another program: one that's started from a test beside this could still hold it open, and then it can't be run.
+        let text = format!("#!/bin/sh\nset -e\necho \"$*\" > \"$0.args\"\n{sh}\n");
+        assert!(Command::new("sh").args(["-c", "printf %s \"$1\" > \"$0\"; chmod 755 \"$0\""]).arg(&x).arg(text).status().unwrap().success());
+        assert!(Command::new("magick").args(["-size", "30x20", "gradient:red-blue", "jpg:-"]).stdout(File::create(&f).unwrap()).status().unwrap().success());
+        Some((b, x.to_str().unwrap().into(), t, f))
+    }
+    fn left(d: &Path) -> usize { fs::read_dir(d).unwrap().count() }
+
+    #[test]
+    fn pictures_grow() {
+        let Some((b, x, t, f)) = stand_in("echo 0.00% >&2; echo 50.00% >&2; magick in.png -scale 400% \"$4\"") else { return };
+        let p = Progress::default();
+        for (how, size, name) in [(SCALES[0], (60, 40), "-a %d [0]_2x.png"), (SCALES[3], (120, 80), "-a %d [0]_4x.png"), (SCALES[3], (120, 80), "-a %d [0]_4x (1).png")] {
+            let before = fs::read(&f).unwrap();
+            let r = enlarge(&[f.clone()], how, &x, &p);
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            assert_eq!((r.made[0].1.clone(), png_size(&r.made[0].1)), (t.path().join(name), Some(size)));
+            assert_eq!(fs::read(&f).unwrap(), before);
+            // Never 2, which these models get wrong.
+            assert_eq!(fs::read_to_string(format!("{x}.args")).unwrap(), format!("-i in.png -o big.png -n {} -s 4\n", how.1));
+        }
+        // Another kind than its name says, a name that isn't text, and one that's gone.
+        use std::os::unix::ffi::OsStrExt;
+        let odd = t.path().join(std::ffi::OsStr::from_bytes(b"\xff.jpg"));
+        fs::copy(t.path().join("-a %d [0]_4x.png"), &odd).unwrap();
+        let r = enlarge(&[odd, t.path().join("gone.png"), f], SCALES[1], &x, &p);
+        assert_eq!((r.made.len(), &r.errors[..], r.cancelled), (2, &["gone.png：无法读取图片".to_owned()][..], false));
+        assert_eq!((left(t.path()), left(b.path())), (7, 2));
+    }
+
+    #[test]
+    fn colours_and_turning_survive() {
+        let Some((_b, x, t, f)) = stand_in("magick in.png -strip -scale 400% -define png:exclude-chunks=all big.png") else { return };
+        let icc = Path::new("/usr/share/ghostscript/iccprofiles/a98.icc");
+        let tiff = t.path().join("a.tiff");
+        let mut c = Command::new("magick");
+        c.args(["-size", "30x20", "gradient:red-#00f8", "-orient", "RightTop"]);
+        if icc.exists() { c.arg("-profile").arg(icc); }
+        assert!(c.arg(&tiff).status().unwrap().success());
+        let r = enlarge(&[tiff, f], SCALES[0], &x, &Progress::default());
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!([0, 1].map(|i| png_size(&r.made[i].1)), [Some((40, 60)), Some((60, 40))]);
+        // With transparency only where there was some.
+        let b = [0, 1].map(|i| fs::read(&r.made[i].1).unwrap());
+        assert_eq!([b[0][25], b[1][25]], [6, 2]);
+        assert_eq!([&b[0], &b[1]].map(|b| &b[37..41] == b"iCCP"), [icc.exists(), false]);
+        assert!(Command::new("magick").arg("identify").arg("-regard-warnings").arg(&r.made[0].1).stdout(Stdio::null()).status().unwrap().success());
+    }
+
+    #[test]
+    fn a_failed_enlargement_leaves_nothing() {
+        for (sh, said) in [
+            ("exit 1", "处理失败"), ("exit 0", "处理失败"), ("magick in.png -scale 200% big.png", "处理失败"),
+            ("magick in.png -scale 400% big.png; echo 'fopen models/x.param failed' >&2", "处理失败"),
+            ("magick in.png -scale 400% png:- | head -c 200 > big.png", "处理失败"),
+            ("echo 'invalid gpu device' >&2; exit 255", "没有可用的显卡"), ("echo 'vkAllocateMemory failed -2' >&2", "显存不足"),
+        ] {
+            let Some((_b, x, t, f)) = stand_in(sh) else { return };
+            let r = enlarge(&[f], SCALES[0], &x, &Progress::default());
+            assert!(r.made.is_empty() && r.errors.len() == 1 && r.errors[0].ends_with(&format!("：{said}")), "{sh}: {r:?}");
+            assert_eq!(left(t.path()), 1, "{sh}");
+        }
+        let Some((b, x, t, f)) = stand_in("") else { return };
+        let make = |a: &[&str], n: &str| { let to = t.path().join(n); assert!(Command::new("magick").args(a).arg(&to).status().unwrap().success()); to };
+        let huge = make(&["-size", "9000x3001", "xc:red"], "huge.png");
+        let moving = make(&["-size", "9x9", "xc:red", "xc:blue"], "moving.webp");
+        fs::write(&f, "no picture").unwrap();
+        let r = enlarge(&[huge, moving, f], SCALES[0], &x, &Progress::default());
+        assert_eq!(r.errors, ["huge.png：图片太大", "moving.webp：不支持动态图片", "-a %d [0].jpg：无法读取图片"]);
+        // It wasn't even started.
+        assert_eq!((left(b.path()), left(t.path())), (1, 3));
+    }
+
+    #[test]
+    fn enlarging_stops_when_told() {
+        let Some((b, x, t, f)) = stand_in("echo $$ > \"$0.pid\"; echo 50.00% >&2; exec sleep 60") else { return };
+        let p = Progress::default();
+        let r = std::thread::scope(|s| {
+            let job = s.spawn(|| enlarge(&[f.clone(), f.clone()], SCALES[0], &x, &p));
+            while p.done.load(Relaxed) != 485 { assert!(!job.is_finished()); std::thread::sleep(std::time::Duration::from_millis(5)); }
+            p.cancel.store(true, Relaxed);
+            job.join().unwrap()
+        });
+        assert!(r.cancelled && r.made.is_empty() && r.errors.is_empty(), "{r:?}");
+        assert_eq!(left(t.path()), 1);
+        let pid = fs::read_to_string(b.path().join("backend.pid")).unwrap();
+        assert!(!Path::new("/proc").join(pid.trim()).exists());
+    }
+
+    #[test]
+    fn only_still_pictures_grow() {
+        let t = tempfile::tempdir().unwrap();
+        let entry = |n: &str| { let f = t.path().join(n); fs::write(&f, "").unwrap(); Entry::read(f).unwrap() };
+        let there = find_program("realesrgan-ncnn-vulkan").is_some() && find_program("magick").is_some();
+        let has = |n: &[&str]| offers(&n.iter().map(|n| entry(n)).collect::<Vec<_>>()).iter().any(|o| o.0 == Tool::Upscale);
+        assert_eq!([has(&["a.png"]), has(&["a.JPG", "b.webp", "c.heic", "d.avif", "e.tif", "f.bmp", "g.jxl"])], [there; 2]);
+        assert!(!["a.gif", "a.svg", "a.apng", "a.mp4", "a.txt"].iter().any(|n| has(&["b.png", n])) && !has(&[]));
     }
 }

@@ -1380,7 +1380,7 @@ impl App {
             Tool::Png => self.convert("正在转换图片", actions::to_png),
             Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读取多媒体信息失败".into(), e) })); },
             Tool::Own => { let (id, _) = self.job_for("正在更改所有者", &v); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
-            Tool::CopyPath | Tool::Compress | Tool::Gif => {}
+            Tool::CopyPath | Tool::Compress | Tool::Gif | Tool::Upscale => {}
         }
     }
 
