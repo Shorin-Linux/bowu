@@ -173,22 +173,25 @@ struct Row { cells: Vec<String>, now: Vec<String> }
 /// The sign for being above the line or below it.
 type Set = Option<char>;
 /// What keeps the next bit apart where it would look like more of the same number: 10⁵ isn't 105.
-fn apart(to: &mut String, s: &str, set: Set, was: &mut Set) {
-    let Some(c) = s.chars().next() else { return };
+fn apart<'a>(to: &mut String, s: &'a str, set: Set, was: &mut Set) -> &'a str {
+    let Some(c) = s.chars().next() else { return s };
+    // One number above a slash and one below it are a fraction, and not a power.
+    if set == Some('_') && c.is_ascii_digit() && to.ends_with(['/', '⁄']) && let Some(at) = to.rfind('^') && to[at + 1..].trim_end_matches(['/', '⁄']).bytes().all(|b| b.is_ascii_digit()) { to.replace_range(at..=at, " "); }
     let last = to.chars().last().unwrap_or(' ');
     if *was != set {
         match set {
-            Some('^') if (c.is_ascii_digit() || "+-−±".contains(c)) && !last.is_whitespace() => to.push('^'),
+            Some('^') if (c.is_ascii_digit() || "+-–−±".contains(c)) && !last.is_whitespace() => { to.push('^'); if "–−".contains(c) { to.push('-'); *was = set; return &s[c.len_utf8()..]; } }
             Some(m) if c.is_ascii_digit() && last.is_ascii_digit() => to.push(m),
             None if c.is_ascii_digit() && (last.is_ascii_digit() || *was == Some('=') && !last.is_whitespace()) => to.push(' '),
             _ => {}
         }
     }
     *was = set;
+    s
 }
 fn above(v: Option<&str>) -> Set { match v { Some("superscript") => Some('^'), Some("subscript") => Some('_'), _ => None } }
 impl Flow {
-    fn bit(&mut self, s: &str, set: Set) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { apart(&mut p.text, s, set, &mut p.set); p.text.push_str(s); } }
+    fn bit(&mut self, s: &str, set: Set) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { let s = apart(&mut p.text, s, set, &mut p.set); p.text.push_str(s); } }
     fn formula(&mut self, s: &str) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { beside(&mut p.text, s); p.set = Some('='); } }
     fn text(&mut self, s: &str) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { p.text.push_str(s); } }
     fn begin(&mut self) { if self.paras.len() < DEEP { self.paras.push(Para::default()); } }
@@ -264,7 +267,7 @@ fn math(r: &mut Reader, deep: usize, ok: &mut bool) -> String {
 // Word
 
 #[derive(Default)]
-struct Style { based: String, head: Option<bool>, list: Option<String>, level: Option<usize>, hidden: Option<bool> }
+struct Style { based: String, head: Option<bool>, list: Option<String>, level: Option<usize>, hidden: Option<bool>, set: Option<char> }
 fn styles(r: &mut dyn Read) -> HashMap<String, Style> {
     let (mut r, mut v, mut id) = (Reader::new(r), HashMap::<String, Style>::new(), String::new());
     loop {
@@ -280,6 +283,7 @@ fn styles(r: &mut dyn Read) -> HashMap<String, Style> {
                     "numId" => s.list = val.map(Into::into),
                     "ilvl" => s.level = val.and_then(|n| n.parse().ok()),
                     "vanish" => s.hidden = Some(on(val)),
+                    "vertAlign" => s.set = above(val),
                     // How a table's first row looks isn't about the style.
                     "tblStylePr" => r.skip(),
                     _ => {}
@@ -374,7 +378,7 @@ fn words(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
                     "t" => word = true,
                     "tr" => f.row(),
                     "vanish" if run => hidden = on(r.attr("val")),
-                    "rStyle" if run => hidden |= says(&style, r.attr("val").unwrap_or(""), |s| s.hidden).unwrap_or(false),
+                    "rStyle" if run => { let id = r.attr("val").unwrap_or(""); hidden |= says(&style, id, |s| s.hidden).unwrap_or(false); set = says(&style, id, |s| s.set); }
                     "fldChar" => match r.attr("fldCharType") { Some("begin") => if fields.len() < DEEP { fields.push(true); }, Some("separate") => if let Some(l) = fields.last_mut() { *l = false; }, Some("end") => { fields.pop(); } _ => {} },
                     n @ ("tab" | "ptab" | "br" | "cr" | "noBreakHyphen") if run && !hidden && !fields.contains(&true) => { let s = match n { "tab" | "ptab" => "\t", "noBreakHyphen" => "-", _ => "\n" }; f.text(s); }
                     n if !run => if let Some(q) = f.paras.last_mut() {
@@ -534,7 +538,7 @@ fn sheets(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
             while n <= last {
                 match r.next() {
                     Event::Start => match r.name.as_str() { "t" => word = true, "rPh" => r.skip(), "si" => { s.clear(); (set, was) = (None, None); } "r" => set = None, "vertAlign" => set = above(r.attr("val")), _ => {} },
-                    Event::Text if word && s.len() < CELL * 4 => { apart(&mut s, &r.text, set, &mut was); s.push_str(&r.text); }
+                    Event::Text if word && s.len() < CELL * 4 => { let t = apart(&mut s, &r.text, set, &mut was); s.push_str(t); }
                     Event::End => match r.name.as_str() { "t" => word = false, "si" => { if need.contains(&n) { doc.lock().unwrap().words.insert(n, cell(&lines(&s))); } n += 1; } _ => {} },
                     Event::Over => break,
                     _ => {}
@@ -574,7 +578,7 @@ fn sheet(r: &mut dyn Read, looks: &[Rc<str>], old: bool, left: &mut usize, need:
                 "v" | "t" => inside = true,
                 _ => {}
             },
-            Event::Text if inside && value.len() < CELL * 4 => { apart(&mut value, &r.text, set, &mut was); value.push_str(&r.text); }
+            Event::Text if inside && value.len() < CELL * 4 => { let t = apart(&mut value, &r.text, set, &mut was); value.push_str(t); }
             Event::End => match r.name.as_str() {
                 "v" | "t" => inside = false,
                 "c" => {
@@ -626,16 +630,45 @@ fn formats(r: &mut dyn Read) -> Vec<Rc<str>> {
 
 /// What its styles say that matters here. Lists have what goes before each level.
 #[derive(Default)]
-struct Looks { hidden: HashSet<String>, /** Above or below the line. */ set: HashMap<String, char>, titles: HashSet<String>, lists: HashMap<String, Vec<Option<[String; 3]>>> }
+struct Looks { /** What cells look like: how numbers do, and the one it's based on. */ cells: HashMap<String, (String, String)>, numbers: HashMap<String, Numbers>, hidden: HashSet<String>, /** Above or below the line. */ set: HashMap<String, char>, titles: HashSet<String>, lists: HashMap<String, Vec<Option<[String; 3]>>> }
+/// How numbers look, as far as it takes to tell whether only a colour says that one is negative.
+#[derive(Default)]
+struct Numbers { coloured: bool, like: String, /** Others for some of them. */ others: Vec<(String, String)> }
 impl Looks {
+    fn lost_minus(&self, cell: &str, v: f64) -> bool {
+        let (mut id, mut name) = (cell, "");
+        for _ in 0..12 { let Some((n, up)) = self.cells.get(id) else { break }; if !n.is_empty() { name = n; break; } id = up; }
+        let Some(main) = self.numbers.get(name) else { return false };
+        let holds = |c: &str| {
+            let c = c.trim().trim_start_matches("value()").trim();
+            ["<=", ">=", "!=", "<", ">", "="].into_iter().find_map(|op| Some((op, c.strip_prefix(op)?.trim().parse::<f64>().ok()?))).is_some_and(|(op, n)| match op { "<=" => v <= n, ">=" => v >= n, "!=" => v != n, "<" => v < n, ">" => v > n, _ => v == n })
+        };
+        let all: Vec<&Numbers> = main.others.iter().filter_map(|o| self.numbers.get(&o.1)).chain([main]).collect();
+        let it = main.others.iter().find(|o| holds(&o.0)).map_or(Some(main), |o| self.numbers.get(&o.1));
+        v < 0.0 && it.is_some_and(|it| all.iter().any(|o| !std::ptr::eq(*o, it) && (it.coloured || o.coloured) && o.like == it.like))
+    }
     /// Up to where the text begins.
     fn read(&mut self, r: &mut Reader) -> bool {
-        let (mut name, mut list) = (String::new(), String::new());
+        let (mut name, mut list, mut number) = (String::new(), String::new(), String::new());
         loop {
-            match r.next() {
+            let e = r.next();
+            if e == Event::Start && ["number-style", "currency-style", "percentage-style"].contains(&r.name.as_str()) { number = r.attr("name").unwrap_or("").into(); if self.numbers.len() < 20_000 { self.numbers.insert(number.clone(), Numbers::default()); } continue; }
+            if e == Event::End && ["number-style", "currency-style", "percentage-style"].contains(&r.name.as_str()) { number.clear(); continue; }
+            if !number.is_empty() && e != Event::Over {
+                let Some(n) = self.numbers.get_mut(&number) else { continue };
+                match e {
+                    Event::Start if r.name == "text-properties" => n.coloured |= r.attr("color").is_some(),
+                    Event::Start if r.name == "map" => if n.others.len() < 10 { n.others.push((r.attr("condition").unwrap_or("").into(), r.attr("apply-style-name").unwrap_or("").into())); },
+                    Event::Start if r.name != "text" && r.name != "currency-symbol" => { n.like.push_str(&r.name); for k in ["decimal-places", "min-integer-digits", "grouping", "display-factor", "min-exponent-digits"] { n.like.push(' '); n.like.push_str(r.attr(k).unwrap_or("")); } }
+                    Event::Text => n.like.push_str(r.text.trim()),
+                    _ => {}
+                }
+                continue;
+            }
+            match e {
                 Event::Start => match r.name.as_str() {
                     "body" => return true,
-                    "style" => { name = r.attr("name").unwrap_or("").into(); if name == "Title" || r.attr("parent-style-name").is_some_and(|p| self.titles.contains(p)) { self.titles.insert(name.clone()); } }
+                    "style" => { name = r.attr("name").unwrap_or("").into(); if r.attr("family") == Some("table-cell") && self.cells.len() < 100_000 { self.cells.insert(name.clone(), (r.attr("data-style-name").unwrap_or("").into(), r.attr("parent-style-name").unwrap_or("").into())); } if name == "Title" || r.attr("parent-style-name").is_some_and(|p| self.titles.contains(p)) { self.titles.insert(name.clone()); } }
                     "drawing-page-properties" => if r.attr("visibility") == Some("hidden") { self.hidden.insert(name.clone()); },
                     "text-properties" | "section-properties" | "table-properties" => if r.attr("display").is_some_and(|d| d == "none" || d == "false") { self.hidden.insert(name.clone()); } else if let Some(p) = r.attr("text-position") {
                         let p = p.split(' ').next().unwrap_or("");
@@ -722,7 +755,7 @@ fn open_text(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                     _ => if let Some(q) = f.paras.last_mut() { piece(r, &mut q.text); }
                 }
             }
-            Event::Text => if let Some(q) = f.paras.last_mut() && q.text.len() <= TEXT { apart(&mut q.text, &r.text, sets.last().copied().flatten(), &mut q.set); squeezed(&r.text, &mut q.text); },
+            Event::Text => if let Some(q) = f.paras.last_mut() && q.text.len() <= TEXT { let t = apart(&mut q.text, &r.text, sets.last().copied().flatten(), &mut q.set); squeezed(t, &mut q.text); },
             Event::End => match r.name.as_str() {
                 "span" => { sets.pop(); }
                 "p" | "h" => if let Some(q) = f.paras.pop() {
@@ -763,6 +796,8 @@ fn open_text(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
 fn open_sheets(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
     let (mut left, mut row, mut col, mut rows, mut times) = (CELLS, 0u32, 0u32, 1u32, 1u32);
     let (mut cells, mut text, mut value, mut right, mut deep) = (vec![], String::new(), None, false, 0u32);
+    // Cells that don't say what they look like have it from their row or column.
+    let (mut columns, mut of_row, mut style) = (Vec::<(u32, String)>::new(), String::new(), String::new());
     let (mut sets, mut was) = (Vec::<Set>::new(), None);
     let many = |r: &Reader, k| r.attr(k).and_then(|n| n.parse::<u32>().ok()).unwrap_or(1).max(1);
     loop {
@@ -773,9 +808,12 @@ fn open_sheets(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                     if looks.hidden.contains(r.attr("style-name").unwrap_or("")) { r.skip(); continue; }
                     if left == 0 { doc.lock().unwrap().full = true; return; }
                     row = 0;
+                    columns.clear();
                     doc.lock().unwrap().grids.push(Grid { name: r.attr("name").unwrap_or("").into(), ..Grid::default() });
                 }
+                "table-column" => if columns.len() < 20_000 { let to = columns.last().map_or(0, |c| c.0).saturating_add(many(r, "number-columns-repeated")); columns.push((to, r.attr("default-cell-style-name").unwrap_or("").into())); },
                 "table-row" => {
+                    of_row = r.attr("default-cell-style-name").unwrap_or("").into();
                     (rows, col, cells) = (many(r, "number-rows-repeated"), 0, vec![]);
                     if matches!(r.attr("visibility"), Some("collapse" | "filter")) { row = row.saturating_add(rows); rows = 0; r.skip(); }
                 }
@@ -783,6 +821,7 @@ fn open_sheets(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                     times = many(r, "number-columns-repeated");
                     right = matches!(r.attr("value-type"), Some("float" | "percentage" | "currency" | "date" | "time"));
                     value = r.attr("value").and_then(|v| v.parse::<f64>().ok());
+                    style = r.attr("style-name").unwrap_or("").into();
                     text.clear();
                 }
                 "p" => { deep += 1; sets.clear(); was = None; if !text.is_empty() { text.push('\n'); } }
@@ -790,13 +829,17 @@ fn open_sheets(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                 _ if deep > 0 => { piece(r, &mut text); }
                 _ => {}
             },
-            Event::Text if deep > 0 && text.len() < CELL * 4 => { apart(&mut text, &r.text, sets.last().copied().flatten(), &mut was); squeezed(&r.text, &mut text); }
+            Event::Text if deep > 0 && text.len() < CELL * 4 => { let t = apart(&mut text, &r.text, sets.last().copied().flatten(), &mut was); squeezed(t, &mut text); }
             Event::End => match r.name.as_str() {
                 "p" => deep = deep.saturating_sub(1),
                 "span" => { sets.pop(); }
                 "table-cell" | "covered-table-cell" => {
                     // It nearly always says how it's shown.
-                    let s = if text.is_empty() { value.take().map_or(String::new(), |v| numbers::shown("General", v, false)) } else { cell(&text) };
+                    let s = if text.is_empty() { value.map_or(String::new(), |v| numbers::shown("General", v, false)) } else { cell(&text) };
+                    let s = if value.is_some_and(|v| v < 0.0 && !s.contains(['-', '−', '(']) && {
+                        let own = if !style.is_empty() { &style } else if !of_row.is_empty() { &of_row } else { let i = columns.partition_point(|c| c.0 <= col); columns.get(i).map_or(&style, |c| &c.1) };
+                        looks.lost_minus(own, v)
+                    }) { format!("-{s}") } else { s };
                     if !s.is_empty() { for i in 0..times.min(100) { if left == 0 { break; } left -= 1; cells.push((col.saturating_add(i), Cell { text: s.clone(), word: None, right })); } }
                     col = col.saturating_add(times);
                 }
@@ -862,6 +905,9 @@ mod tests {
         }
         let run = |s: &str, how: &str| format!("<w:r><w:rPr><w:vertAlign w:val=\"{how}\"/></w:rPr><w:t>{s}</w:t></w:r>");
         let b = [("10", ""), ("5", "superscript"), ("0", "superscript"), ("3 m", ""), ("2", "superscript"), (" H", ""), ("2", "subscript"), ("O 5", ""), ("th", "superscript")].map(|(s, h)| run(s, h)).concat();
+        let b2 = [("5", ""), ("1", "superscript"), ("/", ""), ("2", "subscript"), (" 10", ""), ("−", "superscript"), ("3", "superscript"), (" 10", ""), ("–3", "superscript")].map(|(s, h)| run(s, h)).concat() + r#"<w:r><w:rPr><w:rStyle w:val="up"/></w:rPr><w:t>4</w:t></w:r><w:r><w:t> 7</w:t></w:r><w:r><w:rPr><w:rStyle w:val="up"/></w:rPr><w:t>2</w:t></w:r>"#;
+        let parts = [("word/_rels/document.xml.rels", link(&[("1", "styles", "s.xml")])), ("word/s.xml", r#"<s><w:style w:styleId="up"><w:rPr><w:vertAlign w:val="superscript"/></w:rPr></w:style></s>"#.into()), ("word/document.xml", format!("<w:document><w:body><w:p>{b2}</w:p></w:body></w:document>"))];
+        assert_eq!(got(Kind::Words, &parts.each_ref().map(|(n, s)| (*n, s.as_str()))).1.text, "5 1/2 10^-3 10^-34 7^2");
         assert_eq!(got(Kind::Words, &[("word/document.xml", &format!("<w:document><w:body><w:p>{b}</w:p></w:body></w:document>"))]).1.text, "10^50 3 m^2 H2O 5th");
     }
 
@@ -895,6 +941,19 @@ mod tests {
         let of = |old: &str| got(Kind::Sheets, &[("xl/_rels/workbook.xml.rels", &link(&[("a", "worksheet", "s1.xml"), ("b", "styles", "st.xml")])), ("xl/workbook.xml", &format!(r#"<workbook><workbookPr date1904="{old}"/><sheet name="一" r:id="a"/></workbook>"#)), ("xl/st.xml", r#"<s><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></s>"#),
             ("xl/s1.xml", r#"<worksheet><sheetData><row><c s="1" t="d"><v>2024-01-30</v></c><c t="d"><v>2024-01-30</v></c><c s="1"><v>1</v></c><c t="inlineStr"><is><r><t>10</t></r><r><rPr><vertAlign val="superscript"/></rPr><t>5</t></r></is></c></row></sheetData></worksheet>"#)]).1.text;
         assert_eq!((of("0").as_str(), of("1").as_str()), ("2024/1/30  2024-01-30  1900/1/1  10^5", "2024/1/30  2024-01-30  1904/1/2  10^5"));
+    }
+
+    #[test]
+    fn red_alone_is_said_with_a_minus() {
+        let num = |name: &str, inner: &str| format!(r#"<n:number-style s:name="{name}">{inner}</n:number-style>"#);
+        let (n, red) = (r#"<n:number n:decimal-places="2" n:min-integer-digits="1"/>"#, r##"<s:text-properties f:color="#ff0000"/>"##);
+        let map = |to: &str| format!(r#"<s:map s:condition="value()&gt;=0" s:apply-style-name="{to}"/>"#);
+        let st = |name: &str, of: &str| format!(r#"<s:style s:name="{name}" s:family="table-cell" s:data-style-name="{of}"/>"#);
+        let all = num("P", n) + &num("N1", &format!("{red}{n}{}", map("P"))) + &num("N2", &format!("{red}<n:text>亏</n:text>{n}{}", map("P"))) + &num("N3", &format!("{n}{}", map("P"))) + &st("a", "N1") + &st("b", "N2") + &st("c", "N3");
+        let c = |style: &str, v: &str, t: &str| format!(r#"<t:table-cell {style} o:value-type="float" o:value="{v}"><x:p>{t}</x:p></t:table-cell>"#);
+        let rows = c("", "-5", "5.00") + &c(r#"t:style-name="a""#, "5", "5.00") + &c(r#"t:style-name="b""#, "-5", "亏5.00") + &c(r#"t:style-name="c""#, "-5", "5.00") + &c(r#"t:style-name="a""#, "-6", "6.00");
+        let doc = format!(r#"<o:document-content><o:automatic-styles>{all}</o:automatic-styles><o:body><o:spreadsheet><t:table><t:table-column t:default-cell-style-name="a"/><t:table-column t:number-columns-repeated="9"/><t:table-row>{rows}</t:table-row></t:table></o:spreadsheet></o:body></o:document-content>"#);
+        assert_eq!(got(Kind::Open, &[("content.xml", &doc)]).1.text, "-5.00  5.00  亏5.00  5.00  -6.00");
     }
 
     #[test]

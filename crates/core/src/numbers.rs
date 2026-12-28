@@ -17,7 +17,7 @@ enum Piece { Words(String), /** The same letter so many times. */ Letter(char, u
 
 /// One of the up to four parts of a format, which are for different numbers.
 #[derive(Default)]
-struct Part { pieces: Vec<Piece>, /** Only for numbers that are so. */ only: Option<(&'static str, f64)>, /** For text. */ text: bool, /** In numerals or a calendar of its own. */ other: bool, /** What the system says a date or a time looks like. */ system: bool, /** Something in it isn't known. */ odd: bool }
+struct Part { pieces: Vec<Piece>, /** Only for numbers that are so. */ only: Option<(&'static str, f64)>, /** For text. */ text: bool, /** In numerals or a calendar of its own. */ other: bool, /** In a colour. */ coloured: bool, /** With Chinese names for days. */ chinese: bool, /** What the system says a date or a time looks like. */ system: bool, /** Something in it isn't known. */ odd: bool }
 
 fn parts(code: &str) -> Vec<Part> {
     let (mut all, mut p, mut rest) = (vec![], Part::default(), code);
@@ -45,13 +45,14 @@ fn parts(code: &str) -> Vec<Part> {
                     say(&mut p, s);
                     let n = u32::from_str_radix(whose.split(',').next().unwrap_or(""), 16).unwrap_or(0);
                     p.system |= matches!(n, 0xf800 | 0xf400);
+                    p.chinese |= matches!(n & 0xffff, 0x804 | 0x404 | 0xc04 | 0x1004);
                     // In Taiwan and Japan, "e" counts years of its own.
                     p.other |= !matches!(n >> 16, 0 | 1) || matches!(n & 0xffff, 0x404 | 0x411) && code.contains(['e', 'E']);
                 }
                 else if let Some(op) = ["<=", ">=", "<>", "<", ">", "="].into_iter().find(|op| s.starts_with(op)) { match s[op.len()..].trim().parse() { Ok(n) => p.only = Some((op, n)), Err(_) => p.odd = true } }
                 else if s.to_ascii_lowercase().starts_with("dbnum") { p.other = true; }
-                // Colours don't show.
-                else if !(["black", "blue", "cyan", "green", "magenta", "red", "white", "yellow"].contains(&s.to_ascii_lowercase().as_str()) || s.to_ascii_lowercase().starts_with("color") || s.contains('色')) { p.odd = true; }
+                else if ["black", "blue", "cyan", "green", "magenta", "red", "white", "yellow"].contains(&s.to_ascii_lowercase().as_str()) || s.to_ascii_lowercase().starts_with("color") || s.contains('色') { p.coloured = true; }
+                else { p.odd = true; }
             }
             'E' | 'e' if after.starts_with(['+', '-']) => { p.pieces.push(Piece::Power(c, after.starts_with('+'))); rest = &after[1..]; }
             '0' | '#' | '?' | '.' | ',' | '%' => p.pieces.push(Piece::Mark(c)),
@@ -87,6 +88,9 @@ pub fn shown(code: &str, v: f64, old: bool) -> String {
     if p.odd || p.text { return general(v); }
     if p.pieces.iter().any(|p| matches!(p, Piece::Letter(..) | Piece::Whole(..) | Piece::Half(_))) { return date(p, v, old).unwrap_or_else(|| general(v)); }
     if p.other { return general(v); }
+    // Colours don't show. Where that's all that tells the two apart, the minus has to.
+    let alone = own && all.iter().enumerate().any(|(j, q)| j != i && (p.coloured || q.coloured) && number(&q.pieces, -v) == number(&p.pieces, -v));
+    let own = own && !alone;
     let v = if own { -v } else { v };
     number(&p.pieces, v).unwrap_or_else(|| general(if own { -v } else { v }))
 }
@@ -271,7 +275,7 @@ fn date(p: &Part, v: f64, old: bool) -> Option<String> {
             Piece::Letter('m', n) => match n { 1 | 2 => out.push_str(&pad(m as i64, *n)), 3 => out.push_str(&MONTHS[m - 1][..3]), 5 => out.push_str(&MONTHS[m - 1][..1]), _ => out.push_str(MONTHS[m - 1]) },
             Piece::Letter('y', 1..=2) => out.push_str(&format!("{:02}", y % 100)),
             Piece::Letter('y' | 'e', _) => out.push_str(&y.to_string()),
-            Piece::Letter('d', n) => match n { 1 | 2 => out.push_str(&pad(d, *n)), 3 => out.push_str(&DAYS[w][..3]), _ => out.push_str(DAYS[w]) },
+            Piece::Letter('d', n) => match n { 1 | 2 => out.push_str(&pad(d, *n)), _ if p.chinese => { out.push_str(if *n == 3 { "周" } else { "星期" }); out.push_str(WEEK[w]); } 3 => out.push_str(&DAYS[w][..3]), _ => out.push_str(DAYS[w]) },
             Piece::Letter('a', n) => { if *n > 3 { out.push_str("星期"); } out.push_str(WEEK[w]); }
             Piece::Mark('.') if small > 0 && pieces.get(i + 1) == Some(&Piece::Mark('0')) => {
                 if !matches!(pieces[..i].iter().rev().find_map(time), Some('s')) { return None; }
@@ -374,6 +378,9 @@ mod tests {
             ("\"合计 \"General", 12.5, "合计 12.5"), ("General\"元\"", -3.0, "-3元"), ("G/通用格式\"人\"", 7.0, "7人"), ("General;\"负\"General", -3.0, "负3"),
             (usual(41), 0.0, "-"), (usual(44), -5.0, "¥-5.00"),
             // Nothing is made up where it's more than this can do.
+            // Only a colour says it's negative.
+            ("0.00;[Red]0.00", -5.0, "-5.00"), ("#,##0.00;[红色]#,##0.00", -1234.5, "-1,234.50"), ("0.00%;[Red]0.00%", -0.05, "-5.00%"), ("0.00_ ;[Color 3]0.00\\ ", -5.0, "-5.00"), ("0.00_);[颜色 3]0.00", -5.0, "-5.00"), ("\"¥\"#,##0;[Red]\"¥\"#,##0;0", -5.0, "-¥5"), ("[Red][<0]0.0;0.0", -5.0, "-5.0"), ("General;[Red]General", -5.0, "-5"), ("0.00;[Red]0.00", 5.0, "5.00"),
+            ("0.00;[Red]-0.00", -5.0, "-5.00"), ("0.00;[Red](0.00)", -5.0, "(5.00)"), ("0.00;[Red]\"亏\"0.00", -5.0, "亏5.00"), ("↑0;[Red]↓0", -5.0, "↓5"), ("0;0", -5.0, "5"),
             // From the tables that Apache POI has of what Excel shows.
             ("|####.####|e-|#|", 123456.789, "|12.3457|e|4|"), ("|0,000000.0000|e+|0|", 123456.789, "|0,123,456.7890|e|+0|"), ("|#.#|E+|#|", 1.23456789e-5, "|1.2|E|-5|"), ("|####.####|e-|#|", 0.0, "|0000.|e|0|"),
             ("# ?/?", 0.5, "0.5"), ("0.0.0", 7.25, "7.25"), ("0x0", 7.0, "7"), ("[DBNum2][$-804]0", 123.0, "123"), ("[what]0.0", 7.25, "7.25"), ("0", 1e40, "1E+40"), ("0/100", 7.25, "7.25"), ("0;0;0;0;0", 7.25, "7.25"),
@@ -388,6 +395,7 @@ mod tests {
             ("d-mmm-yy", 45321.0, "30-Jan-24"), ("yyyy/m/d", 1.0, "1900/1/1"), ("yyyy/m/d", 60.0, "1900/2/29"), ("yyyy/m/d", 61.0, "1900/3/1"), ("yyyy/m/d", -5.0, "-5"), ("dddd", 46384.0, "Monday"), ("h:mm", 0.99999999, "0:00"), ("mm:ss.0", 0.0000126, "00:01.1"), ("h:mm:ss.00", 0.123456, "2:57:46.60"), ("yyyy-mm-dd hh:mm:ss.000", 46384.123456, "2026-12-28 02:57:46.598"), ("ss.0000", 0.5, "0.5"),
             ("s:m\" @ hour \"[hh]", 3.14159, "53:23 @ hour 75"), ("\"It was \"[h]\" [yes, \"h\"] hours and \"mm:ss", 3.14159, "It was 75 [yes, 75] hours and 23:53"), ("[s]\" [yes, \"ss\"] seconds\"", 3.14159, "271433 [yes, 271433] seconds"), ("[h]:m:s.000", -3.14159, "-75:23:53.376"), ("hh:mm:ss a/p", 0.6, "02:24:00 p"), ("h:mm:ss m/d", 45321.5, "12:00:00 1/30"),
             ("yyyy/m/d", 0.0, "1900/1/0"), ("h:mm", 0.0, "0:00"), ("yyyy/m/d", 45321.999999, "2024/1/30"), ("yyyy.m.d", 45321.0, "2024.1.30"), ("yyyy/m/d aaaa", 45321.0, "2024/1/30 星期二"), ("[mm]:ss", 0.0625, "90:00"), ("[Red]yyyy/m/d;@", 45321.0, "2024/1/30"),
+            ("[$-804]dddd", 46384.0, "星期一"), ("[$-804]ddd", 46384.0, "周一"),
             // Another calendar, or what the system has: still the day it is.
             ("[$-404]e/m/d", 45321.0, "2024/1/30"), ("ggge\"年\"", 45321.0, "2024/1/30"), ("[$-F800]dddd\\, mmmm dd\\, yyyy", 45321.0, "2024年1月30日"), ("[$-F400]h:mm:ss AM/PM", 0.4, "9:36:00"), ("[DBNum1][$-804]m\"月\"d\"日\"", 45321.0, "1月30日"),
         ] { assert_eq!(shown(code, v, false), want, "{code} {v}"); }
