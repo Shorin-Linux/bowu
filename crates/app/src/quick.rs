@@ -29,6 +29,12 @@ const FOOT: f32 = 42.0;
 /// What a film has between its picture and that line.
 const BAR: f32 = 36.0;
 const KNOB: f32 = 13.0;
+/// The slider for the volume, if there's room for all of it, what's around its line, and how far above the speaker it is.
+const LOUD: [f32; 2] = [36.0, 136.0];
+const EDGES: f32 = 12.0;
+const ABOVE: f32 = 6.0;
+/// How long it stays after a key.
+const STAY: Duration = Duration::from_millis(1200);
 /// Narrower than this there'd be no room for a name.
 const NARROW: f32 = 460.0;
 /// Lines of text get hard to follow beyond this.
@@ -64,6 +70,8 @@ pub struct Quick {
     tops: ([u32; 2], Vec<f32>, f32),
     /// Where the bar for the time is held, and whether the film only went near that place yet.
     drag: Option<(f64, bool)>,
+    /// How loud it was when the slider opened or was taken, for when it's pulled all the way down. And until when it stays by itself.
+    from: u8, until: Option<Instant>,
 }
 
 /// Everything there is to draw.
@@ -116,7 +124,7 @@ impl App {
         let at = if among.is_some() { at } else { self.shown().position(|e| e.path == entry.path).unwrap_or(0) };
         let tab = t.id;
         self.let_go();
-        self.large = Some(Box::new(Quick { tab, columns, arranged: self.arranged, entry, at, gone: false, among, since: Instant::now(), first: true, live: None, of: None, serial: 0, frame: None, thumb: None, face: None, tops: Default::default(), drag: None }));
+        self.large = Some(Box::new(Quick { tab, columns, arranged: self.arranged, entry, at, gone: false, among, since: Instant::now(), first: true, live: None, of: None, serial: 0, frame: None, thumb: None, face: None, tops: Default::default(), drag: None, from: 100, until: None }));
         true
     }
 
@@ -187,6 +195,7 @@ impl App {
             Key::Right if plain => self.step_quick(1),
             Key::Up if plain => self.step_quick(-cols),
             Key::Down if plain => self.step_quick(cols),
+            Key::Up | Key::Down if m.ctrl && !m.alt && !m.shift => { self.step_loud(if *key == Key::Up { 5 } else { -5 }); if let Some(q) = &mut self.large { q.until = Some(Instant::now() + STAY); } }
             Key::Left | Key::Right if m.ctrl && !m.alt && !m.shift => if let Some(f) = self.film() { f.by(if *key == Key::Left { -5.0 } else { 5.0 }); },
             Key::PageUp | Key::PageDown | Key::Home | Key::End if plain => if let Some(f) = self.large.as_ref().and_then(|q| q.face.as_ref()) {
                 let page = (f.h - 40.0).max(f.h / 2.0);
@@ -213,6 +222,44 @@ impl App {
         self.prefs.sound = on;
         self.prefs.save();
     }
+    /// How loud it is, 0 when it's off.
+    pub fn loud(&self) -> u8 { if self.prefs.sound { self.prefs.volume } else { 0 } }
+    /// `done` unless the slider is still held.
+    fn set_loud(&mut self, v: u8, done: bool) {
+        let from = self.large.as_ref().map_or(100, |q| q.from);
+        let Some(f) = self.film().filter(|f| f.sound) else { return };
+        f.volume(v);
+        if v > 0 { f.hear(true); }
+        // Off it keeps the volume it comes back with.
+        else if done { f.hear(false); f.volume(from); }
+        self.prefs.sound = v > 0;
+        self.prefs.volume = if v > 0 { v } else { from };
+        if done { self.prefs.save(); }
+    }
+    pub fn step_loud(&mut self, by: i32) {
+        if !self.loud_open() { self.mark_loud(); }
+        let v = (self.loud() as i32 + by).clamp(0, 100) as u8;
+        self.set_loud(v, true);
+    }
+    /// The slider opens or is taken.
+    pub fn mark_loud(&mut self) { let v = self.prefs.volume; if let Some(q) = &mut self.large { q.from = v; } }
+    /// Whether the slider is there because of a key, and until when.
+    pub fn loud_until(&self) -> Option<Instant> { self.large.as_ref()?.until.filter(|t| *t > Instant::now()) }
+    /// Takes hold of the slider, as with the bar for the time.
+    pub fn hold_loud(&mut self, y: f32) -> f32 {
+        self.mark_loud();
+        let Some(k) = self.ui.tree.find(&|e| e.key == "look-level").map(|e| e.rect) else { return 0.0 };
+        let off = y - k[1] - k[3] / 2.0;
+        if off.abs() <= k[3] / 2.0 { return off; }
+        self.drag_loud(y);
+        0.0
+    }
+    pub fn drag_loud(&mut self, y: f32) {
+        let Some(r) = self.ui.tree.find(&|e| e.key == "look-volume").map(|e| e.rect) else { return };
+        let v = (100.0 * (1.0 - (y - r[1] - EDGES - KNOB / 2.0) / (r[3] - EDGES * 2.0 - KNOB).max(1.0))).round().clamp(0.0, 100.0) as u8;
+        if v != self.loud() { self.set_loud(v, false); }
+    }
+    pub fn drop_loud(&mut self) { let v = self.loud(); self.set_loud(v, true); }
     /// Takes hold of the bar at `x`. Off the knob, that comes to where the pointer is. The answer is how far from the knob's middle it's held.
     pub fn hold_time(&mut self, x: f32) -> f32 {
         let Some(k) = self.ui.tree.find(&|e| e.key == "look-knob").map(|e| e.rect) else { return 0.0 };
@@ -294,6 +341,7 @@ impl App {
             self.start_live();
         }
         self.size_film(room, k);
+        if let Some(t) = self.loud_until() { self.settle_by(t); }
         let Some(mut q) = self.large.take() else { return };
         q.first = false;
         self.work_out(&mut q, p, room, wide, k, &l);
@@ -320,12 +368,12 @@ impl App {
         // What's being read again still plays until it's known to have changed.
         let of = want.as_ref().map(|w| &w.0);
         if of == q.of.as_ref() { return; }
-        let (serial, send, loud) = (self.new_serial(), self.sender(), self.prefs.sound);
+        let (serial, send, loud, volume) = (self.new_serial(), self.sender(), self.prefs.sound, self.prefs.volume);
         let say = std::sync::Arc::new(std::sync::Mutex::new(send));
         let say = move |m| say.lock().unwrap()(Msg::Live(serial, m));
         let mut failed = false;
         let live = want.as_ref().and_then(|(of, sort)| match sort {
-            Some(Sort::Film) => Film::open(&of.path, loud, say).inspect_err(|_| failed = true).ok().map(Live::Film),
+            Some(Sort::Film) => Film::open(&of.path, loud, volume, say).inspect_err(|_| failed = true).ok().map(Live::Film),
             Some(Sort::Pages) => Some(Live::Pages(Pages::open(&of.path, say))),
             None => Some(Live::Moves(Moves::open(&of.path, say))),
         });
@@ -485,8 +533,25 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
                 .child(el().key("look-knob").size(KNOB, KNOB).radius(KNOB / 2.0).fill(l.accent).pin(Some(((line - KNOB) * at).max(0.0)), Some(7.5), None, None));
             let bar = row().w(wide).h(BAR).pt(8.0).gap(10.0).center_y().child(button("look-pause", if t.paused { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, if t.paused { "播放" } else { "暂停" }, Act::Pause)).child(bar)
                 .child(l.s(times).w(room - 10.0).text_center());
-            let on = s.prefs.sound;
-            col().center_x().child(film).child(if t.sound { bar.child(button("look-sound", if on { "audio-volume-high-symbolic" } else { "audio-volume-muted-symbolic" }, if on { "静音" } else { "打开声音" }, Act::Sound)) } else { bar })
+            // Themes may have fewer of these.
+            const ICONS: [&str; 4] = ["audio-volume-low-symbolic", "audio-volume-medium-symbolic", "audio-volume-high-symbolic", "audio-volume-muted-symbolic"];
+            let level = |v: u8| s.icon(match v { 0 => &ICONS[3..], 1..34 => &ICONS[..3], 34..67 => &ICONS[1..3], _ => &ICONS[2..3] }, 16.0);
+            let slider = || {
+                // Those it may need while it's moved are there by then.
+                for v in [0, 20, 50, 80] { level(v); }
+                let long = LOUD[1].min(high + PAD - 4.0).max(EDGES * 2.0 + KNOB);
+                let (line, v) = (long - EDGES * 2.0, s.loud() as f32 / 100.0);
+                let down = (line - KNOB) * (1.0 - v);
+                el().key("look-volume").label("音量").size(LOUD[0], long).radius(12.0).fill(l.menu).border(l.border).shadow(16.0).on_press(Act::Volume)
+                    .child(el().size(5.0, line).radius(2.5).fill(l.field).pin(Some((LOUD[0] - 5.0) / 2.0), Some(EDGES), None, None))
+                    .child(el().size(5.0, line - down - KNOB / 2.0).radius(2.5).fill(l.accent).pin(Some((LOUD[0] - 5.0) / 2.0), Some(EDGES + down + KNOB / 2.0), None, None))
+                    .child(el().key("look-level").size(KNOB, KNOB).radius(KNOB / 2.0).fill(l.accent).pin(Some((LOUD[0] - KNOB) / 2.0), Some(EDGES + down), None, None))
+                    .pin(Some((28.0 - LOUD[0]) / 2.0), None, None, Some(28.0 + ABOVE))
+            };
+            let speaker = || row().key("look-sound").label(if s.prefs.sound { "静音" } else { "打开声音" }).size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Sound).child(picture(level(s.loud()), 16.0, l.text));
+            let fade = &s.ui.fades.loud;
+            let speaker = || el().size(28.0, 28.0).child(speaker()).children(fade.old()).children(s.ui.loud.then(|| slider().shown(fade.shown())));
+            col().center_x().child(film).child(if t.sound { bar.child(speaker()) } else { bar })
         }
         _ => el().size(w, h),
     };

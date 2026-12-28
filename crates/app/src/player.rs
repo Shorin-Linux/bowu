@@ -250,6 +250,8 @@ fn film(shared: c_int) -> Option<()> {
                     "pause" => { run(&["set", "pause", if on { "yes" } else { "no" }]); }
                     // The sound comes back where the film is now.
                     "sound" => { hear(on); run(&["ao-reload"]); }
+                    // mpv takes the third power of it, so that it's heard to rise evenly.
+                    "volume" => if let Ok(n @ 0..=100) = rest.parse::<u32>() { run(&["set", "volume", &n.to_string()]); },
                     "hide" => { hidden = on; due |= !on; }
 "to" | "near" | "by" => if let Some((n, to)) = rest.split_once(' ') && let (Ok(n), Ok(to)) = (n.parse(), to.parse()) {
                         if ended { run(&["set", "pause", "no"]); }

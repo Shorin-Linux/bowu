@@ -12,7 +12,7 @@ impl View {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String, /** The corners of menus. */ pub menu_radius: f32 }
+pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, /** How loud, from 1 to 100. */ pub volume: u8, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String, /** The corners of menus. */ pub menu_radius: f32 }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { bowu_core::config_dir().join("bowu/config") }
@@ -34,6 +34,7 @@ impl Prefs {
                 "view" => p.view = View::ALL.into_iter().find(|x| x.key() == v).unwrap_or_default(),
                 "preview" => p.preview = v == "1",
                 "sound" => p.sound = v == "1",
+                "volume" => if let Ok(n @ 1..=100) = v.parse() { p.volume = n; },
                 "zoom" => p.zoom = v.parse().unwrap_or(4).min(ZOOM.len() - 1),
                 "hidden" => p.hidden = v == "1",
                 "sort" => p.sort = match v { "size" => SortBy::Size, "type" => SortBy::Type, "modified" => SortBy::Modified, _ => SortBy::Name },
@@ -48,7 +49,7 @@ impl Prefs {
         }
     }
 
-    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0, chooser: false, folder: String::new(), menu_radius: 16.0 } }
+    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, volume: 100, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0, chooser: false, folder: String::new(), menu_radius: 16.0 } }
 
     pub fn load() -> Self {
         let mut p = Self::fresh();
@@ -75,7 +76,7 @@ impl Prefs {
     /// What the window and the chooser both keep.
     fn shared(&self) -> String {
         let sort = match self.sort { SortBy::Name => "name", SortBy::Size => "size", SortBy::Type => "type", SortBy::Modified => "modified" };
-        format!("view={}\npreview={}\nsound={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\n", self.view.key(), self.preview as u8, self.sound as u8, self.zoom, self.hidden as u8, self.desc as u8)
+        format!("view={}\npreview={}\nsound={}\nvolume={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\n", self.view.key(), self.preview as u8, self.sound as u8, self.volume, self.zoom, self.hidden as u8, self.desc as u8)
     }
 
     /// What's only in the file, as it is there now.
@@ -108,9 +109,13 @@ mod tests {
         assert_eq!(Prefs::by_hand("view=list\n"), "");
     }
     #[test]
+    fn a_volume_that_isnt_one_is_ignored() {
+        assert_eq!(["sound=1", "volume=40", "volume=1", "volume=0", "volume=101", "volume=-3", "volume=", "volume=x", "volume=40\nvolume=999"].map(|s| read(s).volume), [100, 40, 1, 100, 100, 100, 100, 100, 40]);
+    }
+    #[test]
     fn what_is_saved_is_read_back() {
         for view in View::ALL {
-            let p = Prefs { view, preview: true, sound: true, zoom: 6, hidden: true, sort: SortBy::Size, desc: true, ..Prefs::fresh() };
+            let p = Prefs { view, preview: true, sound: true, volume: 35, zoom: 6, hidden: true, sort: SortBy::Size, desc: true, ..Prefs::fresh() };
             assert_eq!(read(&p.shared()), p);
         }
     }

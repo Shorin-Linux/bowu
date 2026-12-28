@@ -266,10 +266,10 @@ pub struct Film {
     /// The picture's own size, or 0. Known once `ready`.
     pub w: u32, pub h: u32, pub sound: bool, pub cover: bool, pub ready: bool,
     pub frame: Option<Rc<Pixels>>, place: Place, pub long: f64, pub paused: bool, pub ended: bool,
-    size: [u32; 2], hidden: bool, /** It was playing when it went out of sight. */ halted: bool,
+    size: [u32; 2], hidden: bool, /** It was playing when it went out of sight. */ halted: bool, /** Whether it has the speakers. */ loud: bool,
 }
 impl Film {
-    pub fn open(file: &Path, loud: bool, say: impl Fn(Said) + Send + 'static) -> std::io::Result<Self> {
+    pub fn open(file: &Path, loud: bool, volume: u8, say: impl Fn(Said) + Send + 'static) -> std::io::Result<Self> {
         let memory = Arc::new(Shared::new()?);
         let (tx, rx) = channel();
         let m = memory.clone();
@@ -286,15 +286,18 @@ impl Film {
             c.wait().ok();
         });
         let (child, to) = rx.recv().map_err(|_| std::io::ErrorKind::Other)??;
+        // Before the first of it is heard.
+        tell(&to, &format!("volume {volume}"));
         if loud { tell(&to, "sound 1"); }
         tell(&to, &format!("open {}", hex(file)));
-        Ok(Film { to, _leash: Leash(child), w: 0, h: 0, sound: false, cover: false, ready: false, frame: None, place: Place::new(), long: 0.0, paused: false, ended: false, size: [0; 2], hidden: false, halted: false })
+        Ok(Film { to, _leash: Leash(child), w: 0, h: 0, sound: false, cover: false, ready: false, frame: None, place: Place::new(), long: 0.0, paused: false, ended: false, size: [0; 2], hidden: false, halted: false, loud })
     }
     fn tell(&self, l: &str) { tell(&self.to, l); }
     /// Has frames come in this size.
     pub fn resize(&mut self, [w, h]: [u32; 2]) { if self.size != [w, h] && w > 0 && h > 0 { self.size = [w, h]; self.tell(&format!("size {w} {h}")); } }
     pub fn pause(&mut self) { self.turn(); self.paused = !self.paused; self.halted = false; self.tell(if self.paused { "pause 1" } else { "pause 0" }); if !self.paused && self.ended { self.ended = false; self.to(0.0, false); } }
-    pub fn hear(&self, on: bool) { self.tell(if on { "sound 1" } else { "sound 0" }); }
+    pub fn hear(&mut self, on: bool) { if std::mem::replace(&mut self.loud, on) != on { self.tell(if on { "sound 1" } else { "sound 0" }); } }
+    pub fn volume(&self, v: u8) { self.tell(&format!("volume {v}")); }
     fn plays(&self) -> bool { !self.paused && !self.ended && !self.hidden }
     fn turn(&mut self) { self.place.turn(Instant::now(), self.plays(), self.long); }
     /// Where it's shown.

@@ -875,6 +875,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                     item("打开 / 关闭", &["空格"]),
                     item("暂停", &["P"]),
                     item("静音", &["M"]),
+                    item("音量", &["Ctrl", "↑/↓"]),
                     item("快退 / 快进", &["Ctrl", "←/→"]),
                 ]));
 
