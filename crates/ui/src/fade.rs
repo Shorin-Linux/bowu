@@ -2,7 +2,7 @@
 
 use std::time::{Duration, Instant};
 
-use bowu_ui::el::El;
+use crate::el::El;
 
 const IN: f32 = 0.18;
 const OUT: f32 = 0.15;
@@ -76,7 +76,7 @@ impl Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bowu_ui::el::el;
+    use crate::el::el;
     #[test]
     fn comes_in_and_leaves() {
         let mut f = Fade::<()>::default();

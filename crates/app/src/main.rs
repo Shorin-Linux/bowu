@@ -2,7 +2,6 @@ mod bus;
 mod choose;
 mod cli;
 mod columns;
-mod fade;
 mod input;
 mod keys;
 mod live;
@@ -17,6 +16,8 @@ mod request;
 mod shut;
 mod state;
 mod view;
+
+use bowu_ui::fade;
 
 fn main() {
     let mut request = None;
