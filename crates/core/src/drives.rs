@@ -142,8 +142,10 @@ fn call(a: &[&str]) -> Result<(bool, String), Halt> {
 }
 
 fn failed(said: &str) -> Halt {
+    if said.contains("part of the same device is in use") { return Halt::Other("读卡器中的其他卡正在使用".into()); }
     // The end may be in the system's language, since it's the daemon's.
     if ["DeviceBusy", "resource busy", "is busy", "in use", "资源忙", "目标忙"].iter().any(|b| said.contains(b)) { return Halt::Busy; }
+    if said.contains("Error looking up object") { return Halt::Other("找不到驱动器".into()); }
     if said.contains("Error.NotAuthorized") { return Halt::Other("没有权限".into()); }
     // "Error …: GDBus.Error:org.freedesktop.UDisks2.Error.NotMounted: …"
     Halt::Other(said.trim().to_owned())
@@ -213,14 +215,18 @@ fn unmount_by(run: Run, root: &Path, p: &Progress, device: &str, title: &str, on
 /// again, but not once it was to be turned off. `title` is what was chosen on it. False if it was cancelled.
 pub fn take_out(d: &Drive, title: &str, p: &Progress) -> Result<bool, String> { take_out_by(&mut call, Path::new("/"), p, d, title) }
 
-/// Whether udisks can turn it off.
-fn turns_off(run: Run, device: &str) -> Result<bool, Halt> {
-    let mut ask = |by, what: &str, key| match run(&["udisksctl", "info", by, what])? {
+/// Whether udisks can turn it off. Not if it's one of a reader's slots and another one is in use, since they only go off together.
+fn turns_off(run: Run, v: &[Row], device: &str) -> Result<bool, Halt> {
+    let mut ask = |by, what: &str, key: &str| match run(&["udisksctl", "info", by, what])? {
         (true, s) => s.lines().find_map(|l| l.trim().strip_prefix(key)).map(|v| v.trim().trim_matches('\'').to_owned()).ok_or_else(|| Halt::Other("驱动器状态未知".into())),
         (_, s) => Err(failed(&s)),
     };
-    let drive = ask("-b", device, "Drive:")?;
-    match &*ask("-p", drive.trim_start_matches("/org/freedesktop/UDisks2/"), "CanPowerOff:")? { "true" => Ok(true), "false" => Ok(false), _ => Err(Halt::Other("驱动器状态未知".into())) }
+    let mut drive = |device: &str, key| { let d = ask("-b", device, "Drive:")?; ask("-p", d.trim_start_matches("/org/freedesktop/UDisks2/"), key) };
+    match &*drive(device, "CanPowerOff:")? { "true" => {} "false" => return Ok(false), _ => return Err(Halt::Other("驱动器状态未知".into())) }
+    let mut others = v.iter().filter(|r| r.loose && r.parent.is_empty() && r.name != device && on(v, &r.name).iter().any(|r| !r.mounts.is_empty() || r.kind == "crypt")).peekable();
+    if others.peek().is_none() { return Ok(true); }
+    let own = drive(device, "SiblingId:").unwrap_or_default();
+    Ok(own.is_empty() || !others.any(|r| drive(&r.name, "SiblingId:").is_ok_and(|s| s == own)))
 }
 
 fn take_out_by(run: Run, root: &Path, p: &Progress, d: &Drive, title: &str) -> Result<bool, String> {
@@ -234,7 +240,7 @@ fn take_out_by(run: Run, root: &Path, p: &Progress, d: &Drive, title: &str) -> R
     let mut go = || -> Result<(), Halt> {
         let v = look(run)?;
         let all = on(&v, &d.device);
-        let (disc, off) = if all[0].kind == "rom" { (true, false) } else { (false, turns_off(run, &d.device)?) };
+        let (disc, off) = if all[0].kind == "rom" { (true, false) } else { (false, turns_off(run, &v, &d.device)?) };
         // One may be mounted in another.
         let mut mounts: Vec<(usize, &Row)> = all.iter().rev().flat_map(|r| r.mounts.iter().map(|m| (Path::new(m).components().count(), *r))).collect();
         mounts.sort_by_key(|m| std::cmp::Reverse(m.0));
@@ -301,7 +307,7 @@ mod tests {
         fn answer(&mut self, a: &[&str]) -> (bool, String) {
             let n = a.last().unwrap().trim_start_matches("/dev/");
             if a[0] == "lsblk" { return (true, self.says()); }
-            if a[1] == "info" { return (true, if a[2] == "-b" { "/org/x:\n  org.freedesktop.UDisks2.Block:\n    Drive:   '/org/freedesktop/UDisks2/drives/X'\n".into() } else { assert_eq!(n, "drives/X"); format!("    CanPowerOff:   {}\n", self.off) }); }
+            if a[1] == "info" { return (true, if a[2] == "-b" { format!("/org/x:\n  org.freedesktop.UDisks2.Block:\n    Drive:   '/org/freedesktop/UDisks2/drives/{n}'\n") } else { let n = n.strip_prefix("drives/").unwrap(); format!("    CanPowerOff:   {}\n    SiblingId:    {}\n", self.off, if n.starts_with("card") { "/sys/devices/usb/reader" } else { n }) }); }
             self.log.push(format!("{} {n}", if a[0] == "eject" { a[0] } else { a[1] }));
             let l = self.v.iter().find(|l| l[0] == n).copied();
             match (a[1], l) {
@@ -348,6 +354,21 @@ mod tests {
             f.off = "false";
             assert_eq!(f.go(|_, s| (!opens && s.starts_with("eject")).then(|| (false, "eject: unable to eject".into()))), (Ok(true), "unmount sdx2, unmount sdx1, eject sdx".into()));
         }
+    }
+
+    #[test]
+    fn a_reader_with_two_cards() {
+        const CARDS: [Line; 5] = [["card1", "", "disk", "", "", "1", ""], ["card1p1", "card1", "part", "vfat", "/run/media/me/1", "1", "A"], ["card2", "", "disk", "", "", "1", ""], ["card2p1", "card2", "part", "vfat", "/run/media/me/2", "1", "B"], ["sdx", "", "disk", "vfat", "/run/media/me/x", "1", "C"]];
+        // The other card is in use, so the reader stays on and this one can be taken out.
+        let mut f = Fake::new(&CARDS);
+        assert_eq!((f.go(|_, _| None), f.mounted.len()), ((Ok(true), "unmount card1p1, eject card1".into()), 2));
+        f.mounted.retain(|m| *m != "/run/media/me/2");
+        assert_eq!(f.go(|_, _| None), (Ok(true), "power-off card1".into()));
+        // It came into use since.
+        let r = Fake::new(&CARDS[..2]).go(|_, s| s.starts_with("power").then(|| (false, "Error: GDBus.Error:org.freedesktop.UDisks2.Error.DeviceBusy: A drive that is part of the same device is in use: Device /dev/card2p1 is mounted".into())));
+        assert_eq!(r.0, Err("读卡器中的其他卡正在使用".into()));
+        let r = Fake::new(&STICK).go(|_, s| s.starts_with("info").then(|| (false, "Error looking up object for device /dev/sdx".into())));
+        assert_eq!(r, (Err("找不到驱动器".into()), "info sdx".into()));
     }
 
     #[test]

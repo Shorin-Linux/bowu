@@ -1,6 +1,6 @@
 //! The sidebar: user folders, GTK bookmarks and drives.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::drives::{self, Drive};
@@ -186,14 +186,36 @@ fn moved(mut v: Vec<Lined>, bookmarks: &str, what: &Id, behind: Option<&Id>, bef
 /// Where the ones that aren't bookmarks are without an order.
 fn rank(name: &str) -> usize { match name { "*computer:///" => 0, "*recent:///" => 3, "*trash:///" => 4, n if *n == format!("*{}", crate::to_uri(&crate::home())) => 1, _ => 2 } }
 
-/// Writes a file so that it's never seen half done. If that fails, what's there stays as it is.
+/// Writes a file so that it's never seen half done, unless only the file itself may be written. If that fails, what's there stays as it is.
 fn replace(f: &Path, s: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // A link stays one.
     let f = f.canonicalize().unwrap_or_else(|_| f.to_owned());
     let mode = match std::fs::OpenOptions::new().write(true).open(&f) { Ok(o) => Some(o.metadata()?.permissions()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e) };
     let part = f.with_file_name(format!(".{}.{}", f.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
-    let write = || { let mut o = std::fs::File::create(&part)?; if let Some(m) = mode { o.set_permissions(m)?; } o.write_all(s.as_bytes())?; o.sync_all() };
-    write().and_then(|()| std::fs::rename(&part, &f)).inspect_err(|_| { std::fs::remove_file(&part).ok(); })
+    let write = || { let mut o = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode.as_ref().map_or(0o666, |m| m.mode() & 0o777)).open(&part)?; o.write_all(s.as_bytes())?; if let Some(m) = mode { o.set_permissions(m)?; } o.sync_all() };
+    let r = write().and_then(|()| std::fs::rename(&part, &f));
+    let Err(e) = r else { return Ok(()) };
+    std::fs::remove_file(&part).ok();
+    use std::io::ErrorKind as K;
+    // A folder that takes no new files, or a file that's a mount of its own.
+    if matches!(e.kind(), K::PermissionDenied | K::ReadOnlyFilesystem | K::ResourceBusy | K::CrossesDevices) && f.is_file() { in_place(&std::fs::OpenOptions::new().read(true).write(true).open(&f)?, s) } else { Err(e) }
+}
+
+/// Writes over what's in a file, once there's room for all of it. What was there comes back if that fails.
+fn in_place(mut f: &std::fs::File, s: &str) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    let mut old = vec![];
+    f.read_to_end(&mut old)?;
+    let (was, len) = (old.len() as u64, s.len() as u64);
+    let room = || match rustix::fs::fallocate(f, rustix::fs::FallocateFlags::KEEP_SIZE, 0, len.max(1)) {
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) if len > was => f.write_all_at(&vec![b'\n'; (len - was) as usize], was).and_then(|()| f.sync_data()),
+        Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(()),
+        r => r.map_err(Into::into),
+    };
+    let put = |b: &[u8]| f.write_all_at(b, 0).and_then(|()| f.set_len(b.len() as u64)).and_then(|()| f.sync_all());
+    room().inspect_err(|_| { f.set_len(was).ok(); })?;
+    put(s.as_bytes()).inspect_err(|_| { put(&old).ok(); })
 }
 fn write_bookmarks(s: &str) -> std::io::Result<()> { replace(&bookmarks_file(), s) }
 
@@ -370,9 +392,14 @@ mod tests {
         std::os::unix::fs::symlink("/dev/full", &part).unwrap();
         assert!(replace(&l, "no").is_err() && std::fs::read_to_string(&f).unwrap() == "new" && !part.is_symlink());
         let dir = |m| std::fs::set_permissions(f.parent().unwrap(), std::fs::Permissions::from_mode(m)).unwrap();
+        // A folder that takes no new files: the file itself is written, longer and shorter.
         dir(0o500);
-        assert!(replace(&l, "no").is_err() && std::fs::read_to_string(&f).unwrap() == "new");
+        for s in ["much longer than before", "short", ""] { replace(&l, s).unwrap(); assert_eq!(std::fs::read_to_string(&f).unwrap(), s); }
+        assert!(replace(&d.path().join("real/none"), "x").is_err());
         dir(0o700);
+        // One that can't be written after all: what's there stays.
+        std::fs::write(&f, "old").unwrap();
+        assert!(in_place(&std::fs::File::open(&f).unwrap(), "longer").is_err() && std::fs::read_to_string(&f).unwrap() == "old");
     }
     #[test]
     fn labels_come_back_from_lsblk() {
