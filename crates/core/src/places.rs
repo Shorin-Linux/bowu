@@ -213,10 +213,12 @@ fn in_place(mut f: &std::fs::File, s: &str) -> std::io::Result<()> {
         Err(rustix::io::Errno::OPNOTSUPP | rustix::io::Errno::NOSYS) => Ok(()),
         r => r.map_err(Into::into),
     };
-    let put = |b: &[u8]| f.write_all_at(b, 0).and_then(|()| f.set_len(b.len() as u64)).and_then(|()| f.sync_all());
+    // What's left of the longer one is only empty lines, should it end before the cut.
+    let put = |b: &[u8]| f.write_all_at(&filled(b, was.max(len) as usize), 0).and_then(|()| f.set_len(b.len() as u64)).and_then(|()| f.sync_all());
     room().inspect_err(|_| { f.set_len(was).ok(); })?;
     put(s.as_bytes()).inspect_err(|_| { put(&old).ok(); })
 }
+fn filled(b: &[u8], len: usize) -> Vec<u8> { let mut v = b.to_vec(); v.resize(len.max(b.len()), b'\n'); v }
 fn write_bookmarks(s: &str) -> std::io::Result<()> { replace(&bookmarks_file(), s) }
 
 /// Whether this bookmark is for `uri`, which has no password. Another program may have put one in the bookmark.
@@ -397,6 +399,7 @@ mod tests {
         for s in ["much longer than before", "short", ""] { replace(&l, s).unwrap(); assert_eq!(std::fs::read_to_string(&f).unwrap(), s); }
         assert!(replace(&d.path().join("real/none"), "x").is_err());
         dir(0o700);
+        assert_eq!([filled(b"a\n", 5), filled(b"abc", 2), filled(b"", 1)], [&b"a\n\n\n\n"[..], b"abc", b"\n"]);
         // One that can't be written after all: what's there stays.
         std::fs::write(&f, "old").unwrap();
         assert!(in_place(&std::fs::File::open(&f).unwrap(), "longer").is_err() && std::fs::read_to_string(&f).unwrap() == "old");

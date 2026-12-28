@@ -2432,6 +2432,19 @@ pub mod tests {
     }
 
     #[test]
+    fn a_menu_opens_with_nothing_lit() {
+        let (mut s, d) = app("unlit", "a c");
+        on(&mut s, d.join("a"));
+        menu(&mut s);
+        // The keys were on an entry when it was closed.
+        s.ui.hot = "item-true-5".into();
+        s.menu = None;
+        on(&mut s, d.join("c"));
+        menu(&mut s);
+        assert!(s.menu.is_some() && s.ui.hot.is_empty());
+    }
+
+    #[test]
     fn a_menu_stays_with_its_files() {
         let (mut s, d) = app("menu", "a b c");
         on(&mut s, d.join("b"));

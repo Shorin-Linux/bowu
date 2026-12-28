@@ -105,6 +105,8 @@ impl Ui {
     pub fn sort(&self) -> Option<&Sort> { if let Held::Sort(s) = &self.held { Some(s) } else { None } }
     fn most(&self) -> f32 { (self.grid.total() - self.area[3]).max(0.0) }
     fn hit(&self, x: f32, y: f32) -> Option<&El<Act>> { self.under(x, y, &|e| e.action.is_some()) }
+    /// Nothing is lit, whatever was before.
+    pub fn unlight(&mut self) { self.hot.clear(); self.keyed = None; }
     /// The menu there, and where that is on it.
     fn menu_at(&self, x: f32, y: f32) -> Option<(&El<Act>, f32, f32)> { self.menus.iter().rev().find(|(_, r, _)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(_, r, e)| (e, x - r[0] + AROUND, y - r[1] + AROUND)) }
     /// Nothing in the window while a menu is open.
@@ -213,7 +215,7 @@ impl App {
             Act::Flip(i) => if let Some(q) = self.choose.as_mut().and_then(|c| c.request.choices.get_mut(i)) { q.value = if q.value == "true" { "false" } else { "true" }.into(); },
             Act::Item(top, i) => {
                 let Some(m) = &mut self.menu else { return };
-                match m.list(top).get(i) { Some(Item::Do { cmd, .. }) => { let c = cmd.clone(); menu::run(self, c, w); } Some(Item::Sub { .. }) if top => m.sub = Some(i), _ => {} }
+                if let Some(c) = m.choice(top, i) { menu::run(self, c, w); } else if top && matches!(m.items.get(i), Some(Item::Sub { .. })) { m.sub = Some(i); }
             }
             Act::Ok | Act::Cancel | Act::Pick(_) | Act::Action(_) | Act::OpenUrl(_) => self.answer(a),
             Act::Format(i) => if let Some(Dialog::Archive { format, .. }) = &mut self.dialog { *format = i; },
@@ -238,6 +240,11 @@ impl App {
     }
     /// The menu for what's chosen, at the cursor, or for the folder.
     pub fn menu_by_key(&mut self, w: &mut Window) {
+        self.key_menu(w);
+        // What it opens under the pointer isn't lit until that moves.
+        if self.menu.is_some() { self.ui.keyed = Some(self.ui.pointer); }
+    }
+    fn key_menu(&mut self, w: &mut Window) {
         let on = self.tab().cursor.clone().and_then(|p| self.shown().position(|e| e.path == p));
         let a = self.ui.area;
         let at = on.and_then(|i| self.ui.tree.find(&|e| matches!(e.action, Some(Act::File(n)) if n == i))).map(|e| e.rect).filter(|r| r[1] + r[3] > a[1] && r[1] < a[1] + a[3]);
@@ -646,7 +653,7 @@ impl Program for App {
                 if let Some(d) = self.drop_on.take() && !v.is_empty() && !v.contains(&d) { self.dropped(&v, d, w); }
             }
             Event::DragEnd => {}
-            Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m.id) { self.menu = None; } else if m.sub.is_some_and(|i| id == view::sub_id(m.id, i)) { m.sub = None; } },
+            Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m.id) { self.menu = None; } else if m.sub.is_some_and(|i| id == view::sub_id(m.id, i)) { m.sub = None; self.ui.unlight(); } },
             Event::Close if self.choose.is_some() => self.leave(),
             Event::Close => { self.close(w); if self.jobs.is_empty() { return; } }
         }

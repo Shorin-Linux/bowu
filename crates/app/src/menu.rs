@@ -58,6 +58,8 @@ impl Menu {
     }
     /// The items of the menu itself, or of the one that's open beside it.
     pub fn list(&self, top: bool) -> &[Item] { if top { &self.items } else if let Some(Item::Sub { items, .. }) = self.sub.and_then(|s| self.items.get(s)) { items } else { &[] } }
+    /// What one of them does. Nothing if it's greyed out.
+    pub fn choice(&self, top: bool, i: usize) -> Option<Cmd> { match self.list(top).get(i) { Some(Item::Do { cmd, on: true, .. }) => Some(cmd.clone()), _ => None } }
     /// The next one that can be chosen from there on, round the end. `by` is 1 or -1.
     pub fn next(&self, top: bool, from: Option<usize>, by: isize) -> Option<usize> {
         let v = self.list(top);

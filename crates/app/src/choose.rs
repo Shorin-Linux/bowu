@@ -81,7 +81,7 @@ impl App {
     pub fn open_menu(&mut self, x: f32, y: f32, items: Vec<Item>) { self.open_menu_at([x, y, 1.0, 1.0], Side::Below, items); }
     pub fn open_menu_at(&mut self, at: [f32; 4], side: Side, items: Vec<Item>) {
         let items = if self.choose.is_some() { self.trimmed(items) } else { items };
-        if !items.is_empty() { self.menu = Some(Menu::new(at, side, items)); }
+        if !items.is_empty() { self.menu = Some(Menu::new(at, side, items)); self.ui.unlight(); }
     }
     fn trimmed(&self, v: Vec<Item>) -> Vec<Item> {
         let mut out: Vec<Item> = vec![];

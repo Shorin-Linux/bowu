@@ -897,7 +897,10 @@ mod tests {
         let mut m = Menu::new([0.0; 4], bowu_ui::window::Side::Below, vec![item(false), item(true), Item::Line, item(false), sub]);
         assert_eq!([(None, 1), (Some(1), 1), (Some(4), 1), (Some(1), -1), (None, -1)].map(|(from, by)| m.next(true, from, by)), [Some(1), Some(4), Some(1), Some(4), Some(4)]);
         assert_eq!(m.next(false, None, 1), None);
+        // A greyed out one does nothing, whatever pressed it.
+        assert_eq!([0, 1, 2, 4, 9].map(|i| m.choice(true, i).is_some()), [false, true, false, false, false]);
         m.sub = Some(4);
+        assert_eq!([0, 1].map(|i| m.choice(false, i).is_some()), [false, true]);
         assert_eq!((m.next(false, None, 1), m.next(false, Some(1), 1)), (Some(1), Some(1)));
         m.items = vec![item(false), Item::Line];
         assert_eq!((m.next(true, None, 1), m.next(true, None, -1)), (None, None));
