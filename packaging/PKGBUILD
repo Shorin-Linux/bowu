@@ -65,7 +65,7 @@ package() {
   install -Dm644 data/org.freedesktop.impl.portal.desktop.bowu.service -t "$pkgdir/usr/share/dbus-1/services"
   install -Dm644 data/bowu-portal.service -t "$pkgdir/usr/lib/systemd/user"
   local size
-  for size in 16 24 32 48 64 128 256; do
+  for size in 16 24 32 48 64 128 256 512; do
     install -Dm644 "data/icons/$size.png" "$pkgdir/usr/share/icons/hicolor/${size}x$size/apps/bowu.png"
   done
 }
