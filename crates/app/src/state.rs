@@ -284,7 +284,7 @@ pub struct App {
     picked: Option<(std::mem::Discriminant<Dialog>, usize)>,
     pub jobs: Vec<Job>,
     /// The window goes as soon as this is handled.
-    gone: bool,
+    pub gone: bool,
     /// Whether the list of running jobs is open.
     pub jobs_open: bool,
     pub cut: HashSet<PathBuf>,
@@ -1132,6 +1132,9 @@ impl App {
     fn job(&mut self, label: &'static str) -> (u64, Arc<Progress>) {
         self.next += 1;
         let progress = Arc::<Progress>::default();
+        let mut left = LEFT.lock().unwrap();
+        left.retain(|p| p.strong_count() > 0);
+        left.push(Arc::downgrade(&progress));
         self.jobs.push(Job { id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: matches!(label, "复制" | "移动").then(|| Pace::new(Instant::now())) });
         (self.next, progress)
     }
@@ -1471,8 +1474,7 @@ impl App {
             Dialog::NewFile(e, t) => self.place.take().map(|d| ops::new_file(&d, e.text.trim(), t.as_deref())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::Batch { paths, find, with } => { let new = batch_names(&paths, &find.text, &with.text); self.batch(paths, new); return; }
             Dialog::Quit => {
-                let mut left = LEFT.lock().unwrap();
-                for j in self.jobs.drain(..) { j.progress.cancel.store(true, SeqCst); left.push(Arc::downgrade(&j.progress)); }
+                for j in self.jobs.drain(..) { j.progress.cancel.store(true, SeqCst); }
                 self.gone = true;
                 return;
             }
@@ -2049,11 +2051,12 @@ impl App {
     }
 }
 
-/// Jobs that were cancelled as the window went. Each cleans up after itself.
+/// Every job there still is, for the end of the program.
 static LEFT: Mutex<Vec<std::sync::Weak<Progress>>> = Mutex::new(vec![]);
-/// Waits for them, but not forever: a share that's gone may never answer.
-pub fn wait_for_jobs() {
+/// Cancels them, however the window went, and waits while each cleans up after itself. Not forever: a share that's gone may never answer.
+pub fn end_jobs() {
     let until = Instant::now() + Duration::from_secs(60);
+    for p in LEFT.lock().unwrap().iter().filter_map(|p| p.upgrade()) { p.cancel.store(true, SeqCst); }
     while LEFT.lock().unwrap().iter().any(|p| p.strong_count() > 0) && Instant::now() < until { std::thread::sleep(Duration::from_millis(20)); }
 }
 

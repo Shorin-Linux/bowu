@@ -650,7 +650,7 @@ impl Program for App {
         match e {
             // As if its close button was pressed.
             Event::Wake if self.choose.is_none() && crate::cli::asked() => return self.event(Event::Close, w),
-            Event::Wake | Event::Timer => { if self.poll(w) { w.redraw(); } return; }
+            Event::Wake | Event::Timer => { self.gone |= crate::cli::ended(); if self.poll(w) { w.redraw(); } return; }
             Event::Motion(x, y) => return self.motion(x, y, w),
             Event::Scroll { dy, wheel, end, .. } => return self.wheel(dy, wheel, end, w),
             Event::DragOver(x, y) => return self.over(x, y, w),

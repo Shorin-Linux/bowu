@@ -1,10 +1,11 @@
 //! Getting files onto the disk itself. `write` only fills memory, and the disk gets it whenever it can: a slow stick
 //! would still be busy minutes after everything is "copied", and what goes wrong then is told to nobody who doesn't ask.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
@@ -21,10 +22,14 @@ const FILE: u64 = 64 << 10;
 const LARGE: u64 = 256 * MB;
 /// As if this much had been written.
 const ALL: u64 = 2048 * MB;
+/// These get over a power cut, whatever they were doing.
+const SOUND: [&str; 12] = ["ext3", "ext4", "btrfs", "xfs", "f2fs", "jfs", "bcachefs", "zfs", "nilfs2", "overlay", "tmpfs", "ramfs"];
+/// Nothing waits longer than this to be sent.
+const WHILE: Duration = Duration::from_millis(500);
 
 /// What's made sure of together.
 #[derive(Default)]
-struct Batch { cost: u64, bytes: u64, made: Vec<PathBuf> }
+struct Batch { cost: u64, bytes: u64, made: Vec<PathBuf>, since: Option<Instant>, /** Whether it has more than files that share their data. */ filled: bool }
 
 /// A place files are written to, and what isn't known to be on its disk yet.
 pub(crate) struct Disk<'a> {
@@ -46,10 +51,22 @@ pub(crate) struct Disk<'a> {
     /// The one before, on its way to the disk while the next is filled.
     before: Option<(Batch, Answer, Instant)>,
     cloned: bool,
-    /// How many batches were sent, how many are there, and whether one was lost.
+    /// The originals go once their copies are there, so nothing may count as there that would be gone after a power cut.
+    moves: bool,
+    /// FAT and others without a journal: a folder that grows as the power goes can become unreadable with all that was in it.
+    /// So nothing there is safe before the last thing is.
+    pub frail: bool,
+    /// How many batches were sent, and how many are there.
     pub sent: u32,
     pub safe: u32,
+    /// The disk failed once. It says so only once too, so nothing from then on can be believed.
     pub lost: bool,
+    /// There's no more room.
+    pub full: bool,
+    /// Files that lost one of their names here, which changes the others' times.
+    pub cut: HashSet<(u64, u64)>,
+    /// Which file systems number their files anew whenever they like.
+    loose: HashMap<u64, bool>,
     until: Option<Instant>,
     buf: Vec<u8>,
 }
@@ -104,17 +121,26 @@ fn ask(f: &File, how: fn(&File) -> i32) -> io::Result<Answer> {
     Ok(rx)
 }
 /// Waits for the answer, but not much longer once the job is cancelled.
-fn hear(rx: &Answer, p: &Progress, until: &mut Option<Instant>) -> io::Result<()> {
+fn hear(rx: &Answer, p: &Progress, until: &mut Option<Instant>, long: u64) -> io::Result<()> {
     loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(r) => return r,
             Err(RecvTimeoutError::Disconnected) => return Err(io::Error::other("无法确认已写入磁盘")),
-            Err(RecvTimeoutError::Timeout) => if p.cancel.load(Relaxed) && *until.get_or_insert_with(|| Instant::now() + Duration::from_millis(500)) <= Instant::now() { return p.check(); }
+            Err(RecvTimeoutError::Timeout) => if p.cancel.load(Relaxed) && *until.get_or_insert_with(|| Instant::now() + Duration::from_millis(long)) <= Instant::now() { return p.check(); }
         }
     }
 }
+/// Some leave it at having handed everything over: FAT only has the disk empty its own memory for a file or folder that's
+/// asked for by itself. One that has turned read-only over an error says yes to anything.
+fn all(f: &File) -> i32 {
+    let fail = |e| { unsafe { *libc::__errno_location() = e; } -1 };
+    if unsafe { libc::syncfs(f.as_raw_fd()) } != 0 { return -1; }
+    if let Err(e) = told(unsafe { libc::fsync(f.as_raw_fd()) }) { return fail(e.raw_os_error().unwrap_or(libc::EIO)); }
+    if rustix::fs::fstatvfs(f).is_ok_and(|s| s.f_flag.contains(rustix::fs::StatVfsMountFlags::RDONLY)) { return fail(libc::EROFS); }
+    0
+}
 #[cfg(not(test))]
-fn whole(f: &File) -> i32 { unsafe { libc::syncfs(f.as_raw_fd()) } }
+use all as whole;
 #[cfg(test)]
 fn whole(f: &File) -> i32 {
     // Stands for a disk that breaks: the name of its folder says at which batch.
@@ -122,7 +148,7 @@ fn whole(f: &File) -> i32 {
     let n = p.file_name().and_then(|n| n.to_str()?.strip_prefix("breaks-")?.parse::<usize>().ok());
     static SEEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
     if let Some(n) = n { let mut s = SEEN.lock().unwrap(); s.push(p.clone()); if s.iter().filter(|x| **x == p).count() == n { unsafe { *libc::__errno_location() = libc::EIO; } return -1; } }
-    unsafe { libc::syncfs(f.as_raw_fd()) }
+    all(f)
 }
 
 /// Makes sure that what another program wrote below `dir` is on the disk. `dir` has to be open since before.
@@ -131,15 +157,16 @@ pub(crate) fn settle(dir: &File, p: &Progress) -> io::Result<()> { wait(dir, p, 
 pub(crate) fn written(f: &Path, p: &Progress) -> io::Result<()> { wait(&File::open(f)?, p, |f| unsafe { libc::fsync(f.as_raw_fd()) }) }
 fn wait(f: &File, p: &Progress, how: fn(&File) -> i32) -> io::Result<()> {
     p.blind.store(true, Relaxed);
-    let r = ask(f, how).and_then(|rx| hear(&rx, p, &mut None));
+    let r = ask(f, how).and_then(|rx| hear(&rx, p, &mut None, 500));
     p.blind.store(false, Relaxed);
     r
 }
 
 impl<'a> Disk<'a> {
     pub fn new(dir: &Path, p: &'a Progress) -> Self { Self::with(dir, p, true) }
-    /// For something on the side of the job.
-    pub fn quiet(dir: &Path, p: &'a Progress) -> Self { Self::with(dir, p, false) }
+    /// For moving, on the side of a job.
+    pub fn quiet(dir: &Path, p: &'a Progress) -> Self { Self::with(dir, p, false).moving(true) }
+    pub fn moving(mut self, yes: bool) -> Self { self.moves = yes; self }
     fn with(dir: &Path, p: &'a Progress, counts: bool) -> Self {
         let top = File::open(dir).ok();
         let magic = top.as_ref().and_then(|f| rustix::fs::fstatfs(f).ok()).map_or(0, |s| s.f_type as u32);
@@ -150,28 +177,65 @@ impl<'a> Disk<'a> {
         // On a disk of its own, which the kernel knows.
         if kind == "fuseblk" { each = false; }
         let (dark, quick) = (blind(&kind, dir), !each && quick(&source) && !(cfg!(test) && dir.to_string_lossy().contains("breaks-")));
+        let frail = !each && !SOUND.contains(&kind.as_str());
         if counts { p.blind.store(dark, Relaxed); }
-        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, sent: 0, safe: 0, lost: false, until: None, buf: vec![] }
+        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), loose: HashMap::new(), until: None, buf: vec![] }
     }
 
     pub fn check(&self) -> io::Result<()> { self.p.check() }
     pub fn progress(&self) -> &'a Progress { self.p }
     fn count(&self, n: u64) { if self.counts { self.p.done.fetch_add(n, Relaxed); } }
-    /// A folder or a link was made.
-    pub fn made(&mut self) { self.now.cost += FILE; }
-    /// Shares its data with the original, which is there already. The disk keeps such steps in their order by itself.
-    pub fn cloned(&mut self, n: u64) { self.cloned = true; self.count(n); }
+    fn add(&mut self, cost: u64, to: Option<&Path>) {
+        self.now.cost += cost;
+        self.now.since.get_or_insert_with(Instant::now);
+        self.now.made.extend(to.map(Path::to_owned));
+    }
+    /// A folder was made, or a link, which has to go again if it's lost.
+    pub fn made(&mut self, link: Option<&Path>) { self.add(FILE, link); }
+    /// Shares its data with the original, which is there already. That's enough for a copy, but the disk may forget the new
+    /// name and still remember that the old one was removed: btrfs does when someone syncs only the old one's folder.
+    pub fn cloned(&mut self, f: &File, to: &Path, n: u64) -> io::Result<()> {
+        self.cloned = true;
+        if self.moves && self.each { let r = sync(f); self.target(r)?; }
+        if self.moves { self.add(FILE, Some(to)); }
+        self.count(n);
+        Ok(())
+    }
+    /// Whether the numbers of files on `m`'s file system can't be told by: FAT and what programs serve give them out anew, SMB may.
+    pub fn loose(&mut self, m: &fs::Metadata, p: &Path) -> bool {
+        *self.loose.entry(m.dev()).or_insert_with(|| rustix::fs::statfs(if m.is_symlink() { p.parent().unwrap_or(p) } else { p }).is_ok_and(|s| [0x6573_5546, 0x4d44, 0x2011_bab0, 0xff53_4d42, 0xfe53_4d42, 0x517b].contains(&(s.f_type as u32))))
+    }
+    pub fn moves(&self) -> bool { self.moves }
+    /// How big something is that takes long enough to end what came before it first.
+    pub fn long(&self) -> u64 { self.room * 4 }
+    /// Nothing more can be brought here.
+    pub fn over(&self) -> bool { self.lost || self.full }
+
+    /// Looks at what the disk said to something new on it. A bad name or a file too big for it is only that one's trouble.
+    pub fn target<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
+        const OWN: [i32; 14] = [libc::EEXIST, libc::ENOENT, libc::EINVAL, libc::EACCES, libc::EPERM, libc::ENAMETOOLONG, libc::EFBIG, libc::EILSEQ, libc::ENOTDIR, libc::ELOOP, libc::EOPNOTSUPP, libc::EMFILE, libc::ENFILE, libc::EMLINK];
+        r.map_err(|e| {
+            match e.raw_os_error() {
+                Some(libc::ENOSPC | libc::EDQUOT) => self.full = true,
+                Some(n) if OWN.contains(&n) => {}
+                _ if e.kind() == io::ErrorKind::Interrupted => {}
+                _ => self.lose(),
+            }
+            e
+        })
+    }
 
     /// Fills the new file `to`, and counts what's on the disk of it. `last` sets what else there is to a file.
     pub fn write(&mut self, src: &mut File, dst: File, to: &Path, len: u64, last: impl FnOnce(&File)) -> io::Result<()> {
         self.buf.resize(MB as usize, 0);
         // Written, on its way, and there.
         let (mut at, mut sent, mut sure) = (0, 0, 0);
-        std::thread::scope(|s| -> io::Result<()> {
+        let mut unread = false;
+        let r = std::thread::scope(|s| -> io::Result<()> {
             let mut other: Option<(mpsc::Sender<u64>, Receiver<io::Result<(u64, f64)>>)> = None;
             loop {
                 self.p.check()?;
-                let n = match src.read(&mut self.buf) { Ok(n) => n, Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, Err(e) => return Err(e) };
+                let n = match src.read(&mut self.buf) { Ok(n) => n, Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, Err(e) => { unread = true; return Err(e); } };
                 if n == 0 { break; }
                 (&dst).write_all(&self.buf[..n])?;
                 at += n as u64;
@@ -194,27 +258,29 @@ impl<'a> Disk<'a> {
             }
             if let Some((tx, rx)) = other { drop(tx); for r in rx { let (n, _) = r?; sure += n; self.count(n); } }
             self.p.check()
-        })?;
+        });
+        if unread { return r; }
+        self.target(r)?;
         last(&dst);
         let rest = at - sure;
         if self.each {
-            sync(&dst)?;
-            // Some only send it now.
-            close(dst)?;
-            if self.fuse && to.symlink_metadata()?.len() < at { return Err(io::Error::other("没有完整写入")); }
+            // Some only send it when it's closed.
+            let r = sync(&dst).and_then(|()| close(dst)).and_then(|()| if self.fuse && to.symlink_metadata()?.len() < at { Err(io::Error::other("没有完整写入")) } else { Ok(()) });
+            self.target(r)?;
             self.count(rest);
             return Ok(());
         }
-        if sure > 0 { sync(&dst)?; self.count(rest); } else { self.now.bytes += at; self.now.cost += at; }
-        self.now.cost += FILE;
-        self.now.made.push(to.to_owned());
+        if sure > 0 { let r = sync(&dst); self.target(r)?; self.count(rest); } else { self.now.bytes += at; self.now.cost += at; }
+        self.now.filled = true;
+        self.add(FILE, Some(to));
         Ok(())
     }
 
     /// Sends off what's saved up once that's enough, after the last batch is there.
     pub fn step(&mut self) -> io::Result<()> {
+        let late = self.before.is_none() && self.now.since.is_some_and(|t| t.elapsed() >= WHILE);
         if let Some((_, rx, _)) = &self.before { match rx.try_recv() { Err(TryRecvError::Empty) => {} r => self.arrived(r.unwrap_or_else(|_| Err(io::Error::other("无法确认已写入磁盘"))))? } }
-        if self.each || self.now.cost >= self.limit || self.now.bytes >= (self.there / 6).clamp(ROOM.0, ROOM.1) { self.send()?; }
+        if self.each || late || self.now.cost >= self.limit || self.now.bytes >= (self.there / 6).clamp(ROOM.0, ROOM.1) { self.send()?; }
         Ok(())
     }
     /// Makes sure everything so far is on the disk. The files that aren't get removed.
@@ -225,20 +291,21 @@ impl<'a> Disk<'a> {
         let b = std::mem::take(&mut self.now);
         self.sent += 1;
         // Folders and links beside files that share their data are as safe as those.
-        if self.each || b.cost == 0 || self.cloned && b.made.is_empty() { self.safe += 1; return Ok(()); }
+        if self.each || b.cost == 0 || !self.moves && self.cloned && !b.filled { self.safe += 1; return Ok(()); }
         match self.top.as_ref().map(|f| ask(f, whole)) {
             Some(Ok(rx)) => { self.before = Some((b, rx, Instant::now())); Ok(()) }
-            r => { self.now = b; self.lose(r.and_then(Result::err).unwrap_or(io::ErrorKind::NotFound.into())) }
+            r => { self.now = b; self.lose(); Err(r.and_then(Result::err).unwrap_or(io::ErrorKind::NotFound.into())) }
         }
     }
     fn wait(&mut self) -> io::Result<()> {
         let Some((_, rx, _)) = &self.before else { return Ok(()) };
-        let r = hear(rx, self.p, &mut self.until);
+        // Nothing at all is moved yet where it's all done at the end, which is worth a moment.
+        let r = hear(rx, self.p, &mut self.until, if self.moves && self.frail { 5000 } else { 500 });
         self.arrived(r)
     }
     fn arrived(&mut self, r: io::Result<()>) -> io::Result<()> {
         let Some((b, _, t)) = self.before.take() else { return Ok(()) };
-        if let Err(e) = r { self.now.made.extend(b.made); return self.lose(e); }
+        if let Err(e) = r { self.now.made.extend(b.made); self.lose(); return Err(e); }
         self.count(b.bytes);
         self.safe += 1;
         let fits = b.cost as f64 * 0.5 / t.elapsed().as_secs_f64().max(1e-6);
@@ -246,13 +313,11 @@ impl<'a> Disk<'a> {
         self.limit = fits.clamp(ROOM.0 as f64, (self.there / 3).clamp(ROOM.0, 512 * MB) as f64) as u64;
         Ok(())
     }
-    fn lose(&mut self, e: io::Error) -> io::Result<()> {
-        for f in std::mem::take(&mut self.now).made { fs::remove_file(f).ok(); }
+    /// What isn't known to be there goes, and nothing after it is believed.
+    fn lose(&mut self) {
         self.lost = true;
-        Err(e)
+        for b in self.before.take().map(|b| b.0).into_iter().chain([std::mem::take(&mut self.now)]) { for f in b.made { fs::remove_file(f).ok(); } }
     }
-    /// Goes on after a loss, once those it hit are dealt with.
-    pub fn go_on(&mut self) { (self.safe, self.lost) = (self.sent, false); }
 }
 
 /// Sends a growing file to the disk piece by piece, and says for each when it's there and how many bytes a second that made.

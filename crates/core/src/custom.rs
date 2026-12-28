@@ -36,6 +36,7 @@ pub fn save(v: &[Action]) -> std::io::Result<()> {
     // Whole or not at all.
     let part = f.with_extension("part");
     std::fs::write(&part, write(v))?;
+    std::fs::File::open(&part)?.sync_all()?;
     std::fs::rename(part, f)
 }
 

@@ -94,24 +94,33 @@ fn quit() -> i32 {
 }
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+static ENDED: AtomicBool = AtomicBool::new(false);
 static WAKER: OnceLock<Waker> = OnceLock::new();
 
-/// From now on `bowu -q` can close this window.
-pub fn listen(w: Waker) {
-    extern "C" fn asked(_: libc::c_int) {
+/// From now on `bowu -q` can close this window, unless it's one to choose in. What's told to end tidies up first.
+pub fn listen(w: Waker, chooser: bool) {
+    extern "C" fn asked(n: libc::c_int) {
         // SAFETY: only an atomic and `write`, and errno is as it was.
-        unsafe { let e = *libc::__errno_location(); ASKED.store(true, Ordering::Relaxed); if let Some(w) = WAKER.get() { w.wake(); } *libc::__errno_location() = e; }
+        unsafe { let e = *libc::__errno_location(); if n == libc::SIGUSR1 { &ASKED } else { &ENDED }.store(true, Ordering::Relaxed); if let Some(w) = WAKER.get() { w.wake(); } *libc::__errno_location() = e; }
     }
     WAKER.set(w).ok();
     // SAFETY: an empty mask is all zeroes.
     unsafe {
         let mut a: libc::sigaction = std::mem::zeroed();
         (a.sa_sigaction, a.sa_flags) = (asked as *const () as usize, libc::SA_RESTART);
-        libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut());
+        if !chooser { libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut()); }
+        for n in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            // `nohup` and the like stay as they are, and a second Ctrl+C doesn't wait.
+            a.sa_flags = libc::SA_RESTART | if n == libc::SIGINT { libc::SA_RESETHAND } else { 0 };
+            if libc::sigaction(n, std::ptr::null(), &mut old) == 0 && old.sa_sigaction != libc::SIG_IGN { libc::sigaction(n, &a, std::ptr::null_mut()); }
+        }
     }
 }
 /// Whether `bowu -q` was run since the last time.
 pub fn asked() -> bool { ASKED.swap(false, Ordering::Relaxed) }
+/// Whether the system or a terminal wants the program to end.
+pub fn ended() -> bool { ENDED.load(Ordering::Relaxed) }
 
 #[cfg(test)]
 mod tests {
