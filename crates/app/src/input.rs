@@ -204,7 +204,7 @@ impl App {
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
             Act::Place(p) => self.open_place(&p.target, Goes::Here),
-            Act::Eject(p) => self.eject(&p, p.drive.is_some()),
+            Act::Eject(p) => self.eject(&p, false),
             Act::Tab(i) => self.switch(i), Act::CloseTab(i) => self.close_tab(i, w),
             Act::Jobs => self.jobs_open = !self.jobs_open,
             Act::CancelJob(id) => self.cancel_job(id),
