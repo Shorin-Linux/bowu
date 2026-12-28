@@ -642,10 +642,12 @@ pub fn menu(s: &App, m: &Menu, top: bool, h: f32) -> El {
     let key = if top { "menu" } else { "sub" };
     let mut v = col().key(key).padding(MENU_PAD).radius(radius).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing);
     if height(items) > h { v = v.scroll(s.ui.scrolls.get(key).copied().unwrap_or(0.0)); }
+    // Without any icon there's no room kept for them, but a list to tick mustn't move when nothing in it is.
+    let icons = items.iter().any(|i| match i { Item::Do { icon, cmd, .. } => !icon.is_empty() || matches!(cmd, menu::Cmd::Show(_) | menu::Cmd::Filter(_) | menu::Cmd::Option(..)), Item::Sub { icon, .. } => !icon.is_empty(), Item::Line => false });
     v.children(items.iter().enumerate().map(|(i, it)| {
         let base = |label: &str, icon: &str, on: bool| {
             let t = if on { l.text } else { a(l.text, 0.4) };
-            let e = row().key(format!("item-{top}-{i}")).label(label).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(inner(radius)).child(glyph(s, icon, 16.0, t)).child(text(label, l.size, t).grow(1.0).cut(Cut::End));
+            let e = row().key(format!("item-{top}-{i}")).label(label).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(inner(radius)).children(icons.then(|| glyph(s, icon, 16.0, t))).child(text(label, l.size, t).grow(1.0).cut(Cut::End));
             if on { e.hover(a(l.text, 0.1)).press(a(l.accent, 0.35)).on_press(Act::Item(top, i)) } else { e.on_press(Act::Nothing) }
         };
         match it {

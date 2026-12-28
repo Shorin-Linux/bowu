@@ -39,7 +39,7 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
         m.push(match t {
             Tool::Gif => sub(actions::GIFS.iter().enumerate().map(|(i, g)| item(&format!("{}（{} 宽，{} 帧）", g.0, g.1, g.2), icon, "", Cmd::Gif(i))).collect()),
             Tool::Compress => sub(actions::LEVELS.iter().map(|(l, q)| item(l, icon, "", Cmd::Compress(*q))).collect()),
-            Tool::Upscale => sub(actions::SCALES.iter().enumerate().map(|(i, x)| item(x.0, icon, "", Cmd::Upscale(i))).collect()),
+            Tool::Upscale => sub(actions::SCALES.iter().enumerate().map(|(i, x)| item(x.0, "", "", Cmd::Upscale(i))).collect()),
             _ => item(label, icon, "", Cmd::Tool(t)),
         });
     }
