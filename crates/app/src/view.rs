@@ -322,12 +322,12 @@ fn status(s: &App, l: &Look, w: f32) -> El {
         .child(text(says, l.small, l.text)).children((w >= 240.0).then(|| bar(l, f.unwrap_or(0.0), if w < 320.0 { 40.0 } else { 90.0 }))).child(glyph(s, if open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
 }
 
-/// How far a job is, or how far it is with comparing at its end, once that's known.
+/// How far a job is, once that's known. Comparing at its end is told apart, so that it never goes back.
 fn done(j: &Job) -> Option<f32> {
-    let of = |a: &std::sync::atomic::AtomicU64, b: &std::sync::atomic::AtomicU64| { let n = b.load(Relaxed); (n > 0).then(|| (a.load(Relaxed) as f32 / n as f32).min(1.0)) };
     let p = &j.progress;
-    of(&p.looked, &p.to_look).or_else(|| of(&p.done, &p.total).filter(|_| !p.blind.load(Relaxed)))
+    of(&p.done, &p.total).filter(|_| !p.blind.load(Relaxed))
 }
+fn of(a: &std::sync::atomic::AtomicU64, b: &std::sync::atomic::AtomicU64) -> Option<f32> { let n = b.load(Relaxed); (n > 0).then(|| (a.load(Relaxed) as f32 / n as f32).min(1.0)) }
 /// How far all of them are that can tell. Those that count bytes weigh as much as they have to do, the others as much as those do on average.
 fn together(v: &[Job]) -> Option<f32> {
     let known: Vec<(f32, Option<f32>)> = v.iter().filter_map(|j| Some((done(j)?, j.bytes().then(|| j.progress.total.load(Relaxed).max(1) as f32)))).collect();
@@ -341,8 +341,8 @@ fn percent(f: f32) -> String { format!("{}%", ((f * 100.0) as u32).min(99)) }
 fn named(j: &Job) -> String { if j.what.is_empty() { j.label.into() } else { format!("{} {}", j.label, j.what) } }
 /// How far it is, how fast, and how long it still takes, or less of that.
 fn says(j: &Job, less: usize) -> String {
+    if let Some(f) = of(&j.progress.looked, &j.progress.to_look) { return format!("正在核对 {}", percent(f)); }
     let Some(f) = done(j) else { return if j.progress.blind.load(Relaxed) { "正在写入".into() } else { String::new() } };
-    if j.progress.to_look.load(Relaxed) > 0 { return format!("正在核对 {}", percent(f)); }
     let mut v = vec![percent(f)];
     if let Some(p) = &j.pace && let Some((n, _)) = p.speed {
         if less < 1 { v.push(speed(n)); }
@@ -965,7 +965,7 @@ mod tests {
         let j = &s.jobs[1];
         assert_eq!(says(j, 0), "99%");
         j.progress.to_look.store(50, Relaxed); j.progress.looked.store(20, Relaxed);
-        assert_eq!(says(j, 0), "正在核对 40%");
+        assert_eq!((says(j, 0).as_str(), done(j)), ("正在核对 40%", Some(1.0)));
     }
 
     #[test]
