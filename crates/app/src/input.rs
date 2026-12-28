@@ -677,6 +677,7 @@ impl Program for App {
         if self.sort_along() { w.redraw_briefly(); }
         if self.fade() { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
+        self.bare.get_mut().clear();
         let mut tree = view::view(self, p, pw, ph);
         // The icons of what just opened would otherwise pop up in it a moment later.
         let f = &self.ui.fades;
@@ -687,6 +688,13 @@ impl Program for App {
             if self.await_icons(Duration::from_millis(if self.frame == 1 || opened { 40 } else { 250 })) { w.redraw_popups(); }
             tree = view::view(self, p, pw, ph);
         }
+        if std::mem::take(&mut self.turned) && self.turning().is_none() {
+            // Most are ready before anyone could see the ones that stand in for them.
+            self.await_icons(Duration::from_millis(40));
+            self.await_thumbs();
+            tree = view::view(self, p, pw, ph);
+        }
+        self.ask_finer();
         // Asking about devices runs other programs, which would only slow the first frame down.
         if self.frame == 1 { self.setup(); }
         tree.layout(p, k, [0.0, 0.0, pw, ph]);

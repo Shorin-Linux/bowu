@@ -17,7 +17,7 @@ use bowu_core::actions::{self, Tool};
 use bowu_core::{archive, custom, drives, thumbs, watch};
 use bowu_ui::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
-use crate::pictures::{Got, Pictures, Want};
+use crate::pictures::{fit, Got, Pictures, Want};
 
 use crate::choose::Choose;
 use crate::columns::{self, Above, Counts, Visual};
@@ -322,6 +322,16 @@ pub struct App {
     decoders: [Pictures; 3],
     pics: RefCell<HashMap<(PathBuf, u32, bool), Rc<Pic>>>,
     asked: RefCell<HashMap<u32, (PathBuf, u32, bool)>>,
+    /// The largest decoded preview of each file, and ones made from it while the right size is on its way.
+    best: RefCell<HashMap<PathBuf, std::rc::Weak<Pic>>>,
+    rough: RefCell<HashMap<(PathBuf, u32, bool), (Rc<Pixels>, u64)>>,
+    /// Those to replace a rough one with. They go after pictures that have nothing in their place yet.
+    finer: RefCell<Vec<(PathBuf, u32, bool)>>,
+    pub bare: RefCell<HashSet<u32>>,
+    /// When the size of the files last changed, and whether that was soon after the time before.
+    sized: Cell<Option<(Instant, bool)>>,
+    /// They come in another size with the next frame.
+    pub turned: bool,
     pub frame: u64,
     thumbs: RefCell<HashMap<PathBuf, (Option<std::time::SystemTime>, Thumb)>>,
     thumb_queue: Arc<ThumbQueue>,
@@ -375,7 +385,43 @@ impl Thumbs {
 enum Thumb { Wait, None, File(PathBuf) }
 
 /// A decoded picture, and the last frame it was in. None while it's on its way or can't be had.
-struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool }
+struct Pic { pixels: RefCell<Option<Rc<Pixels>>>, used: Cell<u64>, icon: bool, /** The size of what's in the file, where that's known. */ full: Cell<(u32, u32)> }
+
+/// A picture in another size, with the edges it would have if it had been decoded for `px`. Only for a moment, so it's quick rather than fine.
+fn resized(p: &Pixels, id: u32, full: (u32, u32), px: u32) -> Option<Pixels> {
+    if p.mask || p.apart.is_some() || p.w == 0 || p.h == 0 { return None; }
+    let (w, h) = fit(if full.0 > 0 && full.1 > 0 { full } else { (p.w * 99, p.h * 99) }, px, px);
+    // Where each of its rows or columns comes from: two neighbours when it grows, and everything it covers when it shrinks.
+    let from = |new: u32, old: u32| -> Vec<(usize, usize, u32)> { (0..new).map(|i| {
+        let (a, step) = (i as f32 * old as f32 / new as f32, old as f32 / new as f32);
+        if step > 1.0 { let n = (a + step).min(old as f32) as usize; return (a as usize, n.max(a as usize + 1) - 1, 256); }
+        let c = (a + step / 2.0 - 0.5).clamp(0.0, old as f32 - 1.0);
+        (c as usize, (c as usize + 1).min(old as usize - 1), (c.fract() * 256.0) as u32)
+    }).collect() };
+    let (xs, ys) = (from(w, p.w), from(h, p.h));
+    // Two bytes of a pixel at once, with room above each.
+    const TWO: u32 = 0xff00ff;
+    let at = |row: &[u8], x: usize| row.get(x * 4..x * 4 + 4).map_or(0, |b| u32::from_le_bytes(b.try_into().unwrap()));
+    let mix = |a: u32, b: u32, f: u32| {
+        let part = |a: u32, b: u32| (a & TWO) * (256 - f) + (b & TWO) * f >> 8 & TWO;
+        part(a, b) | part(a >> 8, b >> 8) << 8
+    };
+    let shrinks = w < p.w || h < p.h;
+    let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+    for &(y0, y1, fy) in &ys {
+        // A few of them are enough where there are many.
+        let rows: Vec<&[u8]> = if shrinks { (y0..=y1).step_by((y1 - y0) / 4 + 1).map(|y| p.row(y)).collect() } else { vec![p.row(y0), p.row(y1)] };
+        for &(x0, x1, fx) in &xs {
+            let v = if shrinks {
+                let (mut a, mut b, mut n) = (0, 0, 0);
+                for r in &rows { for x in (x0..=x1).step_by((x1 - x0) / 4 + 1) { let v = at(r, x); a += v & TWO; b += v >> 8 & TWO; n += 1; } }
+                (a & 0xffff) / n | (a >> 16) / n << 16 | (b & 0xffff) / n << 8 | (b >> 16) / n << 24
+            } else { mix(mix(at(rows[0], x0), at(rows[0], x1), fx), mix(at(rows[1], x0), at(rows[1], x1), fx), fy) };
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    Some(Pixels { id, w, h, mask: false, data: out.into(), apart: None })
+}
 
 /// Where something from the command line leads.
 #[derive(Debug, PartialEq)]
@@ -418,7 +464,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
+            best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch,
@@ -1552,8 +1598,16 @@ impl App {
 
     // View settings
 
-    pub fn zoom(&mut self, by: isize) { self.prefs.zoom = self.prefs.zoom.saturating_add_signed(by).min(ZOOM.len() - 1); self.prefs.save(); }
+    pub fn zoom(&mut self, by: isize) { self.prefs.zoom = self.prefs.zoom.saturating_add_signed(by).min(ZOOM.len() - 1); self.prefs.save(); self.turn(); }
     pub fn set_prefs(&mut self, f: impl FnOnce(&mut Prefs)) { f(&mut self.prefs); self.prefs.save(); self.arrange_all(); }
+    /// The files are about to be shown in another size.
+    pub fn turn(&mut self) {
+        let now = Instant::now();
+        self.sized.set(Some((now, self.sized.get().is_some_and(|s| now - s.0 < Duration::from_millis(250)))));
+        self.turned = true;
+    }
+    /// When the size may be asked for, if one follows another right now and only the last will be needed.
+    pub fn turning(&self) -> Option<Instant> { self.sized.get().filter(|s| s.1).map(|s| s.0 + Duration::from_millis(120)).filter(|t| *t > Instant::now()) }
     /// Shows or hides the preview beside the files, where there can be one.
     pub fn toggle_preview(&mut self) {
         if self.prefs.view == View::Columns { return; }
@@ -1575,16 +1629,26 @@ impl App {
         self.ask_pic(key, !icon as usize);
         None
     }
-    fn ask_pic(&self, key: (PathBuf, u32, bool), who: usize) {
+    fn ask_pic(&self, key: (PathBuf, u32, bool), who: usize) -> u32 {
         let id = self.ui.next_id();
         self.decoders[who].ask(Want { id, file: key.0.clone(), px: key.1, high: key.1, mask: key.2, stop: None });
         self.asked.borrow_mut().insert(id, key.clone());
-        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon: who == 0 }));
+        self.pics.borrow_mut().insert(key, Rc::new(Pic { pixels: RefCell::default(), used: Cell::new(self.frame), icon: who == 0, full: Cell::default() }));
+        id
     }
     /// Forgets pictures that aren't on screen, once they take this much.
     pub fn trim_pictures(&self, most: usize) {
+        self.rough.borrow_mut().retain(|_, p| p.1 == self.frame);
         let mut v = self.pics.borrow_mut();
-        if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none()); v.shrink_to_fit(); self.quick.borrow_mut().clear(); }
+        if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most {
+            v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none());
+            v.shrink_to_fit();
+            self.quick.borrow_mut().clear();
+            // Where the largest is gone, a smaller one may still be there.
+            let mut best = HashMap::new();
+            for (k, p) in v.iter().filter(|(_, p)| !p.icon && p.pixels.borrow().is_some()) { let b = best.entry(&k.0).or_insert((k.1, p)); if b.0 < k.1 { *b = (k.1, p); } }
+            *self.best.borrow_mut() = best.into_iter().map(|(f, b)| (f.clone(), Rc::downgrade(b.1))).collect();
+        }
     }
     /// Waits a moment for icons on their way. True if anything came, which may be something else.
     pub fn await_icons(&mut self, most: Duration) -> bool {
@@ -1620,7 +1684,7 @@ impl App {
     /// The largest picture there is of a file so far. Something larger than what's in the folder is made once nothing else is.
     pub fn best_thumb(&self, e: &Entry) -> Option<Rc<Pixels>> {
         const LARGE: f32 = 256.0;
-        if let Some(p) = self.thumb(e, LARGE / self.scale.get(), Turn::Later) { return Some(p); }
+        if let Some(p) = self.thumb_now(e, LARGE / self.scale.get(), Turn::Later, false) { return Some(p); }
         let known = self.thumbs.borrow();
         let Some((_, Thumb::File(f))) = known.get(&e.path) else { return None };
         self.pics.borrow().iter().filter(|(k, _)| k.0 == *f).filter_map(|(_, p)| { let q = p.pixels.borrow().clone()?; p.used.set(self.frame); Some(q) }).max_by_key(|p| p.w.max(p.h))
@@ -1642,7 +1706,9 @@ impl App {
     }
 
     /// A preview once there is one. Asking starts making it.
-    pub fn thumb(&self, e: &Entry, size: f32, ask: Turn) -> Option<Rc<Pixels>> {
+    pub fn thumb(&self, e: &Entry, size: f32, ask: Turn) -> Option<Rc<Pixels>> { self.thumb_now(e, size, ask, true) }
+    /// `rough` is whether one of another size does until the right one is there.
+    fn thumb_now(&self, e: &Entry, size: f32, ask: Turn, rough: bool) -> Option<Rc<Pixels>> {
         // Every byte of a remote file comes over the wire.
         let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
@@ -1650,11 +1716,17 @@ impl App {
         match self.thumbs.borrow().get(&e.path) {
             Some((m, t)) if *m == e.modified || self.busy(e) => {
                 let (Thumb::File(f), px) = (t, (size * self.scale.get()).round() as u32) else { return None };
-                if ask == Turn::Now { return self.pic(f.clone(), px, false, false); }
                 let key = (f.clone(), px, false);
-                if let Some(p) = self.pics.borrow().get(&key) { p.used.set(self.frame); return p.pixels.borrow().clone(); }
+                let there = self.pics.borrow().get(&key).map(|p| { p.used.set(self.frame); p.pixels.borrow().clone() });
+                if let Some(p) = there { return p.or_else(|| rough.then(|| self.roughly(&key)).flatten()); }
+                let rough = rough.then(|| self.roughly(&key)).flatten();
+                if rough.is_some() && let Some(t) = self.turning() { self.settle.set(Some(self.settle.get().map_or(t, |o| o.min(t)))); return rough; }
+                if ask == Turn::Now {
+                    if rough.is_some() { self.finer.borrow_mut().push(key); } else { let id = self.ask_pic(key, 1); self.bare.borrow_mut().insert(id); }
+                    return rough;
+                }
                 if ask == Turn::Later && self.rests() && (key.0 != e.path || !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
-                return None;
+                return rough;
             }
             _ => {}
         }
@@ -1667,6 +1739,34 @@ impl App {
         // Two at a time leave the rest of the machine alone.
         if work.busy < 2 { work.busy += 1; self.make_thumbs(false); }
         None
+    }
+
+    /// A preview made from one of another size.
+    fn roughly(&self, key: &(PathBuf, u32, bool)) -> Option<Rc<Pixels>> {
+        let best = self.best.borrow();
+        let from = best.get(&key.0)?.upgrade()?;
+        from.used.set(self.frame);
+        if let Some((p, used)) = self.rough.borrow_mut().get_mut(key) { *used = self.frame; return Some(p.clone()); }
+        let p = Rc::new(resized(from.pixels.borrow().as_ref()?, self.ui.next_id(), from.full.get(), key.1)?);
+        self.rough.borrow_mut().insert(key.clone(), (p.clone(), self.frame));
+        Some(p)
+    }
+    /// Asks for what's to replace the rough ones, once the frame has asked for everything else.
+    pub fn ask_finer(&self) {
+        for k in self.finer.take() { if !self.pics.borrow().contains_key(&k) { self.ask_pic(k, 1); } }
+    }
+    /// Waits a moment for previews on their way, and longer for those that would show as an icon although they've been made.
+    pub fn await_thumbs(&mut self) {
+        let start = Instant::now();
+        let bare = self.bare.take();
+        self.ask_finer();
+        loop {
+            let (all, some) = { let (asked, pics) = (self.asked.borrow(), self.pics.borrow()); (asked.values().any(|k| pics.get(k).is_some_and(|p| !p.icon)), asked.keys().any(|k| bare.contains(k))) };
+            if !all { return; }
+            let end = start + Duration::from_millis(if some { 250 } else { 40 });
+            let Ok(m) = self.rx.recv_timeout(end.saturating_duration_since(Instant::now())) else { return };
+            self.handle(m);
+        }
     }
 
     /// A thread that makes previews until there's nothing left to do.
@@ -1897,14 +1997,23 @@ impl App {
             Msg::Free(n, st) => if let Some(Dialog::Properties { free, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *free = n.map(Some); },
             Msg::Thumb(p, m, t) => {
                 self.thumb_queue.lock().unwrap().doing.remove(&p);
-                if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); }
+                if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); self.rough.borrow_mut().retain(|k, _| k.0 != *f); self.best.borrow_mut().remove(f); }
                 self.thumbs.borrow_mut().insert(p, (m, t.map_or(Thumb::None, Thumb::File)));
             }
             Msg::Preview(at, serial, e, l) => self.looked(at, serial, e, l),
             Msg::Live(serial, m) => self.heard(serial, m),
             Msg::Pixels(g) => {
                 let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
-                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() { *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None })); }
+                if let Some(p) = self.pics.borrow().get(&k) && !g.data.is_empty() {
+                    p.full.set(g.full);
+                    *p.pixels.borrow_mut() = Some(Rc::new(Pixels { id: g.id, w: g.w, h: g.h, mask: g.mask, data: g.data.into(), apart: None }));
+                    self.rough.borrow_mut().remove(&k);
+                    if !p.icon {
+                        let mut best = self.best.borrow_mut();
+                        let more = best.get(&k.0).and_then(|b| b.upgrade()).is_none_or(|b| b.pixels.borrow().as_ref().is_none_or(|b| b.w <= g.w));
+                        if more { best.insert(k.0.clone(), Rc::downgrade(p)); }
+                    }
+                }
                 self.decode_later();
             }
         }
@@ -2235,6 +2344,48 @@ pub mod tests {
         s.thumb(&v[1], 40.0, Turn::Later);
         for (e, f) in [(&v[0], d.join("made.png")), (&v[2], v[2].path.clone())] { s.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::File(f))); s.thumb(e, 40.0, Turn::Later); }
         assert_eq!(*s.wishes.borrow(), (vec![], vec![(d.join("made.png"), 40)]));
+    }
+
+    #[test]
+    fn a_preview_stays_in_every_size() {
+        let of = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| Pixels { id: 1, w, h, mask: false, data: (0..h).flat_map(|y| (0..w).map(move |x| (x, y))).flat_map(|(x, y)| f(x, y)).collect::<Vec<u8>>().into(), apart: None };
+        let halves = of(20, 15, &|x, _| if x < 10 { [200, 0, 0, 200] } else { [0, 100, 0, 255] });
+        for (full, px, size) in [((1600, 1200), 64, (64, 48)), ((1600, 1200), 7, (7, 5)), ((40, 30), 64, (40, 30)), ((0, 0), 64, (64, 48))] {
+            let p = resized(&halves, 2, full, px).unwrap();
+            assert_eq!(((p.w, p.h), p.data.len() as u32), (size, size.0 * size.1 * 4));
+            assert_eq!((&p.data[..4], &p.data[p.data.len() - 4..]), (&[200, 0, 0, 200][..], &[0, 100, 0, 255][..]));
+        }
+        assert!(resized(&of(3, 2, &|_, _| [9; 4]), 2, (3000, 1), 64).is_some_and(|p| (p.w, p.h) == (64, 1)));
+
+        let (mut s, d) = app("sizes", "one.png two.png");
+        let v: Vec<Entry> = s.tab().entries.clone();
+        for e in &v { s.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::File(e.path.clone()))); }
+        let come = |s: &mut App, e: &Entry, w: u32| {
+            let k = (e.path.clone(), w, false);
+            let id = s.asked.borrow().iter().find(|a| *a.1 == k).map(|a| *a.0).unwrap();
+            s.handle(Msg::Pixels(Got { id, w, h: w / 2, mask: false, full: (800, 400), data: vec![255; (w * w / 2 * 4) as usize] }));
+        };
+        let size = |s: &App, w: f32| s.thumb(&v[0], w, Turn::Now).map(|p| (p.w, p.h));
+        assert!(size(&s, 20.0).is_none() && s.bare.borrow().len() == 1);
+        come(&mut s, &v[0], 20);
+        // Another size is made from it, and the right one takes its place.
+        assert_eq!(size(&s, 64.0), Some((64, 32)));
+        s.ask_finer();
+        let rough = s.thumb(&v[0], 64.0, Turn::Now).unwrap().id;
+        come(&mut s, &v[0], 64);
+        assert!(s.thumb(&v[0], 64.0, Turn::Now).is_some_and(|p| p.id != rough) && s.rough.borrow().is_empty() && s.bare.borrow().len() == 1);
+        // The largest is dropped, but there's a smaller one.
+        s.frame += 1;
+        size(&s, 20.0);
+        s.trim_pictures(0);
+        assert_eq!((s.pics.borrow().len(), size(&s, 48.0)), (1, Some((48, 24))));
+        // Several steps in a row ask for the last one only.
+        (s.turn(), s.turn());
+        assert_eq!(size(&s, 96.0), Some((96, 48)));
+        assert!(!s.finer.borrow().iter().any(|k| k.1 == 96) && s.settle.get().is_some());
+        // One that's written anew has nothing to do with the old one.
+        s.handle(Msg::Thumb(v[0].path.clone(), v[0].modified, Some(d.join("one.png"))));
+        assert!(s.best.borrow().is_empty() && s.rough.borrow().is_empty());
     }
 
     #[test]

@@ -217,6 +217,7 @@ impl App {
         }
         self.stepped += 1;
         self.set_prefs(|p| p.view = v);
+        self.turn();
         if v != View::Columns { self.kept = vec![]; }
         if old != v && (v == View::Columns || old == View::Columns) { self.want_row = self.tab().cursor_row(); }
     }
