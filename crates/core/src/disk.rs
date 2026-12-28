@@ -3,6 +3,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
+use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::MetadataExt;
@@ -22,6 +23,9 @@ const FILE: u64 = 64 << 10;
 const LARGE: u64 = 256 * MB;
 /// As if this much had been written.
 const ALL: u64 = 2048 * MB;
+const FUSE: u32 = 0x6573_5546;
+/// NFS, SMB in its three kinds, Plan 9, Ceph, AFS and Coda.
+const NET: [u32; 8] = [0x6969, 0xff53_4d42, 0xfe53_4d42, 0x517b, 0x0102_1997, 0x00c3_6400, 0x5346_414f, 0x7375_7245];
 /// These get over a power cut, whatever they were doing.
 const SOUND: [&str; 12] = ["ext3", "ext4", "btrfs", "xfs", "f2fs", "jfs", "bcachefs", "zfs", "nilfs2", "overlay", "tmpfs", "ramfs"];
 /// Nothing waits longer than this to be sent.
@@ -65,8 +69,12 @@ pub(crate) struct Disk<'a> {
     pub full: bool,
     /// Files that lost one of their names here, which changes the others' times.
     pub cut: HashSet<(u64, u64)>,
-    /// Which file systems number their files anew whenever they like.
-    loose: HashMap<u64, bool>,
+    /// Which file systems number their files anew whenever they like, and which have another computer's or program's clock.
+    ways: HashMap<u64, (bool, bool)>,
+    /// How many originals are kept open.
+    pub open: usize,
+    /// Sums up what's read of the original.
+    pub sum: Option<DefaultHasher>,
     until: Option<Instant>,
     buf: Vec<u8>,
 }
@@ -178,16 +186,15 @@ impl<'a> Disk<'a> {
     fn with(dir: &Path, p: &'a Progress, counts: bool) -> Self {
         let top = File::open(dir).ok();
         let magic = top.as_ref().and_then(|f| rustix::fs::fstatfs(f).ok()).map_or(0, |s| s.f_type as u32);
-        let fuse = magic == 0x6573_5546;
-        // NFS, SMB in its three kinds, Plan 9, Ceph, AFS and Coda.
-        let mut each = top.is_none() || fuse || [0x6969, 0xff53_4d42, 0xfe53_4d42, 0x517b, 0x0102_1997, 0x00c3_6400, 0x5346_414f, 0x7375_7245].contains(&magic);
+        let fuse = magic == FUSE;
+        let mut each = top.is_none() || fuse || NET.contains(&magic);
         let (kind, source) = top.as_ref().and_then(mounted).unwrap_or_default();
         // On a disk of its own, which the kernel knows.
         if kind == "fuseblk" { each = false; }
         let (dark, quick) = (blind(&kind, dir), !each && quick(&source) && !(cfg!(test) && dir.to_string_lossy().contains("breaks-")));
         let frail = !each && !SOUND.contains(&kind.as_str());
         if counts { p.blind.store(dark, Relaxed); }
-        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), loose: HashMap::new(), until: None, buf: vec![] }
+        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, until: None, buf: vec![] }
     }
 
     pub fn check(&self) -> io::Result<()> { self.p.check() }
@@ -209,9 +216,13 @@ impl<'a> Disk<'a> {
         self.count(n);
         Ok(())
     }
-    /// Whether the numbers of files on `m`'s file system can't be told by: FAT and what programs serve give them out anew, SMB may.
-    pub fn loose(&mut self, m: &fs::Metadata, p: &Path) -> bool {
-        *self.loose.entry(m.dev()).or_insert_with(|| rustix::fs::statfs(if m.is_symlink() { p.parent().unwrap_or(p) } else { p }).is_ok_and(|s| [0x6573_5546, 0x4d44, 0x2011_bab0, 0xff53_4d42, 0xfe53_4d42, 0x517b].contains(&(s.f_type as u32))))
+    /// Whether the numbers of files on `m`'s file system can't be told by, unless they're open: FAT and what programs serve
+    /// give them out anew, SMB may. And whether it's served from elsewhere, with a clock of its own.
+    pub fn ways(&mut self, m: &fs::Metadata, p: &Path) -> (bool, bool) {
+        *self.ways.entry(m.dev()).or_insert_with(|| {
+            let kind = rustix::fs::statfs(if m.is_symlink() { p.parent().unwrap_or(p) } else { p }).map_or(0, |s| s.f_type as u32);
+            ([FUSE, 0x4d44, 0x2011_bab0, 0xff53_4d42, 0xfe53_4d42, 0x517b].contains(&kind), kind == 0 || kind == FUSE || NET.contains(&kind))
+        })
     }
     pub fn moves(&self) -> bool { self.moves }
     /// How big something is that takes long enough to end what came before it first.
@@ -221,6 +232,9 @@ impl<'a> Disk<'a> {
 
     /// Makes sure of what was only renamed so far.
     pub fn renamed(&mut self) -> io::Result<()> { self.now.filled = true; self.add(FILE, None); self.flush() }
+
+    /// Whether the disk still takes anything. Not known is no failure.
+    pub fn works(&self) -> bool { self.top.as_ref().is_none_or(|f| self.each || ask(f, whole).and_then(|rx| hear(&rx, self.p, &mut None, 5000)).map_or_else(|e| e.kind() == io::ErrorKind::Interrupted, |()| true)) }
 
     /// Looks at what the disk said to something new on it. A bad name or a file too big for it is only that one's trouble,
     /// and where every file is asked for on its own so is anything else, unless the whole place is gone.
@@ -251,6 +265,7 @@ impl<'a> Disk<'a> {
                 self.p.check()?;
                 let n = match src.read(&mut self.buf) { Ok(n) => n, Err(e) if e.kind() == io::ErrorKind::Interrupted => continue, Err(e) => { unread = true; return Err(e); } };
                 if n == 0 { break; }
+                if let Some(h) = &mut self.sum { h.write(&self.buf[..n]); }
                 (&dst).write_all(&self.buf[..n])?;
                 at += n as u64;
                 if at - sent < (self.room / 4).max(MB) { continue; }

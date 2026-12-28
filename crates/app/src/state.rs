@@ -1892,10 +1892,7 @@ impl App {
         self.jobs.retain(|j| j.id != id);
         if self.jobs.len() < 2 { self.jobs_open = false; }
         if !errors.is_empty() {
-            let more = errors.len().saturating_sub(8);
-            let mut s = errors.into_iter().take(8).collect::<Vec<_>>().join("\n");
-            if more > 0 { s.push_str(&format!("\n还有 {more} 个错误")); }
-            self.fail("部分文件处理失败", s);
+            self.fail("部分文件处理失败", brief(errors));
         }
     }
 
@@ -2092,6 +2089,21 @@ pub fn answers(d: &Dialog) -> Vec<Act> {
         _ => vec![],
     }
 }
+/// Errors in a few lines. Those that say the same of many files become one.
+fn brief(errors: Vec<String>) -> String {
+    let mut v: Vec<(String, String, usize)> = vec![];
+    let split = |e: &str| e.rsplit_once('：').map_or((String::new(), e.to_owned()), |(a, b)| (a.to_owned(), b.to_owned()));
+    let mut many: HashMap<String, usize> = HashMap::new();
+    for e in &errors { *many.entry(split(e).1).or_default() += 1; }
+    for (of, what) in errors.iter().map(|e| split(e)) {
+        match v.iter_mut().find(|x| x.1 == what && many[&what] > 3) { Some(x) => x.2 += 1, None => v.push((of, what, 1)) }
+    }
+    let more: usize = v.iter().skip(8).map(|x| x.2).sum();
+    let mut s: Vec<String> = v.into_iter().take(8).map(|(of, what, n)| match (&of[..], n) { ("", _) => what, (_, 1) => format!("{of}：{what}"), _ => format!("{of} 等 {n} 项：{what}") }).collect();
+    if more > 0 { s.push(format!("还有 {more} 个错误")); }
+    s.join("\n")
+}
+
 pub const REPO: &str = "https://github.com/Shorin-Linux/bowu";
 
 pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
@@ -2189,6 +2201,15 @@ pub mod tests {
         let v = run(|i| if i < 40 { 20 * MB } else { 0 }, 2400 * MB, 30);
         assert_eq!(v.last().unwrap(), &(Some(0), None));
         assert_eq!([59.0, 61.0, 3500.0, 3900.0].map(Pace::round), [60, 120, 3540, 3900]);
+    }
+
+    #[test]
+    fn many_errors_are_told_in_a_few_lines() {
+        let all = |v: Vec<String>| brief(v);
+        let same: Vec<String> = ["写入失败：坏了".into(), "已移动 1 项，99 项未移动".into()].into_iter().chain((0..99).map(|i| format!("/a/{i}：权限不足"))).chain(["/b：别的".into()]).collect();
+        assert_eq!(all(same), "写入失败：坏了\n已移动 1 项，99 项未移动\n/a/0 等 99 项：权限不足\n/b：别的");
+        assert_eq!(all((0..3).map(|i| format!("/a/{i}：权限不足")).collect()), "/a/0：权限不足\n/a/1：权限不足\n/a/2：权限不足");
+        assert_eq!(all((0..12).map(|i| format!("/a：{i}")).collect()).lines().last(), Some("还有 4 个错误"));
     }
 
     #[test]
