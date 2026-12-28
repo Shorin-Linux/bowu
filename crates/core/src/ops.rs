@@ -249,6 +249,7 @@ fn copy_data(from: &Path, to: &Path, d: &mut Disk) -> io::Result<Seen> {
         // Small ones are looked at faster than there's anything to gain, and only so many can be open.
         if m.len() >= 1 << 20 && !d.ways(&m, from).1 && d.open < 200 { seen.held = src.try_clone().ok(); d.open += 1; } else { d.sum = Some(DefaultHasher::new()); }
     }
+    d.watch(to.parent());
     // Private until it's complete; the real mode comes last.
     let dst = OpenOptions::new().write(true).create_new(true).mode(0o600).open(to);
     let dst = d.target(dst)?;
@@ -286,6 +287,7 @@ fn copy_tree(from: &Path, to: &Path, d: &mut Disk, copied: &mut Vec<Seen>) -> io
     } else if kind.is_dir() {
         let r = fs::DirBuilder::new().mode(0o700).create(to);
         d.target(r)?;
+        d.watch(Some(to));
         let seen = Seen { made: to.symlink_metadata().ok().map(|n| d.mark(from, to, &n)), ..Seen::new(from, to, &m, d) };
         let mut inside = || {
             for e in fs::read_dir(from)? {
@@ -373,10 +375,10 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, d: &mut Disk, ours: i
     }
     match kind {
         Kind::Link => claim(dir, name, m.is_dir(), |to| std::os::unix::fs::symlink(from, to)).map(|r| Some((r.0, None))),
-        Kind::Copy => copy_new(from, dir, name, &m, d).map(|r| Some((r.0, Some(r.1)))),
+        Kind::Copy => copy_new(from, dir, name, &m, old.is_some(), d).map(|r| Some((r.0, Some(r.1)))),
         Kind::Move => match claim(dir, name, m.is_dir(), |to| rename_new(from, to)) {
             Ok((to, ())) => Ok(Some((to, None))),
-            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_new(from, dir, name, &m, d).map(|r| Some((r.0, Some(r.1)))),
+            Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_new(from, dir, name, &m, old.is_some(), d).map(|r| Some((r.0, Some(r.1)))),
             Err(e) => Err(e),
         },
     }
@@ -433,7 +435,8 @@ fn give_up(copied: &[Seen], d: &mut Disk) {
     }
 }
 
-fn copy_new(from: &Path, dir: &Path, name: &str, m: &fs::Metadata, d: &mut Disk) -> io::Result<(PathBuf, Vec<Seen>)> {
+/// With `instead` of an old one that goes back if this fails.
+fn copy_new(from: &Path, dir: &Path, name: &str, m: &fs::Metadata, instead: bool, d: &mut Disk) -> io::Result<(PathBuf, Vec<Seen>)> {
     for n in 0..10_000 {
         let to = dir.join(numbered(name, n, m.is_dir()));
         if exists(&to) { continue; }
@@ -444,7 +447,9 @@ fn copy_new(from: &Path, dir: &Path, name: &str, m: &fs::Metadata, d: &mut Disk)
             Err(e) => {
                 if e.kind() == io::ErrorKind::Interrupted { give_up(&copied, d); }
                 // What was in them went when the disk was lost.
-                else if d.lost { for c in copied.iter().filter(|c| c.kind.is_dir()) { if let Some(m) = &c.made { m.remove(&mut 0); } } }
+                else if d.lost { for c in copied.iter().filter(|c| c.kind.is_dir()) { if let Some(m) = &c.made { m.remove(&mut Duration::default()); } } }
+                // The old one gets its name again.
+                if instead { for m in copied.iter().filter_map(|c| c.made.as_ref()) { m.gone.set(true); } d.half = copied.last().and_then(|c| c.made.clone()); }
                 return Err(e);
             }
             Ok(()) => return Ok((to, copied)),
@@ -456,20 +461,22 @@ fn copy_new(from: &Path, dir: &Path, name: &str, m: &fs::Metadata, d: &mut Disk)
 /// Copied, but maybe not on the disk yet.
 struct Due { from: PathBuf, to: PathBuf, copied: Vec<Seen>, old: Option<TrashItem>, /** What of it was made last goes to the disk with this one. */ batch: u32, /** When its originals can be told from later ones that were changed at once, by a clock that isn't ours. */ ripe: Option<Instant> }
 
+impl Due { fn half(&self) -> Option<Rc<Made>> { self.copied.last().and_then(|c| c.made.clone()) } }
+
 /// Ends what's known to be on the disk. If the disk failed, the rest is given up: its sources stay. `last` says that nothing more is written.
 fn settle(due: &mut Vec<Due>, disk: &mut Disk, kind: Kind, r: &mut Report, back: &mut Back, last: bool) {
     let wait = kind == Kind::Move && disk.frail;
     if !disk.lost && (wait && !last || due.iter().all(|d| d.batch >= disk.safe)) { return; }
     let (safe, lost) = (disk.safe, disk.lost);
     let (ready, rest): (Vec<_>, Vec<_>) = std::mem::take(due).into_iter().partition(|d| d.batch < safe && !(lost && wait) && (last || lost || d.ripe.is_none_or(|t| t <= Instant::now())));
-    if lost { for d in rest { give_up(&d.copied, disk); back.put(d.old, r); } } else { *due = rest; }
+    if lost { for d in rest { give_up(&d.copied, disk); let half = d.half(); back.put(d.old, half, r); } } else { *due = rest; }
     if kind == Kind::Move { weigh(ready.iter().flat_map(|d| &d.copied), disk); }
     for d in ready {
         let ok = if kind == Kind::Move { remove(&d.copied, disk) } else { Ok(vec![]) };
         disk.open -= d.copied.iter().filter(|c| c.held.is_some()).count();
         match ok {
             // As if it had been cancelled while it was copied.
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => { give_up(&d.copied, disk); back.put(d.old, r); continue; }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => { give_up(&d.copied, disk); let half = d.half(); back.put(d.old, half, r); continue; }
             Ok(v) if v.is_empty() => r.made.push((d.from, d.to)),
             Ok(v) => { back.of += 1; back.kept.extend(v.iter().map(|p| format!("{}：{KEPT}", p.display()))); }
             Err(e) => { back.of += 1; back.kept.push(with_path(e, &d.from).to_string()); }
@@ -482,8 +489,12 @@ fn settle(due: &mut Vec<Due>, disk: &mut Disk, kind: Kind, r: &mut Report, back:
 #[derive(Default)]
 struct Back { put: usize, stuck: usize, /** What's said of originals that stayed, and how many sources that is about. */ kept: Vec<String>, of: usize }
 impl Back {
-    fn put(&mut self, old: Option<TrashItem>, r: &mut Report) {
+    /// If a new folder couldn't go again as a whole, what's left of it makes room.
+    fn put(&mut self, old: Option<TrashItem>, half: Option<Rc<Made>>, r: &mut Report) {
         let Some(i) = old else { return };
+        if let Some(h) = half.filter(|h| h.stands()) && let (Some(d), Some(n)) = (h.path().parent(), h.path().file_name().and_then(|n| n.to_str())) && let Ok((to, ())) = claim(d, n, true, |to| rename_new(h.path(), to)) {
+            self.kept.push(format!("{}：不完整", to.display()));
+        }
         if crate::trash::restore(&i, &Progress::default()).is_ok() { self.put += 1; } else { self.stuck += 1; r.replaced.push(i); }
     }
     /// How many may still be in the trash: a disk that was pulled out still takes everything, but only in memory.
@@ -536,13 +547,13 @@ pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &
                 failed = d.step().err();
                 settle(&mut due, &mut d, kind, &mut r, &mut back, false);
             }
-            Ok(None) => { back.put(old, &mut r); skipped += 1; p.done.fetch_add(sizes.get(i).copied().unwrap_or(0), Relaxed); }
-            Err(e) => { back.put(old, &mut r); if d.over() { failed = Some(if e.kind() == io::ErrorKind::Interrupted { e } else { with_path(e, s) }); } else if !p.cancel.load(Relaxed) { r.errors.push(with_path(e, s).to_string()); } }
+            Ok(None) => { back.put(old, None, &mut r); skipped += 1; p.done.fetch_add(sizes.get(i).copied().unwrap_or(0), Relaxed); }
+            Err(e) => { back.put(old, d.half.take(), &mut r); if d.over() { failed = Some(if e.kind() == io::ErrorKind::Interrupted { e } else { with_path(e, s) }); } else if !p.cancel.load(Relaxed) { r.errors.push(with_path(e, s).to_string()); } }
         }
         if d.over() { break; }
     }
     if !d.lost { let e = d.flush().err(); failed = failed.or(e); settle(&mut due, &mut d, kind, &mut r, &mut back, true); }
-    for (_, o) in olds { back.put(Some(o), &mut r); }
+    for (_, o) in olds { back.put(Some(o), None, &mut r); }
     r.cancelled = failed.as_ref().is_some_and(|e| e.kind() == io::ErrorKind::Interrupted) || p.cancel.load(Relaxed) && r.made.len() + r.errors.len() + back.of + skipped < sources.len();
     // What it was comes before what became of single files.
     let mut said = vec![];
@@ -853,6 +864,69 @@ mod tests {
         assert!(one.same_inside(true, &p, &mut |_| ()).unwrap() && one.is(&f.symlink_metadata().unwrap(), &disk.cut).is_none());
         let one = Seen { held: File::open(&f).ok(), sum: s("new"), ..one };
         assert!(!one.same_inside(true, &p, &mut |_| ()).unwrap() && one.is(&f.symlink_metadata().unwrap(), &disk.cut) == Some(true));
+    }
+
+    #[test]
+    fn what_was_made_is_known_where_times_say_too_little() {
+        let Some((a, b)) = apart() else { return };
+        let (p, from, dir) = (Progress::default(), a.path().join("f"), b.path().join("in"));
+        // Too much to read in no time.
+        File::create(&from).unwrap().set_len(3 << 20).unwrap();
+        let long_ago = std::time::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let set = |p: &Path| File::options().write(true).open(p).unwrap().set_modified(long_ago).unwrap();
+        set(&from);
+        let after = |time: Duration, change: &dyn Fn(&Path)| {
+            let (to, mut d, mut copied) = (dir.join("f"), Disk::new(&dir, &p).like_fat(), vec![]);
+            d.spare = time;
+            copy_tree(&from, &to, &mut d, &mut copied).unwrap();
+            change(&to);
+            give_up(&copied, &mut d);
+            let left = exists(&to);
+            fs::remove_file(&to).ok();
+            left
+        };
+        let (none, some) = (Duration::ZERO, Duration::from_secs(3));
+        // Nothing has to be read of what nobody touched, whatever else happens beside it.
+        assert!(!after(none, &|_| ()) && !after(none, &|p| { w(&p.with_file_name("other"), "x"); fs::read(p).unwrap(); }));
+        // An edit that puts the time back, another file, and one that was away meanwhile.
+        let edit = |p: &Path| { use std::os::unix::fs::FileExt; File::options().write(true).open(p).unwrap().write_at(b"x", 9).unwrap(); set(p); };
+        assert!(after(some, &edit) && after(none, &edit));
+        assert!(after(some, &|p| { fs::remove_file(p).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
+        assert!(after(some, &|p| { fs::rename(p, p.with_file_name("x")).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
+        // Its folder is another one.
+        assert!(after(some, &|p| { let d = p.parent().unwrap(); fs::rename(d, d.with_file_name("moved")).unwrap(); fs::create_dir(d).unwrap(); fs::copy(&from, p).unwrap(); set(p); }));
+        // Only touched, it's looked inside if there's time.
+        assert!(!after(some, &set) && after(none, &set));
+    }
+
+    #[test]
+    fn what_is_left_of_a_new_one_makes_room_for_the_old_one() {
+        let Some((a, b)) = apart() else { return };
+        let (d, dir) = (a.path().join("d"), b.path().join("in"));
+        for f in [d.clone(), dir.join("d")] { fs::create_dir(f).unwrap(); }
+        for i in 0..5 { w(&d.join(i.to_string()), "new"); w(&dir.join(format!("d/{i}")), "old"); }
+        // One can't be read, or someone puts something of their own into the new folder.
+        for refused in [true, false] {
+            if refused && rustix::process::getuid().is_root() { continue; }
+            let p = Progress::default();
+            let mut disk = Disk::new(&dir, &p);
+            let mut old = aside(&d, &dir.join("d"), &disk).unwrap();
+            if refused { fs::set_permissions(d.join("3"), fs::Permissions::from_mode(0)).unwrap(); }
+            let (mut r, mut back) = (Report::default(), Back::default());
+            let done = one(Kind::Copy, &d, &dir, Conflict::Replace, &mut disk, |_| false, &mut old);
+            if refused { assert!(done.is_err()); back.put(old, disk.half.take(), &mut r); fs::set_permissions(d.join("3"), fs::Permissions::from_mode(0o600)).unwrap(); }
+            else {
+                let (to, copied) = done.unwrap().unwrap();
+                w(&to.join("mine"), "mine");
+                disk.lost = true;
+                settle(&mut vec![Due { from: d.clone(), to, copied: copied.unwrap(), old, batch: 9, ripe: None }], &mut disk, Kind::Copy, &mut r, &mut back, true);
+                assert_eq!(fs::read_to_string(dir.join("d (1)/mine")).unwrap(), "mine");
+            }
+            disk.target::<()>(Err(io::Error::from_raw_os_error(libc::EIO))).unwrap_err();
+            for i in 0..5 { assert_eq!(fs::read_to_string(dir.join(format!("d/{i}"))).unwrap(), "old"); }
+            assert_eq!((back.put, back.stuck, back.kept), (1, 0, vec![format!("{}：不完整", dir.join("d (1)").display())]));
+            fs::remove_dir_all(dir.join("d (1)")).unwrap();
+        }
     }
 
     #[test]

@@ -1,18 +1,21 @@
 //! Getting files onto the disk itself. `write` only fills memory, and the disk gets it whenever it can: a slow stick
 //! would still be busy minutes after everything is "copied", and what goes wrong then is told to nobody who doesn't ask.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, IntoRawFd};
+use std::mem::MaybeUninit;
+use std::os::fd::{AsRawFd, OwnedFd, IntoRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
+
+use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 
 use crate::ops::{Progress, times};
 
@@ -26,6 +29,8 @@ const LARGE: u64 = 256 * MB;
 /// As if this much had been written.
 const ALL: u64 = 2048 * MB;
 const FUSE: u32 = 0x6573_5546;
+/// These give the numbers of files out anew: what programs serve, FAT, exFAT and SMB.
+const LOOSE: [u32; 6] = [FUSE, 0x4d44, 0x2011_bab0, 0xff53_4d42, 0xfe53_4d42, 0x517b];
 /// NFS, SMB in its three kinds, Plan 9, Ceph, AFS and Coda.
 const NET: [u32; 8] = [0x6969, 0xff53_4d42, 0xfe53_4d42, 0x517b, 0x0102_1997, 0x00c3_6400, 0x5346_414f, 0x7375_7245];
 /// These get over a power cut, whatever they were doing.
@@ -40,6 +45,8 @@ pub(crate) struct Made {
     /// Its number or its times may not tell it from another one.
     loose: bool,
     vague: bool,
+    /// The folder it's in, if that's watched.
+    place: Option<(Rc<Watch>, i32, (u64, u64))>,
     /// Given up already. Whatever has its name isn't looked at any more.
     pub gone: Cell<bool>,
 }
@@ -51,25 +58,78 @@ impl Made {
         let same = (m.dev(), m.ino()) == self.id;
         if self.kind.is_dir() { return Some(same || self.loose); }
         if m.len() != self.len { return Some(false); }
+        if let Some((w, wd, id)) = &self.place {
+            if !self.to.parent().and_then(|d| d.metadata().ok()).is_some_and(|m| (m.dev(), m.ino()) == *id) { return Some(false); }
+            match w.touched(*wd, &self.to) {
+                Some(true) => return Some(false),
+                // Written to with the file in memory only its time tells.
+                None if times(&m)[0] == self.times[0] => return Some(true),
+                _ => return None,
+            }
+        }
         if same && times(&m) == self.times && !self.vague { Some(true) } else if self.loose || self.vague { None } else { Some(false) }
     }
-    /// Removes it, but only if it's that one, or no different from the original. Up to `spare` bytes are read to find out.
-    pub fn remove(&self, spare: &mut u64) {
+    /// Removes it, but only if it's that one, or no different from the original. It's read for up to `spare` to find out.
+    pub fn remove(&self, spare: &mut Duration) {
         if self.kind.is_dir() { if self.is() == Some(true) { fs::remove_dir(&self.to).ok(); } return; }
-        if self.is().unwrap_or_else(|| *spare >= self.len && { *spare -= self.len; self.like().unwrap_or(false) }) { fs::remove_file(&self.to).ok(); }
+        if self.is().unwrap_or_else(|| { let t = Instant::now(); let r = self.like(t + *spare).unwrap_or(false); *spare = spare.saturating_sub(t.elapsed()); r }) { fs::remove_file(&self.to).ok(); }
     }
-    fn like(&self) -> io::Result<bool> {
+    /// Whether it's a folder made here, and still the one.
+    pub fn stands(&self) -> bool { self.kind.is_dir() && self.to.symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == self.id) }
+    pub fn path(&self) -> &Path { &self.to }
+    fn like(&self, until: Instant) -> io::Result<bool> {
         if self.kind.is_symlink() { return Ok(fs::read_link(&self.from)? == fs::read_link(&self.to)?); }
         let (mut a, mut b) = (File::open(&self.from)?, File::open(&self.to)?);
         let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
         let mut left = self.len;
         while left > 0 {
+            if Instant::now() >= until { return Ok(false); }
             let n = left.min(x.len() as u64) as usize;
             a.read_exact(&mut x[..n])?; b.read_exact(&mut y[..n])?;
             if x[..n] != y[..n] { return Ok(false); }
             left -= n as u64;
         }
         Ok(a.read(&mut x)? == 0)
+    }
+}
+
+/// Hears what happens to files in the folders something is made in. FAT keeps a single time for each, in steps of two seconds,
+/// and anyone can set that, so nothing else tells for certain whether a file is still as it was made.
+struct Watch { fd: OwnedFd, dirs: RefCell<HashMap<PathBuf, Option<(i32, (u64, u64))>>>, /** By the name in small letters. True if another file may have it. */ heard: RefCell<HashMap<(i32, String), bool>>, deaf: Cell<bool> }
+impl Watch {
+    fn new() -> Option<Rc<Self>> { Some(Rc::new(Watch { fd: inotify::init(CreateFlags::CLOEXEC | CreateFlags::NONBLOCK).ok()?, dirs: RefCell::default(), heard: RefCell::default(), deaf: Cell::new(false) })) }
+    fn dir(&self, d: &Path) -> Option<(i32, (u64, u64))> {
+        let mut dirs = self.dirs.borrow_mut();
+        if let Some(r) = dirs.get(d) { return *r; }
+        let f = WatchFlags::MODIFY | WatchFlags::ATTRIB | WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVE | WatchFlags::ONLYDIR;
+        // Each one takes a little of the kernel's memory.
+        let r = if dirs.len() < 20_000 { inotify::add_watch(&self.fd, d, f).ok().and_then(|wd| Some((wd, d.metadata().ok().map(|m| (m.dev(), m.ino()))?))) } else { None };
+        dirs.insert(d.to_owned(), r);
+        r
+    }
+    fn name(p: &Path) -> String { p.file_name().unwrap_or_default().to_string_lossy().to_lowercase() }
+    fn hear(&self) {
+        let mut buf = [MaybeUninit::uninit(); 8192];
+        let mut r = inotify::Reader::new(&self.fd, &mut buf);
+        let mut heard = self.heard.borrow_mut();
+        loop {
+            let e = match r.next() { Ok(e) => e, Err(rustix::io::Errno::INTR) => continue, Err(_) => break };
+            let f = e.events();
+            if f.intersects(ReadFlags::QUEUE_OVERFLOW | ReadFlags::UNMOUNT) { self.deaf.set(true); }
+            let Some(n) = e.file_name() else { continue };
+            let n = n.to_string_lossy().to_lowercase();
+            // It may be the short name of any of them.
+            let n = if n.contains('~') { "~".into() } else { n };
+            *heard.entry((e.wd(), n)).or_default() |= f.intersects(ReadFlags::CREATE | ReadFlags::DELETE | ReadFlags::MOVED_FROM | ReadFlags::MOVED_TO);
+        }
+    }
+    /// What happened up to now was making it.
+    fn made(&self, wd: i32, p: &Path) { self.hear(); self.heard.borrow_mut().remove(&(wd, Self::name(p))); }
+    /// Whether another file may have its name, or only something was done to it. None if nothing was.
+    fn touched(&self, wd: i32, p: &Path) -> Option<bool> {
+        self.hear();
+        let h = self.heard.borrow();
+        h.get(&(wd, Self::name(p))).copied().or_else(|| (self.deaf.get() || h.contains_key(&(wd, "~".into()))).then_some(false))
     }
 }
 
@@ -118,7 +178,11 @@ pub(crate) struct Disk<'a> {
     /// Sums up what's read of the original.
     pub sum: Option<DefaultHasher>,
     /// How much may still be read to find out whether something is what was made.
-    pub spare: u64,
+    pub spare: Duration,
+    /// Only for places where times say too little, and only this computer writes.
+    watch: Option<Rc<Watch>>,
+    /// A folder that was given up halfway, if some of it is left.
+    pub half: Option<Rc<Made>>,
     until: Option<Instant>,
     buf: Vec<u8>,
 }
@@ -239,7 +303,7 @@ impl<'a> Disk<'a> {
         let (dark, quick) = (blind(&kind, dir), !each && quick(&source) && !(cfg!(test) && (dir.to_string_lossy().contains("breaks-") || dir.ends_with("slow"))));
         let frail = !each && !SOUND.contains(&kind.as_str());
         if counts { p.blind.store(dark, Relaxed); }
-        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, spare: 64 * MB, until: None, buf: vec![] }
+        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, spare: Duration::from_secs(3), watch: if !each && LOOSE.contains(&magic) { Watch::new() } else { None }, half: None, until: None, buf: vec![] }
     }
 
     pub fn check(&self) -> io::Result<()> { self.p.check() }
@@ -250,12 +314,17 @@ impl<'a> Disk<'a> {
         self.now.since.get_or_insert_with(Instant::now);
         self.now.made.extend(to);
     }
+    #[cfg(test)]
+    pub fn like_fat(mut self) -> Self { self.watch = Watch::new(); self }
+    /// Has to come before anything is made in `dir`.
+    pub fn watch(&self, dir: Option<&Path>) { if let (Some(w), Some(d)) = (&self.watch, dir) { w.dir(d); } }
     /// What `to` is now that it's made.
     pub fn mark(&mut self, from: &Path, to: &Path, m: &fs::Metadata) -> Rc<Made> {
         let t = times(m);
         // Whole seconds, and it could have been changed in the same ones.
         let vague = t[0].1 == 0 && t[1].1 == 0 && t[0].0.abs_diff(t[1].0) <= 2;
-        Rc::new(Made { from: from.to_owned(), to: to.to_owned(), kind: m.file_type(), id: (m.dev(), m.ino()), len: m.len(), times: t, loose: self.ways(m, to).0, vague, gone: Cell::new(false) })
+        let place = self.watch.as_ref().filter(|_| !m.is_dir()).and_then(|w| { let (wd, id) = w.dir(to.parent()?)?; w.made(wd, to); Some((w.clone(), wd, id)) });
+        Rc::new(Made { place, from: from.to_owned(), to: to.to_owned(), kind: m.file_type(), id: (m.dev(), m.ino()), len: m.len(), times: t, loose: self.ways(m, to).0, vague, gone: Cell::new(false) })
     }
     /// A folder was made, or a link, which has to go again if it's lost.
     pub fn made(&mut self, link: Option<Rc<Made>>) { self.add(FILE, link); }
@@ -274,7 +343,7 @@ impl<'a> Disk<'a> {
     pub fn ways(&mut self, m: &fs::Metadata, p: &Path) -> (bool, bool) {
         *self.ways.entry(m.dev()).or_insert_with(|| {
             let kind = rustix::fs::statfs(if m.is_symlink() { p.parent().unwrap_or(p) } else { p }).map_or(0, |s| s.f_type as u32);
-            ([FUSE, 0x4d44, 0x2011_bab0, 0xff53_4d42, 0xfe53_4d42, 0x517b].contains(&kind), kind == 0 || kind == FUSE || NET.contains(&kind))
+            (LOOSE.contains(&kind), kind == 0 || kind == FUSE || NET.contains(&kind))
         })
     }
     pub fn moves(&self) -> bool { self.moves }
