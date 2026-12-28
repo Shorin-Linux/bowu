@@ -940,7 +940,7 @@ impl App {
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
         else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
         else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
-        else if actions::program(e) { let r = actions::start(&e.path); self.report(r); }
+        else if self.runs(e) { let r = actions::start(&e.path); self.report(r); }
         else if archive::is_archive(e.mime) && !self.apps.is_empty() && apps::for_mime(&self.apps, e.mime).is_empty() {
             let mut filter = TextEdit::new("");
             filter.focused = true;
@@ -948,6 +948,9 @@ impl App {
         }
         else { self.check("打不开文件", apps::open(std::slice::from_ref(&e.path))); }
     }
+
+    /// Whether a double click runs it. What opens AppImages, such as an installer, comes first. The menu still runs one.
+    fn runs(&self, e: &Entry) -> bool { actions::program(e) && (e.mime != "application/vnd.appimage" || apps::for_mime(&self.apps, e.mime).is_empty()) }
 
     pub fn open_chosen(&mut self, launch: bool) {
         let v = self.chosen();
@@ -2800,6 +2803,24 @@ pub mod tests {
         assert_eq!((s.dir().unwrap(), under(&s)), (only, "".into()));
     }
 
+    #[test]
+    fn an_appimage_opens_with_its_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut s, d) = app("appimage", "a.AppImage b.AppImage tool");
+        std::fs::write(d.join("tool"), b"\x7fELF\0").unwrap();
+        for (n, x) in [("a.AppImage", 0o755), ("b.AppImage", 0o644), ("tool", 0o755)] {
+            std::fs::set_permissions(d.join(n), std::fs::Permissions::from_mode(x)).unwrap();
+        }
+        s.load(true);
+        wait(&mut s);
+        let e = |s: &App, n: &str| s.shown().find(|e| e.name == n).unwrap().clone();
+        s.apps = Arc::default();
+        assert_eq!(e(&s, "a.AppImage").mime, "application/vnd.appimage");
+        assert_eq!(["a.AppImage", "b.AppImage", "tool"].map(|n| s.runs(&e(&s, n))), [true, false, true]);
+        let one = |m: &str| Program { id: "x.desktop".into(), name: "x".into(), icon: String::new(), file: PathBuf::new(), mimes: vec![m.into()] };
+        s.apps = Arc::new(vec![one("application/vnd.appimage"), one("application/x-executable")]);
+        assert_eq!(["a.AppImage", "b.AppImage", "tool"].map(|n| s.runs(&e(&s, n))), [false, false, true]);
+    }
     #[test]
     fn a_menu_opens_with_nothing_lit() {
         let (mut s, d) = app("unlit", "a c");
