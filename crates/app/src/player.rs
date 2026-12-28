@@ -55,9 +55,21 @@ pub fn serve() {
     let mut a = std::env::args().skip(2);
     match (a.next().as_deref(), a.next().and_then(|n| n.parse().ok())) {
         (Some("film"), Some(fd)) => { shut_in(Needs::Sound); if film(fd).is_none() { say(LACKS, [0; 3], [0.0; 2]); } }
-        (Some("pages"), _) => { shut_in(Needs::Nothing); pages(); }
+        (Some("pages"), _) => { know_fonts(); shut_in(Needs::Nothing); pages(); }
         (Some("moves"), _) => { shut_in(Needs::Programs); moves(); }
         _ => {}
+    }
+}
+
+/// Has the list of fonts brought up to date beside the document, if there are new ones. Going through them takes a while,
+/// and whoever is shut in can't keep what it finds, so it would for every document.
+fn know_fonts() {
+    // SAFETY: there's only this thread yet. The other process lets go of the pipes, does this one thing and ends.
+    unsafe {
+        if libc::fork() != 0 { return; }
+        for f in 0..2 { libc::close(f); }
+        if let Some(l) = Lib::open(c"libfontconfig.so.1") && let Some(f) = l.get::<unsafe extern "C" fn() -> c_int>(c"FcInit") { f(); }
+        libc::_exit(0);
     }
 }
 

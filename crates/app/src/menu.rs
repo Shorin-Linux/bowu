@@ -260,7 +260,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::NewDir => s.new_dialog(None, true),
         Cmd::NewFile(t) => s.new_dialog(t, false),
         Cmd::Properties => { let v = s.chosen(); if v.is_empty() { act(s, Cmd::DirProperties, tx) } else { s.properties(if s.columns() { columns::tops(v) } else { v }) } }
-        Cmd::DirProperties => if let Some(e) = s.dir().and_then(|d| bowu_core::list::Entry::read(d).ok()) { s.properties(vec![e]); },
+        Cmd::DirProperties => if let Some(d) = s.dir() { s.place_properties(d); },
         Cmd::SelectAll => s.select_all(),
         Cmd::Invert => s.invert(),
         Cmd::SelectBy => s.select_dialog(),

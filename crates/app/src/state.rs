@@ -201,7 +201,7 @@ pub enum Dialog {
     Login { uri: String, user: TextEdit, password: TextEdit, wrong: bool, to: Goes },
     OpenWith { paths: Vec<PathBuf>, mime: &'static str, filter: TextEdit, default: bool },
     /// `free` is about the disk a single folder is on: empty until that's known, or None if it isn't shown.
-    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<(u64, Option<u64>)>>, /** It's about something in the trash. */ trash: bool, stop: Arc<AtomicBool> },
+    Properties { entries: Vec<Entry>, size: Option<(u64, u64)>, free: Option<Option<(u64, Option<u64>)>>, /** Whose it is, and where the link leads. */ of: (String, String), /** It's about something in the trash. */ trash: bool, stop: Arc<AtomicBool> },
     Shortcuts,
     About,
 }
@@ -235,6 +235,7 @@ pub enum Msg {
     Trashed(u64, Vec<ops::TrashItem>, Vec<String>),
     Refresh(u64, Vec<String>),
     Size((u64, u64), Arc<AtomicBool>),
+    Of((String, String), Arc<AtomicBool>),
     Free(Option<(u64, Option<u64>)>, Arc<AtomicBool>),
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
     Pixels(Got),
@@ -1569,10 +1570,15 @@ impl App {
             let sum = paths.iter().map(|p| ops::total_size(p, &st)).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
             Some(Msg::Size(sum, st))
         });
+        // A drive that's gone answers late or never, so nothing here is asked for while drawing.
+        if let [e] = &entries[..] {
+            let (p, link, st) = (e.path.clone(), e.is_link, stop.clone());
+            self.spawn(move || Some(Msg::Of((actions::owner(&p), if link { std::fs::read_link(&p).map_or(String::new(), |t| t.display().to_string()) } else { String::new() }), st)));
+        }
         let folder = match &entries[..] { [e] if e.is_dir && !trash => Some(e.path.clone()), _ => None };
         let free = folder.is_some().then_some(None);
         if let Some(p) = folder { let st = stop.clone(); self.spawn(move || Some(Msg::Free(bowu_core::free_space(&p), st))); }
-        self.dialog = Some(Dialog::Properties { entries, size: None, free, trash, stop });
+        self.dialog = Some(Dialog::Properties { entries, size: None, free, of: Default::default(), trash, stop });
     }
 
     pub fn set_mode(&mut self, change: impl FnOnce(u32) -> u32) {
@@ -1994,6 +2000,7 @@ impl App {
             }
             Msg::Refresh(id, errors) => { self.end_job(id, errors); self.reload_all(); }
             Msg::Size(s, st) => if let Some(Dialog::Properties { size, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *size = Some(s); },
+            Msg::Of(v, st) => if let Some(Dialog::Properties { of, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *of = v; },
             Msg::Free(n, st) => if let Some(Dialog::Properties { free, stop, .. }) = &mut self.dialog && Arc::ptr_eq(stop, &st) { *free = n.map(Some); },
             Msg::Thumb(p, m, t) => {
                 self.thumb_queue.lock().unwrap().doing.remove(&p);

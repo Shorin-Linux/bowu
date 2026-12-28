@@ -9,7 +9,7 @@ use bowu_core::mime::describe;
 use bowu_core::ops::Conflict;
 use bowu_core::places::{Place, Target};
 use bowu_core::theme::Rgba;
-use bowu_core::{actions, archive, custom};
+use bowu_core::{archive, custom};
 use bowu_ui::edit::TextEdit;
 use bowu_ui::el::{Color, Cut, col, el, field, fit, picture, row, text};
 use bowu_ui::font::Style;
@@ -792,17 +792,17 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); format!("设为{}{d}{}的默认程序", if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }) }, *default, Act::Default).grow(1.0);
             ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
         }
-        Dialog::Properties { entries, size, free, trash, .. } => {
+        Dialog::Properties { entries, size, free, of, trash, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
             let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", bowu_core::human_size(b)) } else { format!("{}（{b} 字节）", bowu_core::human_size(b)) });
             let mut v = vec![];
             if let [e] = &entries[..] {
                 v.push(row().w_full().center_x().child(file_picture(s, e, 64.0, false, Turn::Now)));
                 v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
-                if e.is_link && let Ok(t) = std::fs::read_link(&e.path) { v.push(line("链接到", t.display().to_string())); }
+                if e.is_link { v.push(line("链接到", of.1.clone())); }
                 v.push(line("大小", total));
                 if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(bowu_core::human_size).collect::<Vec<_>>().join(" / ")))); }
-                v.extend([line("修改时间", when(e)), line("所有者", actions::owner(&e.path)), line("权限", mode(e.mode))]);
+                v.extend([line("修改时间", when(e)), line("所有者", of.0.clone()), line("权限", mode(e.mode))]);
                 if !trash {
                     v.push(el().h(1.0).w_full().fill(l.rule(0.6)));
                     for (who, shift) in [("所有者", 6), ("群组", 3), ("其他人", 0)] {
