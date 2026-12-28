@@ -167,10 +167,29 @@ fn on(v: Option<&str>) -> bool { !matches!(v, Some("0" | "false" | "off")) }
 #[derive(Default)]
 struct Flow { paras: Vec<Para>, rows: Vec<Row>, /** Done, with whether each is a heading. */ lines: Vec<(String, bool)> }
 #[derive(Default)]
-struct Para { text: String, style: String, list: Option<String>, level: Option<usize>, head: bool }
+struct Para { text: String, style: String, list: Option<String>, level: Option<usize>, head: bool, /** Whether its last bit was above or below the line. */ set: Set }
 #[derive(Default)]
 struct Row { cells: Vec<String>, now: Vec<String> }
+/// The sign for being above the line or below it.
+type Set = Option<char>;
+/// What keeps the next bit apart where it would look like more of the same number: 10⁵ isn't 105.
+fn apart(to: &mut String, s: &str, set: Set, was: &mut Set) {
+    let Some(c) = s.chars().next() else { return };
+    let last = to.chars().last().unwrap_or(' ');
+    if *was != set {
+        match set {
+            Some('^') if (c.is_ascii_digit() || "+-−±".contains(c)) && !last.is_whitespace() => to.push('^'),
+            Some(m) if c.is_ascii_digit() && last.is_ascii_digit() => to.push(m),
+            None if c.is_ascii_digit() && (last.is_ascii_digit() || *was == Some('=') && !last.is_whitespace()) => to.push(' '),
+            _ => {}
+        }
+    }
+    *was = set;
+}
+fn above(v: Option<&str>) -> Set { match v { Some("superscript") => Some('^'), Some("subscript") => Some('_'), _ => None } }
 impl Flow {
+    fn bit(&mut self, s: &str, set: Set) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { apart(&mut p.text, s, set, &mut p.set); p.text.push_str(s); } }
+    fn formula(&mut self, s: &str) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { beside(&mut p.text, s); p.set = Some('='); } }
     fn text(&mut self, s: &str) { if let Some(p) = self.paras.last_mut() && p.text.len() <= TEXT { p.text.push_str(s); } }
     fn begin(&mut self) { if self.paras.len() < DEEP { self.paras.push(Para::default()); } }
     fn line(&mut self, s: String, head: bool) { match self.rows.last_mut() { Some(r) => if !s.trim().is_empty() { r.now.push(s.trim().replace('\n', " ")); }, None => self.lines.push((s, head)) } }
@@ -179,6 +198,67 @@ impl Flow {
     fn row_over(&mut self) { if let Some(r) = self.rows.pop() && r.cells.iter().any(|c| !c.is_empty()) { self.line(r.cells.join(" | "), false); } }
     /// Hands on what's done. False once that's enough.
     fn give(&mut self, doc: &Mutex<Doc>) -> bool { if self.lines.is_empty() { return true; } let mut d = doc.lock().unwrap(); self.lines.drain(..).all(|(s, h)| d.line(&s, h)) }
+}
+
+// Formulas
+
+/// Adds something that's more than letters, so that it doesn't run into those before it.
+fn beside(to: &mut String, s: &str) { if to.ends_with(|c: char| c.is_ascii_alphanumeric()) && s.starts_with(|c: char| c.is_ascii_alphanumeric()) { to.push(' '); } to.push_str(s); }
+/// In brackets, if it's more than one thing.
+fn held(s: &str) -> String {
+    let mut deep = 0;
+    let whole = s.starts_with('(') && s.ends_with(')') && s.char_indices().all(|(i, c)| { deep += (c == '(') as i32 - (c == ')') as i32; deep > 0 || i + 1 == s.len() });
+    if whole || s.chars().all(|c| c.is_alphanumeric() || c == '.') { s.into() } else { format!("({s})") }
+}
+/// The formula that has just started, on one line, if that can be done without changing what it says.
+fn formula(r: &mut Reader) -> String { let mut ok = true; let s = math(r, 0, &mut ok); if ok { s } else { "…".into() } }
+fn math(r: &mut Reader, deep: usize, ok: &mut bool) -> String {
+    let (mut out, mut built) = (String::new(), false);
+    loop {
+        match r.next() {
+            Event::Start => {}
+            Event::Text => continue,
+            Event::End | Event::Over => return out,
+        }
+        if deep > 30 || out.len() > TEXT { *ok = false; r.skip(); continue; }
+        let name = r.name.clone();
+        let s = match name.as_str() {
+            "r" => {
+                let mut s = String::new();
+                loop { match r.next() { Event::Start if r.name == "t" => while let Event::Text = r.next() { s.push_str(&r.text); }, Event::Start => r.skip(), Event::Text => {} Event::End | Event::Over => break } }
+                if built { beside(&mut out, &s); } else { out.push_str(&s); }
+                built = false;
+                continue;
+            }
+            "oMath" | "box" | "borderBox" | "e" | "ins" | "smartTag" | "hyperlink" | "sdt" | "sdtContent" => math(r, deep + 1, ok),
+            n if n.ends_with("Pr") || n.starts_with("bookmark") || n == "proofErr" || PASSED.contains(&n) => { r.skip(); continue; }
+            "f" | "sSup" | "sSub" | "sSubSup" | "rad" | "d" | "func" => {
+                let (mut v, mut how) = (HashMap::<String, Vec<String>>::new(), HashMap::<String, String>::new());
+                loop {
+                    match r.next() {
+                        Event::Start if r.name.ends_with("Pr") => { let mut n = 0; loop { match r.next() { Event::Start => { n += 1; how.insert(r.name.clone(), r.attr("val").unwrap_or("").into()); } Event::End if n == 0 => break, Event::End => n -= 1, Event::Over => break, _ => {} } } }
+                        Event::Start => { let n = r.name.clone(); let s = math(r, deep + 1, ok).trim().to_owned(); v.entry(n).or_default().push(s); }
+                        Event::Text => {}
+                        Event::End | Event::Over => break,
+                    }
+                }
+                let mut part = |n: &str| { let s = v.get(n).map_or(String::new(), |v| v.join(" ")); if s.is_empty() { *ok = false; } s };
+                match name.as_str() {
+                    "f" => { let s = format!("{}/{}", held(&part("num")), held(&part("den"))); if how.get("type").is_some_and(|t| t == "noBar") { *ok = false; } s }
+                    "sSup" => format!("{}^{}", held(&part("e")), held(&part("sup"))),
+                    "sSub" => format!("{}_{}", held(&part("e")), held(&part("sub"))),
+                    "sSubSup" => format!("{}_{}^{}", held(&part("e")), held(&part("sub")), held(&part("sup"))),
+                    "rad" => { let s = format!("√{}", held(&part("e"))); if v.get("deg").is_some_and(|d| d.iter().any(|d| !d.is_empty())) { *ok = false; } s }
+                    "func" => { let s = part("fName"); let e = part("e"); if e.starts_with('(') { s + &e } else { format!("{s} {e}") } }
+                    _ => { let sign = |n: &str, usual: &str| how.get(n).cloned().unwrap_or(usual.into()); part("e"); format!("{}{}{}", sign("begChr", "("), v.get("e").map_or(String::new(), |v| v.join(&sign("sepChr", "|"))), sign("endChr", ")")) }
+                }
+            }
+            // Sums, matrices and what stands above one another have no line of their own.
+            _ => { *ok = false; r.skip(); continue; }
+        };
+        beside(&mut out, &s);
+        built = true;
+    }
 }
 
 // Word
@@ -280,7 +360,7 @@ fn words(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
         let (mut r, mut f) = (Reader::new(r), Flow::default());
         // For each field that's open, whether this is still what it's made from.
         let mut fields: Vec<bool> = vec![];
-        let (mut run, mut word, mut hidden) = (false, false, false);
+        let (mut run, mut word, mut hidden, mut set) = (false, false, false, None);
         loop {
             match r.next() {
                 Event::Start => match r.name.as_str() {
@@ -288,7 +368,9 @@ fn words(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
                     n if PASSED.contains(&n) => r.skip(),
                     // In a box, it may be in another one's run.
                     "p" => { run = false; f.begin(); }
-                    "r" => (run, hidden) = (true, false),
+                    "r" => (run, hidden, set) = (true, false, None),
+                    "oMath" => { let s = formula(&mut r); if !fields.contains(&true) { f.formula(&s); } }
+                    "vertAlign" if run => set = above(r.attr("val")),
                     "t" => word = true,
                     "tr" => f.row(),
                     "vanish" if run => hidden = on(r.attr("val")),
@@ -301,7 +383,7 @@ fn words(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
                     },
                     _ => {}
                 },
-                Event::Text if word && !hidden && !fields.contains(&true) => f.text(&r.text),
+                Event::Text if word && !hidden && !fields.contains(&true) => f.bit(&r.text, set),
                 Event::End => match r.name.as_str() {
                     "t" => word = false,
                     "r" => (run, hidden) = (false, false),
@@ -350,7 +432,7 @@ fn slides(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
     let (mut ready, mut next, mut kept) = (BTreeMap::new(), 0, 0);
     p.each(&|n| at(n).is_some(), &mut |n, r| {
         let i = at(n).unwrap_or(0);
-        let (title, lines) = one_slide(r);
+        let Some((title, lines)) = one_slide(r) else { ready.insert(i, vec![]); return true };
         kept += title.len() + lines.iter().map(|l| l.0.len()).sum::<usize>();
         ready.insert(i, slide(i + 1, &title, lines));
         while let Some(v) = ready.remove(&next) {
@@ -365,13 +447,18 @@ fn slides(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
     for (s, h) in ready.into_values().flatten() { if !d.line(&s, h) { break; } }
     Some(())
 }
-fn one_slide(r: &mut dyn Read) -> (String, Vec<(String, bool)>) {
+/// Nothing if it isn't shown.
+fn one_slide(r: &mut dyn Read) -> Option<(String, Vec<(String, bool)>)> {
     let (mut r, mut f, mut title) = (Reader::new(r), Flow::default(), String::new());
-    let (mut word, mut is_title, mut size) = (false, false, 0);
+    let (mut word, mut is_title, mut size, mut set) = (false, false, 0, None);
     loop {
         match r.next() {
             Event::Start => match r.name.as_str() {
+                "sld" if !on(r.attr("show").or(Some("1"))) => return None,
                 "Fallback" => r.skip(),
+                "r" => set = None,
+                "rPr" => set = r.attr("baseline").and_then(|n| n.trim_end_matches('%').parse::<f64>().ok()).and_then(|n| if n > 0.0 { Some('^') } else if n < 0.0 { Some('_') } else { None }),
+                "oMath" => { let s = formula(&mut r); size += s.len(); f.formula(&s); }
                 "sp" => is_title = false,
                 // Its own number is said already, and the rest is on every slide.
                 "ph" => match r.attr("type") { Some("title" | "ctrTitle") => is_title = true, Some("sldNum" | "dt" | "ftr" | "hdr") => while !matches!((r.next(), r.name.as_str()), (Event::End, "sp") | (Event::Over, _)) {}, _ => {} },
@@ -382,7 +469,7 @@ fn one_slide(r: &mut dyn Read) -> (String, Vec<(String, bool)>) {
                 "tr" => f.row(),
                 _ => {}
             },
-            Event::Text if word => { size += r.text.len(); f.text(&r.text); }
+            Event::Text if word => { size += r.text.len(); f.bit(&r.text, set); }
             Event::End => match r.name.as_str() {
                 "t" => word = false,
                 "tc" => f.cell(),
@@ -398,7 +485,7 @@ fn one_slide(r: &mut dyn Read) -> (String, Vec<(String, bool)>) {
         }
         if size > TEXT { break; }
     }
-    (title, f.lines)
+    Some((title, f.lines))
 }
 
 // Excel
@@ -443,11 +530,11 @@ fn sheets(p: &mut dyn Parts, doc: &Mutex<Doc>) -> Option<()> {
     let last = need.iter().max().copied();
     if let (Some(f), Some(last)) = (linked(&near, "sharedStrings"), last) {
         p.one(&f, &mut |r| {
-            let (mut r, mut n, mut s, mut word) = (Reader::new(r), 0u32, String::new(), false);
+            let (mut r, mut n, mut s, mut word, mut set, mut was) = (Reader::new(r), 0u32, String::new(), false, None, None);
             while n <= last {
                 match r.next() {
-                    Event::Start => match r.name.as_str() { "t" => word = true, "rPh" => r.skip(), "si" => s.clear(), _ => {} },
-                    Event::Text if word && s.len() < CELL * 4 => s.push_str(&r.text),
+                    Event::Start => match r.name.as_str() { "t" => word = true, "rPh" => r.skip(), "si" => { s.clear(); (set, was) = (None, None); } "r" => set = None, "vertAlign" => set = above(r.attr("val")), _ => {} },
+                    Event::Text if word && s.len() < CELL * 4 => { apart(&mut s, &r.text, set, &mut was); s.push_str(&r.text); }
                     Event::End => match r.name.as_str() { "t" => word = false, "si" => { if need.contains(&n) { doc.lock().unwrap().words.insert(n, cell(&lines(&s))); } n += 1; } _ => {} },
                     Event::Over => break,
                     _ => {}
@@ -463,7 +550,7 @@ fn lines(s: &str) -> String { s.replace("_x000D_", "").replace("_x000d_", "") }
 fn sheet(r: &mut dyn Read, looks: &[Rc<str>], old: bool, left: &mut usize, need: &mut HashSet<u32>, doc: &Mutex<Doc>) {
     let mut r = Reader::new(r);
     let (mut row, mut col, mut cells, mut hidden) = (0u32, 0u32, vec![], vec![]);
-    let (mut kind, mut look, mut value, mut inside) = (String::new(), 0usize, String::new(), false);
+    let (mut kind, mut look, mut value, mut inside, mut set, mut was) = (String::new(), 0usize, String::new(), false, None, None);
     loop {
         match r.next() {
             Event::Start => match r.name.as_str() {
@@ -478,13 +565,16 @@ fn sheet(r: &mut dyn Read, looks: &[Rc<str>], old: bool, left: &mut usize, need:
                     kind = r.attr("t").unwrap_or("n").into();
                     look = r.attr("s").and_then(|n| n.parse().ok()).unwrap_or(0);
                     value.clear();
+                    (set, was) = (None, None);
                 }
+                "r" => set = None,
+                "vertAlign" => set = above(r.attr("val")),
                 // What it's worked out from, and how it's said.
                 "f" | "rPh" | "extLst" => r.skip(),
                 "v" | "t" => inside = true,
                 _ => {}
             },
-            Event::Text if inside && value.len() < CELL * 4 => value.push_str(&r.text),
+            Event::Text if inside && value.len() < CELL * 4 => { apart(&mut value, &r.text, set, &mut was); value.push_str(&r.text); }
             Event::End => match r.name.as_str() {
                 "v" | "t" => inside = false,
                 "c" => {
@@ -494,7 +584,8 @@ fn sheet(r: &mut dyn Read, looks: &[Rc<str>], old: bool, left: &mut usize, need:
                         "s" => (String::new(), v.parse().ok(), false),
                         "b" => (if v == "1" || v == "true" { "TRUE" } else { "FALSE" }.into(), None, false),
                         "n" => match v.parse() { Ok(n) => (as_number(n), None, true), Err(_) => (cell(v), None, false) },
-                        "d" => (numbers::written(v).map_or_else(|| cell(v), as_number), None, true),
+                        // Without a look of its own, it's as it's written.
+                        "d" => (numbers::written(v, old).filter(|_| looks.get(look).is_some_and(|l| &**l != "General")).map_or_else(|| cell(v), as_number), None, true),
                         _ => (cell(&lines(&value)), None, false),
                     };
                     if !hidden.iter().any(|h| h.contains(&col.saturating_add(1))) && (word.is_some() || !v.is_empty()) && *left > 0 { need.extend(word); *left -= 1; cells.push((col, Cell { text, word, right })); }
@@ -535,7 +626,7 @@ fn formats(r: &mut dyn Read) -> Vec<Rc<str>> {
 
 /// What its styles say that matters here. Lists have what goes before each level.
 #[derive(Default)]
-struct Looks { hidden: HashSet<String>, titles: HashSet<String>, lists: HashMap<String, Vec<Option<[String; 3]>>> }
+struct Looks { hidden: HashSet<String>, /** Above or below the line. */ set: HashMap<String, char>, titles: HashSet<String>, lists: HashMap<String, Vec<Option<[String; 3]>>> }
 impl Looks {
     /// Up to where the text begins.
     fn read(&mut self, r: &mut Reader) -> bool {
@@ -545,7 +636,12 @@ impl Looks {
                 Event::Start => match r.name.as_str() {
                     "body" => return true,
                     "style" => { name = r.attr("name").unwrap_or("").into(); if name == "Title" || r.attr("parent-style-name").is_some_and(|p| self.titles.contains(p)) { self.titles.insert(name.clone()); } }
-                    "text-properties" | "section-properties" | "table-properties" => if r.attr("display").is_some_and(|d| d == "none" || d == "false") { self.hidden.insert(name.clone()); },
+                    "drawing-page-properties" => if r.attr("visibility") == Some("hidden") { self.hidden.insert(name.clone()); },
+                    "text-properties" | "section-properties" | "table-properties" => if r.attr("display").is_some_and(|d| d == "none" || d == "false") { self.hidden.insert(name.clone()); } else if let Some(p) = r.attr("text-position") {
+                        let p = p.split(' ').next().unwrap_or("");
+                        let n = p.trim_end_matches('%').parse().unwrap_or(0.0);
+                        if p == "super" || n > 0.0 { self.set.insert(name.clone(), '^'); } else if p == "sub" || n < 0.0 { self.set.insert(name.clone(), '_'); }
+                    },
                     "list-style" => { list = r.attr("name").unwrap_or("").into(); self.lists.insert(list.clone(), vec![None; 10]); }
                     n @ ("list-level-style-number" | "list-level-style-bullet") => if let Some(l) = r.attr("level").and_then(|n| n.parse::<usize>().ok()).and_then(|n| self.lists.get_mut(&list)?.get_mut(n.wrapping_sub(1))) {
                         *l = (n == "list-level-style-number").then(|| ["num-prefix", "num-format", "num-suffix"].map(|k| r.attr(k).unwrap_or("").to_owned()));
@@ -603,6 +699,7 @@ fn open_text(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
     let (mut f, mut lists, mut counts) = (Flow::default(), Vec::<List>::new(), HashMap::<String, u32>::new());
     // The slide this is on, its title, and whether this is the title.
     let (mut page, mut title, mut is_title) = (None::<usize>, String::new(), false);
+    let mut sets: Vec<Set> = vec![];
     loop {
         match r.next() {
             Event::Start => {
@@ -610,7 +707,9 @@ fn open_text(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                 match r.name.as_str() {
                     n if ASIDE.contains(&n) => r.skip(),
                     "span" | "section" | "table" | "p" | "h" if looks.hidden.contains(style) || r.attr("display") == Some("none") => r.skip(),
-                    n @ ("p" | "h") => { let head = n == "h" || looks.titles.contains(style); f.begin(); if let Some(q) = f.paras.last_mut() { q.head = head; } }
+                    "span" => { let s = looks.set.get(style).copied().or(sets.last().copied().flatten()); if sets.len() < 1000 { sets.push(s); } }
+                    "page" if looks.hidden.contains(style) => { page = Some(page.unwrap_or(0) + 1); r.skip(); }
+                    n @ ("p" | "h") => { sets.clear(); let head = n == "h" || looks.titles.contains(style); f.begin(); if let Some(q) = f.paras.last_mut() { q.head = head; } }
                     "list" => {
                         let style = if style.is_empty() { lists.last().map_or(String::new(), |l| l.style.clone()) } else { style.to_owned() };
                         let at = if r.attr("continue-numbering") == Some("true") || r.attr("continue-list").is_some() { counts.get(&style).copied().unwrap_or(0) } else { 0 };
@@ -623,8 +722,9 @@ fn open_text(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                     _ => if let Some(q) = f.paras.last_mut() { piece(r, &mut q.text); }
                 }
             }
-            Event::Text => if let Some(q) = f.paras.last_mut() && q.text.len() <= TEXT { squeezed(&r.text, &mut q.text); },
+            Event::Text => if let Some(q) = f.paras.last_mut() && q.text.len() <= TEXT { apart(&mut q.text, &r.text, sets.last().copied().flatten(), &mut q.set); squeezed(&r.text, &mut q.text); },
             Event::End => match r.name.as_str() {
+                "span" => { sets.pop(); }
                 "p" | "h" => if let Some(q) = f.paras.pop() {
                     if is_title && page.is_some() { if !title.is_empty() { title.push(' '); } title.push_str(&q.text); }
                     else if page.is_none() || !q.text.trim().is_empty() {
@@ -663,6 +763,7 @@ fn open_text(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
 fn open_sheets(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
     let (mut left, mut row, mut col, mut rows, mut times) = (CELLS, 0u32, 0u32, 1u32, 1u32);
     let (mut cells, mut text, mut value, mut right, mut deep) = (vec![], String::new(), None, false, 0u32);
+    let (mut sets, mut was) = (Vec::<Set>::new(), None);
     let many = |r: &Reader, k| r.attr(k).and_then(|n| n.parse::<u32>().ok()).unwrap_or(1).max(1);
     loop {
         match r.next() {
@@ -684,13 +785,15 @@ fn open_sheets(r: &mut Reader, looks: &Looks, doc: &Mutex<Doc>) {
                     value = r.attr("value").and_then(|v| v.parse::<f64>().ok());
                     text.clear();
                 }
-                "p" => { deep += 1; if !text.is_empty() { text.push('\n'); } }
+                "p" => { deep += 1; sets.clear(); was = None; if !text.is_empty() { text.push('\n'); } }
+                "span" if deep > 0 => { let s = looks.set.get(r.attr("style-name").unwrap_or("")).copied().or(sets.last().copied().flatten()); if sets.len() < 1000 { sets.push(s); } }
                 _ if deep > 0 => { piece(r, &mut text); }
                 _ => {}
             },
-            Event::Text if deep > 0 && text.len() < CELL * 4 => squeezed(&r.text, &mut text),
+            Event::Text if deep > 0 && text.len() < CELL * 4 => { apart(&mut text, &r.text, sets.last().copied().flatten(), &mut was); squeezed(&r.text, &mut text); }
             Event::End => match r.name.as_str() {
                 "p" => deep = deep.saturating_sub(1),
+                "span" => { sets.pop(); }
                 "table-cell" | "covered-table-cell" => {
                     // It nearly always says how it's shown.
                     let s = if text.is_empty() { value.take().map_or(String::new(), |v| numbers::shown("General", v, false)) } else { cell(&text) };
@@ -745,6 +848,24 @@ mod tests {
     }
 
     #[test]
+    fn formulas_say_the_same_on_one_line() {
+        let t = |s: &str| format!("<m:r><w:rPr/><m:t>{s}</m:t></m:r>");
+        let up = |a: &str, b: &str| format!("<m:sSup><m:sSupPr><m:ctrlPr/></m:sSupPr><m:e>{a}</m:e><m:sup>{b}</m:sup></m:sSup>");
+        let part = |a: &str, b: &str| format!("<m:f><m:num>{a}</m:num><m:den>{b}</m:den></m:f>");
+        for (m, want) in [
+            (up(&t("10"), &t("5")), "共 10^5 3"), (part(&t("1"), &t("2")), "共 1/2 3"), (t("1") + &part(&t("1"), &t("2")), "共 1 1/2 3"), (up(&t("10"), &t("-5")) + &t("m"), "共 10^(-5)m 3"),
+            (part(&t("a+b"), &up(&t("c"), &t("2"))), "共 (a+b)/(c^2) 3"), (up(&format!("<m:d><m:e>{}</m:e></m:d>", t("a+b")), &t("2")), "共 (a+b)^2 3"), (format!("<m:rad><m:radPr><m:degHide/></m:radPr><m:deg/><m:e>{}</m:e></m:rad>", t("2")), "共 √2 3"),
+            (format!("<m:nary><m:e>{}</m:e></m:nary>", t("5")) + &t("7"), "共 … 3"), (format!("<m:f><m:fPr><m:type m:val=\"noBar\"/></m:fPr><m:num>{0}</m:num><m:den>{0}</m:den></m:f>", t("5")), "共 … 3"), (part("", &t("2")), "共 … 3"), (t("x=1"), "共 x=1 3"),
+        ] {
+            let b = format!("<w:document><w:body><w:p><w:r><w:t>共 </w:t></w:r><m:oMathPara><m:oMath>{m}</m:oMath></m:oMathPara><w:r><w:t>3</w:t></w:r></w:p></w:body></w:document>");
+            assert_eq!(got(Kind::Words, &[("word/document.xml", &b)]).1.text, want);
+        }
+        let run = |s: &str, how: &str| format!("<w:r><w:rPr><w:vertAlign w:val=\"{how}\"/></w:rPr><w:t>{s}</w:t></w:r>");
+        let b = [("10", ""), ("5", "superscript"), ("0", "superscript"), ("3 m", ""), ("2", "superscript"), (" H", ""), ("2", "subscript"), ("O 5", ""), ("th", "superscript")].map(|(s, h)| run(s, h)).concat();
+        assert_eq!(got(Kind::Words, &[("word/document.xml", &format!("<w:document><w:body><w:p>{b}</w:p></w:body></w:document>"))]).1.text, "10^50 3 m^2 H2O 5th");
+    }
+
+    #[test]
     fn a_sheet_is_a_grid() {
         let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>1</v></c></row><row r="2"><c r="A2" s="1"><v>45321</v></c><c r="C2"><f>1+1</f><v>2</v></c></row><row r="3" hidden="1"><c r="A3"><v>9</v></c></row><row r="5"><c r="A5" t="inlineStr"><is><t>尾</t></is></c><c r="C5"><v>12</v></c></row></sheetData></worksheet>"#;
         let (e, t) = got(Kind::Sheets, &[("xl/_rels/workbook.xml.rels", &link(&[("a", "worksheet", "s1.xml"), ("b", "styles", "st.xml"), ("c", "sharedStrings", "ss.xml")])), ("xl/workbook.xml", r#"<workbook><sheet name="一" r:id="a"/><sheet name="二" state="hidden" r:id="a"/></workbook>"#),
@@ -757,6 +878,23 @@ mod tests {
         let s = |t: &str| format!(r#"<p:sld><p:sp><p:ph type="title"/><a:p><a:t>{t}</a:t></a:p></p:sp><p:sp><a:p><a:t>文</a:t></a:p></p:sp><p:sp><p:ph type="sldNum"/><a:p><a:t>7</a:t></a:p></p:sp></p:sld>"#);
         let (_, t) = got(Kind::Slides, &[("ppt/slides/slide1.xml", &s("后")), ("ppt/slides/slide2.xml", &s("先")), ("ppt/presentation.xml", r#"<p:presentation><p:sldId id="1" r:id="b"/><p:sldId id="2" r:id="a"/></p:presentation>"#), ("ppt/_rels/presentation.xml.rels", &link(&[("a", "slide", "slides/slide1.xml"), ("b", "slide", "slides/slide2.xml")]))]);
         assert_eq!(t.text, "1  先\n文\n\n2  后\n文");
+    }
+
+    #[test]
+    fn hidden_slides_stay_out() {
+        let s = |t: &str, how: &str| format!(r#"<p:sld {how}><p:sp><a:p><a:r><a:rPr/><a:t>{t}</a:t></a:r><a:r><a:rPr baseline="30000"/><a:t>2</a:t></a:r></a:p></p:sp></p:sld>"#);
+        let (_, t) = got(Kind::Slides, &[("ppt/slides/slide1.xml", &s("甲", "")), ("ppt/slides/slide2.xml", &s("乙", r#"show="0""#)), ("ppt/slides/slide3.xml", &s("丙", r#"show="1""#)), ("ppt/presentation.xml", r#"<p:presentation><p:sldId r:id="a"/><p:sldId r:id="b"/><p:sldId r:id="c"/></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels", &link(&[("a", "slide", "slides/slide1.xml"), ("b", "slide", "slides/slide2.xml"), ("c", "slide", "slides/slide3.xml")]))]);
+        assert_eq!(t.text, "1\n甲^2\n\n3\n丙^2");
+        let c = r#"<o:document-content><s:style s:name="h"><s:drawing-page-properties p:visibility="hidden"/></s:style><s:style s:name="u"><s:text-properties s:text-position="super 58%"/></s:style><o:body><o:presentation><d:page d:style-name="h"><t:p>藏</t:p></d:page><d:page><t:p>10<t:span t:style-name="u">5</t:span>8</t:p></d:page></o:presentation></o:body></o:document-content>"#;
+        assert_eq!(got(Kind::Open, &[("content.xml", c)]).1.text, "2\n10^5 8");
+    }
+
+    #[test]
+    fn dates_count_from_where_the_file_says() {
+        let of = |old: &str| got(Kind::Sheets, &[("xl/_rels/workbook.xml.rels", &link(&[("a", "worksheet", "s1.xml"), ("b", "styles", "st.xml")])), ("xl/workbook.xml", &format!(r#"<workbook><workbookPr date1904="{old}"/><sheet name="一" r:id="a"/></workbook>"#)), ("xl/st.xml", r#"<s><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></s>"#),
+            ("xl/s1.xml", r#"<worksheet><sheetData><row><c s="1" t="d"><v>2024-01-30</v></c><c t="d"><v>2024-01-30</v></c><c s="1"><v>1</v></c><c t="inlineStr"><is><r><t>10</t></r><r><rPr><vertAlign val="superscript"/></rPr><t>5</t></r></is></c></row></sheetData></worksheet>"#)]).1.text;
+        assert_eq!((of("0").as_str(), of("1").as_str()), ("2024/1/30  2024-01-30  1900/1/1  10^5", "2024/1/30  2024-01-30  1904/1/2  10^5"));
     }
 
     #[test]
