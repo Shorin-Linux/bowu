@@ -17,7 +17,11 @@ impl TrashItem {
     pub fn file(&self) -> Option<PathBuf> { Some(self.info.parent()?.parent()?.join("files").join(self.info.file_stem()?)) }
 }
 
-fn home() -> PathBuf { crate::data_dir().join("Trash") }
+fn home() -> PathBuf {
+    // Beside the test program.
+    if cfg!(test) { return std::env::current_exe().unwrap().with_file_name("bowu-core-tests").join("Trash"); }
+    crate::data_dir().join("Trash")
+}
 
 /// Where things are mounted, deepest first.
 fn mounts() -> Vec<PathBuf> {

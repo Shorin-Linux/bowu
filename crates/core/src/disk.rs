@@ -1,6 +1,7 @@
 //! Getting files onto the disk itself. `write` only fills memory, and the disk gets it whenever it can: a slow stick
 //! would still be busy minutes after everything is "copied", and what goes wrong then is told to nobody who doesn't ask.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::hash::{DefaultHasher, Hasher};
@@ -8,11 +9,12 @@ use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, TryRecvError};
 use std::time::{Duration, Instant};
 
-use crate::ops::Progress;
+use crate::ops::{Progress, times};
 
 const MB: u64 = 1 << 20;
 /// How much may be on its way to the disk, in what it writes in about half a second. Waiting for that can't be broken off.
@@ -31,9 +33,49 @@ const SOUND: [&str; 12] = ["ext3", "ext4", "btrfs", "xfs", "f2fs", "jfs", "bcach
 /// Nothing waits longer than this to be sent.
 const WHILE: Duration = Duration::from_millis(500);
 
+/// Something made here. A name can mean another file by the time it's to go again: an old one that was put back, or one that
+/// someone else gave that name.
+pub(crate) struct Made {
+    from: PathBuf, to: PathBuf, kind: fs::FileType, id: (u64, u64), len: u64, times: [(i64, i64); 2],
+    /// Its number or its times may not tell it from another one.
+    loose: bool,
+    vague: bool,
+    /// Given up already. Whatever has its name isn't looked at any more.
+    pub gone: Cell<bool>,
+}
+impl Made {
+    /// Whether it's still that one, as it was made. None if only a look inside can tell.
+    fn is(&self) -> Option<bool> {
+        let Ok(m) = self.to.symlink_metadata() else { return Some(false) };
+        if m.file_type() != self.kind { return Some(false); }
+        let same = (m.dev(), m.ino()) == self.id;
+        if self.kind.is_dir() { return Some(same || self.loose); }
+        if m.len() != self.len { return Some(false); }
+        if same && times(&m) == self.times && !self.vague { Some(true) } else if self.loose || self.vague { None } else { Some(false) }
+    }
+    /// Removes it, but only if it's that one, or no different from the original. Up to `spare` bytes are read to find out.
+    pub fn remove(&self, spare: &mut u64) {
+        if self.kind.is_dir() { if self.is() == Some(true) { fs::remove_dir(&self.to).ok(); } return; }
+        if self.is().unwrap_or_else(|| *spare >= self.len && { *spare -= self.len; self.like().unwrap_or(false) }) { fs::remove_file(&self.to).ok(); }
+    }
+    fn like(&self) -> io::Result<bool> {
+        if self.kind.is_symlink() { return Ok(fs::read_link(&self.from)? == fs::read_link(&self.to)?); }
+        let (mut a, mut b) = (File::open(&self.from)?, File::open(&self.to)?);
+        let (mut x, mut y) = (vec![0; 1 << 16], vec![0; 1 << 16]);
+        let mut left = self.len;
+        while left > 0 {
+            let n = left.min(x.len() as u64) as usize;
+            a.read_exact(&mut x[..n])?; b.read_exact(&mut y[..n])?;
+            if x[..n] != y[..n] { return Ok(false); }
+            left -= n as u64;
+        }
+        Ok(a.read(&mut x)? == 0)
+    }
+}
+
 /// What's made sure of together.
 #[derive(Default)]
-struct Batch { cost: u64, bytes: u64, made: Vec<PathBuf>, since: Option<Instant>, /** Whether it has more than files that share their data. */ filled: bool }
+struct Batch { cost: u64, bytes: u64, made: Vec<Rc<Made>>, since: Option<Instant>, /** Whether it has more than files that share their data. */ filled: bool }
 
 /// A place files are written to, and what isn't known to be on its disk yet.
 pub(crate) struct Disk<'a> {
@@ -75,6 +117,8 @@ pub(crate) struct Disk<'a> {
     pub open: usize,
     /// Sums up what's read of the original.
     pub sum: Option<DefaultHasher>,
+    /// How much may still be read to find out whether something is what was made.
+    pub spare: u64,
     until: Option<Instant>,
     buf: Vec<u8>,
 }
@@ -159,8 +203,9 @@ fn all(f: &File) -> i32 {
 use all as whole;
 #[cfg(test)]
 fn whole(f: &File) -> i32 {
-    // Stands for a disk that breaks: the name of its folder says at which batch.
+    // Stands for a disk that breaks: the name of its folder says at which batch. Or for one that's slow.
     let p = fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).unwrap_or_default();
+    if p.ends_with("slow") { std::thread::sleep(Duration::from_secs(2)); }
     let n = p.file_name().and_then(|n| n.to_str()?.strip_prefix("breaks-")?.parse::<usize>().ok());
     static SEEN: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(vec![]);
     if let Some(n) = n { let mut s = SEEN.lock().unwrap(); s.push(p.clone()); if s.iter().filter(|x| **x == p).count() == n { unsafe { *libc::__errno_location() = libc::EIO; } return -1; } }
@@ -191,30 +236,38 @@ impl<'a> Disk<'a> {
         let (kind, source) = top.as_ref().and_then(mounted).unwrap_or_default();
         // On a disk of its own, which the kernel knows.
         if kind == "fuseblk" { each = false; }
-        let (dark, quick) = (blind(&kind, dir), !each && quick(&source) && !(cfg!(test) && dir.to_string_lossy().contains("breaks-")));
+        let (dark, quick) = (blind(&kind, dir), !each && quick(&source) && !(cfg!(test) && (dir.to_string_lossy().contains("breaks-") || dir.ends_with("slow"))));
         let frail = !each && !SOUND.contains(&kind.as_str());
         if counts { p.blind.store(dark, Relaxed); }
-        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, until: None, buf: vec![] }
+        Disk { p, counts, top, fuse, each, room: if quick { ROOM.1 } else { ROOM.0 }, there: if quick { ALL } else { 0 }, limit: if quick { ROOM.1 } else { ROOM.0 }, now: Batch::default(), before: None, cloned: false, moves: false, frail, sent: 0, safe: 0, lost: false, full: false, cut: HashSet::new(), ways: HashMap::new(), open: 0, sum: None, spare: 64 * MB, until: None, buf: vec![] }
     }
 
     pub fn check(&self) -> io::Result<()> { self.p.check() }
     pub fn progress(&self) -> &'a Progress { self.p }
     fn count(&self, n: u64) { if self.counts { self.p.done.fetch_add(n, Relaxed); } }
-    fn add(&mut self, cost: u64, to: Option<&Path>) {
+    fn add(&mut self, cost: u64, to: Option<Rc<Made>>) {
         self.now.cost += cost;
         self.now.since.get_or_insert_with(Instant::now);
-        self.now.made.extend(to.map(Path::to_owned));
+        self.now.made.extend(to);
+    }
+    /// What `to` is now that it's made.
+    pub fn mark(&mut self, from: &Path, to: &Path, m: &fs::Metadata) -> Rc<Made> {
+        let t = times(m);
+        // Whole seconds, and it could have been changed in the same ones.
+        let vague = t[0].1 == 0 && t[1].1 == 0 && t[0].0.abs_diff(t[1].0) <= 2;
+        Rc::new(Made { from: from.to_owned(), to: to.to_owned(), kind: m.file_type(), id: (m.dev(), m.ino()), len: m.len(), times: t, loose: self.ways(m, to).0, vague, gone: Cell::new(false) })
     }
     /// A folder was made, or a link, which has to go again if it's lost.
-    pub fn made(&mut self, link: Option<&Path>) { self.add(FILE, link); }
+    pub fn made(&mut self, link: Option<Rc<Made>>) { self.add(FILE, link); }
     /// Shares its data with the original, which is there already. That's enough for a copy, but the disk may forget the new
     /// name and still remember that the old one was removed: btrfs does when someone syncs only the old one's folder.
-    pub fn cloned(&mut self, f: &File, to: &Path, n: u64) -> io::Result<()> {
+    pub fn cloned(&mut self, f: &File, from: &Path, to: &Path, n: u64) -> io::Result<Rc<Made>> {
         self.cloned = true;
         if self.moves && self.each { let r = sync(f); self.target(r)?; }
-        if self.moves { self.add(FILE, Some(to)); }
+        let made = self.mark(from, to, &f.metadata()?);
+        if self.moves { self.add(FILE, Some(made.clone())); }
         self.count(n);
-        Ok(())
+        Ok(made)
     }
     /// Whether the numbers of files on `m`'s file system can't be told by, unless they're open: FAT and what programs serve
     /// give them out anew, SMB may. And whether it's served from elsewhere, with a clock of its own.
@@ -254,7 +307,7 @@ impl<'a> Disk<'a> {
     }
 
     /// Fills the new file `to`, and counts what's on the disk of it. `last` sets what else there is to a file.
-    pub fn write(&mut self, src: &mut File, dst: File, to: &Path, len: u64, last: impl FnOnce(&File)) -> io::Result<()> {
+    pub fn write(&mut self, src: &mut File, dst: File, (from, to): (&Path, &Path), len: u64, last: impl FnOnce(&File)) -> io::Result<Rc<Made>> {
         self.buf.resize(MB as usize, 0);
         // Written, on its way, and there.
         let (mut at, mut sent, mut sure) = (0, 0, 0);
@@ -288,21 +341,26 @@ impl<'a> Disk<'a> {
             if let Some((tx, rx)) = other { drop(tx); for r in rx { let (n, _) = r?; sure += n; self.count(n); } }
             self.p.check()
         });
-        if unread { return r; }
+        if unread { r?; unreachable!(); }
         self.target(r)?;
         last(&dst);
+        let own = dst.metadata();
+        let mut own = self.target(own)?;
         let rest = at - sure;
         if self.each {
             // Some only send it when it's closed.
             let r = sync(&dst).and_then(|()| close(dst)).and_then(|()| if self.fuse && to.symlink_metadata()?.len() < at { Err(io::Error::other("没有完整写入")) } else { Ok(()) });
             self.target(r)?;
             self.count(rest);
-            return Ok(());
+            // Whoever serves it may set its times only now.
+            if let Ok(m) = to.symlink_metadata() && (m.dev(), m.ino(), m.len()) == (own.dev(), own.ino(), own.len()) { own = m; }
+            return Ok(self.mark(from, to, &own));
         }
         if sure > 0 { let r = sync(&dst); self.target(r)?; self.count(rest); } else { self.now.bytes += at; self.now.cost += at; }
         self.now.filled = true;
-        self.add(FILE, Some(to));
-        Ok(())
+        let made = self.mark(from, to, &own);
+        self.add(FILE, Some(made.clone()));
+        Ok(made)
     }
 
     /// Sends off what's saved up once that's enough, after the last batch is there.
@@ -342,10 +400,10 @@ impl<'a> Disk<'a> {
         self.limit = fits.clamp(ROOM.0 as f64, (self.there / 16).clamp(ROOM.0, 512 * MB) as f64) as u64;
         Ok(())
     }
-    /// What isn't known to be there goes, and nothing after it is believed.
+    /// What isn't known to be there goes, unless the original is gone, and nothing after it is believed.
     fn lose(&mut self) {
         self.lost = true;
-        for b in self.before.take().map(|b| b.0).into_iter().chain([std::mem::take(&mut self.now)]) { for f in b.made { fs::remove_file(f).ok(); } }
+        for b in self.before.take().map(|b| b.0).into_iter().chain([std::mem::take(&mut self.now)]) { for f in b.made { if !f.gone.get() && f.from.symlink_metadata().is_ok() { f.remove(&mut self.spare); } } }
     }
 }
 

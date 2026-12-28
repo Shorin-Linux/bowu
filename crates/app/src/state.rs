@@ -194,7 +194,7 @@ impl Undo {
             }
             Undo::Made(v) => { let (gone, e) = ops::to_trash(&v, p); errors.extend(e); Undo::Trash(gone) }
             Undo::Trash(v) => {
-                errors.extend(ops::restore(v.clone(), p).err());
+                errors.extend(ops::restore(v.clone(), p));
                 Undo::Made(v.iter().map(|i| i.original_path()).filter(|p| p.symlink_metadata().is_ok()).collect())
             }
             Undo::All(v) => Undo::All(v.into_iter().rev().map(|u| u.back(p, errors)).collect()),
@@ -597,7 +597,6 @@ impl App {
         self.load(true);
     }
 
-    /// The jobs worth waiting for. Reaching a server isn't: it may never answer, and nothing is lost.
     pub fn jobs_open(&self) -> bool { matches!(self.listed, Listed::Own | Listed::Open) && !self.jobs.is_empty() }
     pub fn flip_jobs(&mut self) { self.listed = if self.jobs_open() { Listed::Shut } else { Listed::Open }; }
     /// Opens the list once something takes its time, and forgets about it when all is done. Says when to look again.
@@ -610,6 +609,7 @@ impl App {
         if left.is_zero() { self.listed = Listed::Own; return None; }
         Some(left)
     }
+    /// The jobs worth waiting for. Reaching a server isn't: it may never answer, and nothing is lost.
     pub fn at_work(&self) -> impl Iterator<Item = &Job> { self.jobs.iter().filter(|j| j.label != "正在连接") }
     /// Closes the window, but asks first if something is still going on.
     pub fn ask_to_close(&mut self, tx: &mut Tx) {
@@ -1233,7 +1233,7 @@ impl App {
         let items = self.trash_items(&v);
         let in_trash = self.tab().loc == Loc::Trash;
         let (id, p) = self.job_for("正在删除", &v);
-        self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items, &p).err().into_iter().collect() } else { ops::delete(&v, &p) })));
+        self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items, &p) } else { ops::delete(&v, &p) })));
     }
 
     fn trash_items(&self, v: &[PathBuf]) -> Vec<TrashItem> { self.tab().trash.iter().filter(|i| ops::trash_file(i).is_some_and(|p| v.contains(&p))).cloned().collect() }
@@ -1244,13 +1244,13 @@ impl App {
         let items = self.trash_items(&self.chosen_paths());
         let (id, p) = self.job("正在还原");
         self.jobs.last_mut().unwrap().on = vec!["/".into()];
-        self.spawn(move || Some(Msg::Refresh(id, ops::restore(items, &p).err().into_iter().collect())));
+        self.spawn(move || Some(Msg::Refresh(id, ops::restore(items, &p))));
     }
 
     pub fn empty_trash(&mut self) {
         let (id, p) = self.job("正在清空回收站");
         self.jobs.last_mut().unwrap().on = vec!["/".into()];
-        self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().and_then(|v| ops::purge(v, &p)).err().into_iter().collect())));
+        self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().map_or_else(|e| vec![e], |v| ops::purge(v, &p)))));
     }
 
     /// Remembers something to undo. What was undone before can't be redone after it.
@@ -2121,8 +2121,10 @@ fn brief(errors: Vec<String>) -> String {
     let split = |e: &str| e.rsplit_once('：').map_or((String::new(), e.to_owned()), |(a, b)| (a.to_owned(), b.to_owned()));
     let mut many: HashMap<String, usize> = HashMap::new();
     for e in &errors { *many.entry(split(e).1).or_default() += 1; }
+    // A few are named one by one.
+    let most = if errors.len() > 8 { 1 } else { 3 };
     for (of, what) in errors.iter().map(|e| split(e)) {
-        match v.iter_mut().find(|x| x.1 == what && many[&what] > 3) { Some(x) => x.2 += 1, None => v.push((of, what, 1)) }
+        match v.iter_mut().find(|x| x.1 == what && many[&what] > most) { Some(x) => x.2 += 1, None => v.push((of, what, 1)) }
     }
     let more: usize = v.iter().skip(8).map(|x| x.2).sum();
     let mut s: Vec<String> = v.into_iter().take(8).map(|(of, what, n)| match (&of[..], n) { ("", _) => what, (_, 1) => format!("{of}：{what}"), _ => format!("{of} 等 {n} 项：{what}") }).collect();
@@ -2269,6 +2271,8 @@ pub mod tests {
         assert_eq!(all(same), "写入失败：坏了\n已移动 1 项，99 项未移动\n/a/0 等 99 项：权限不足\n/b：别的");
         assert_eq!(all((0..3).map(|i| format!("/a/{i}：权限不足")).collect()), "/a/0：权限不足\n/a/1：权限不足\n/a/2：权限不足");
         assert_eq!(all((0..12).map(|i| format!("/a：{i}")).collect()).lines().last(), Some("还有 4 个错误"));
+        // With many of them two of a kind are enough.
+        assert_eq!(all((0..12).map(|i| format!("/a/{i}：{}", i / 2)).collect()).lines().count(), 6);
     }
 
     #[test]
