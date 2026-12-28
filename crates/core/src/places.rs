@@ -2,6 +2,7 @@
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::drives::{self, Drive};
 
@@ -45,6 +46,36 @@ impl Place {
 
 fn place(label: impl Into<String>, icon: &'static str, target: Target) -> Place {
     Place { label: label.into(), icon, target, eject: None, drive: None }
+}
+
+/// What the user's language calls one of their folders, if that still has the name it came with.
+fn called(name: &str) -> Option<String> {
+    static WORDS: OnceLock<Vec<(String, String)>> = OnceLock::new();
+    if !["Desktop", "Documents", "Downloads", "Music", "Pictures", "Public", "Templates", "Videos"].contains(&name) { return None; }
+    let words = WORDS.get_or_init(|| {
+        let var = |v: &str| std::env::var(v).ok().filter(|s| !s.is_empty());
+        languages(["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| var(v)).as_deref(), var("LANGUAGE").as_deref()).iter()
+            .find_map(|l| crate::data_dirs().iter().find_map(|d| std::fs::read(d.join("locale").join(l).join("LC_MESSAGES/xdg-user-dirs.mo")).ok())).map(|b| catalogue(&b)).unwrap_or_default()
+    });
+    words.iter().find(|w| w.0 == name).map(|w| w.1.clone()).filter(|s| !s.is_empty())
+}
+
+/// The languages to look for, up to English, which needs no translation.
+fn languages(locale: Option<&str>, wished: Option<&str>) -> Vec<String> {
+    let bare = |s: &str| s.split(['.', '@']).next().unwrap_or("").to_owned();
+    let own = bare(locale.unwrap_or("C"));
+    if own == "C" || own == "POSIX" { return vec![]; }
+    wished.map_or_else(|| vec![own], |w| w.split(':').map(bare).collect()).into_iter().filter(|l| !l.is_empty() && !l.contains('/'))
+        .take_while(|l| l != "en" && !l.starts_with("en_")).flat_map(|l| match l.split_once('_') { Some((s, _)) => vec![l.clone(), s.to_owned()], None => vec![l] }).collect()
+}
+
+/// What a gettext file translates, in plain UTF-8. Nothing if it's damaged.
+fn catalogue(b: &[u8]) -> Vec<(String, String)> {
+    let little = match b.get(..4) { Some([0xde, 0x12, 0x04, 0x95]) => true, Some([0x95, 0x04, 0x12, 0xde]) => false, _ => return vec![] };
+    let n = |at: usize| b.get(at..at.checked_add(4)?).map(|v| { let v = v.try_into().unwrap(); (if little { u32::from_le_bytes(v) } else { u32::from_be_bytes(v) }) as usize });
+    let word = |table: usize, i: usize| { let at = table.checked_add(i * 8)?; let from = n(at + 4)?; std::str::from_utf8(b.get(from..from.checked_add(n(at)?)?)?).ok().map(str::to_owned) };
+    let (Some(count), Some(from), Some(to)) = (n(8), n(12), n(16)) else { return vec![] };
+    (0..count.min(b.len() / 16)).filter_map(|i| Some((word(from, i)?, word(to, i)?))).collect()
 }
 
 /// Name in user-dirs.dirs, full-size icon, sidebar icon.
@@ -92,7 +123,8 @@ fn plain(special: &[(PathBuf, &'static str, &'static str)], bookmarks: &str) -> 
     let home = crate::home();
     let mut v = vec![place("计算机", "computer-symbolic", Target::Remote("computer:///".into())), place(home.file_name().unwrap_or_default().to_string_lossy(), "user-home-symbolic", Target::Dir(home.clone()))];
     if let Some((p, _, icon)) = special.iter().find(|d| d.1 == "user-desktop").filter(|d| d.0.is_dir()) {
-        v.push(place(p.file_name().unwrap_or_default().to_string_lossy(), icon, Target::Dir(p.clone())));
+        let name = p.file_name().unwrap_or_default().to_string_lossy();
+        v.push(place(called(&name).unwrap_or_else(|| name.into_owned()), icon, Target::Dir(p.clone())));
     }
     v.push(place("最近访问", "document-open-recent-symbolic", Target::Recent));
     v.push(place("回收站", "user-trash-symbolic", Target::Trash));
@@ -102,8 +134,11 @@ fn plain(special: &[(PathBuf, &'static str, &'static str)], bookmarks: &str) -> 
         if uri.is_empty() { continue; }
         v.push((match crate::from_uri(uri) {
             Some(p) => {
-                let label = label.map_or_else(|| p.file_name().unwrap_or(p.as_os_str()).to_string_lossy().into_owned(), str::to_owned);
-                let icon = special.iter().find(|d| d.0 == p).map_or("folder-symbolic", |d| d.2);
+                let name = p.file_name().unwrap_or(p.as_os_str()).to_string_lossy();
+                let known = special.iter().find(|d| d.0 == p);
+                // Some write the folder's name as its label, which is no name the user gave it.
+                let label = match label { Some(l) if l != name => l.to_owned(), _ => known.and_then(|_| called(&name)).unwrap_or_else(|| name.into_owned()) };
+                let icon = known.map_or("folder-symbolic", |d| d.2);
                 place(label, icon, Target::Dir(p))
             }
             None => place(label.map_or_else(|| crate::remote::address(uri).uri, str::to_owned), "folder-remote-symbolic", Target::Remote(uri.into())),
@@ -321,6 +356,24 @@ mod tests {
     fn recent_files_newest_first() {
         let s = r#"<xbel><bookmark href="file:///a%20b" added="1" modified="2026-01-01T00:00:00Z"><info/></bookmark><bookmark href="https://x/" modified="2027"></bookmark><bookmark href="file:///c&amp;d" modified="2026-02-01T00:00:00Z">"#;
         assert_eq!(parse_recent(s), [Path::new("/c&d"), Path::new("/a b")]);
+    }
+    #[test]
+    fn folders_are_called_what_the_language_calls_them() {
+        let l = |a, b| languages(a, b).join(" ");
+        assert_eq!(l(Some("zh_CN.UTF-8"), None), "zh_CN zh");
+        assert_eq!(l(Some("de_AT.UTF-8@euro"), Some("fr:zh_TW:en:ja")), "fr zh_TW zh");
+        assert_eq!([l(Some("en_US.UTF-8"), None), l(Some("C.UTF-8"), Some("zh_CN")), l(None, None), l(Some("zh_CN"), Some("en_US:zh_CN")), l(Some("../x"), None)], ["", "", "", "", ""]);
+        // Two words in either byte order, and nothing but what's whole when it's cut off anywhere.
+        for big in [false, true] {
+            let n = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };
+            let mut b: Vec<u8> = [0x9504_12de, 0, 2, 28, 44, 0, 0, 5, 60, 7, 66, 6, 74, 6, 81].into_iter().flat_map(n).collect();
+            b.extend("Music\0Desktop\0音乐\0桌面\0".bytes());
+            let all = [("Music", "音乐"), ("Desktop", "桌面")].map(|(a, b)| (a.to_owned(), b.to_owned()));
+            assert_eq!(catalogue(&b), all);
+            for i in 0..b.len() - 1 { assert!(catalogue(&b[..i]).iter().all(|w| all.contains(w))); }
+            for i in 0..60 { let mut b = b.clone(); b[i] = 255; catalogue(&b); }
+        }
+        assert_eq!(called("Photos"), None);
     }
     /// The places as short names, bookmarks in small letters.
     fn seen(v: &[Lined]) -> String { v.iter().map(|(p, n)| match (n, &p.target) { (Some(_), Target::Dir(d)) => d.display().to_string().replace('/', ""), (Some(_), _) => "net".into(), (_, Target::Remote(_)) => "PC".into(), (_, Target::Dir(_)) => "HOME".into(), (_, Target::Recent) => "RECENT".into(), _ => "TRASH".into() }).collect::<Vec<_>>().join(" ") }
