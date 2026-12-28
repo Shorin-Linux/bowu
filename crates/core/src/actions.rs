@@ -85,7 +85,18 @@ fn kind(f: &File) -> Result<&'static str, String> {
     KINDS.iter().find(|(at, m, _)| b[..n].get(*at..).is_some_and(|b| b.starts_with(m))).map(|k| k.2).ok_or("无法读取图片".into())
 }
 
-/// An open picture for ImageMagick, which could read something into the file's own name. It stays readable when that's deleted.
+const SRGB: &[u8] = include_bytes!("srgb.icc");
+/// Tells ImageMagick to turn the colours into sRGB, by the picture's own profile if it has one. That can't go with what they become.
+fn to_srgb(icc: &str) -> Vec<&str> { vec!["-intent", "relative", "-profile", icc, "-colorspace", "sRGB", "+profile", "icc"] }
+
+/// A file that's nowhere on the disk.
+fn in_memory(b: &[u8]) -> io::Result<File> {
+    let mut f = File::from(rustix::fs::memfd_create("bowu", rustix::fs::MemfdFlags::CLOEXEC)?);
+    f.write_all(b)?;
+    Ok(f)
+}
+
+/// An open file for ImageMagick, which could read something into the file's own name. It stays readable when that's deleted.
 fn named(kind: &str, f: &File) -> String { format!("{kind}:/proc/{}/fd/{}", std::process::id(), f.as_raw_fd()) }
 
 /// Why something couldn't be read or written, in a few words.
@@ -106,8 +117,14 @@ pub fn to_png(files: &[PathBuf], p: &Progress) -> Report {
     let one = |f: &PathBuf| -> Result<PathBuf, String> {
         let input = File::open(f).map_err(plain)?;
         let from = named(kind(&input)?, &input);
+        let first = format!("{from}[0]");
+        let colours = Command::new("magick").args(["identify", "-ping", "-format", "%[colorspace]", &first]).stdin(Stdio::null()).output().map_err(plain)?.stdout;
+        // Colours for print, and greys with a profile of their own, become what the screen shows. Others keep their profile.
+        let srgb = if [&b"CMYK"[..], b"Gray"].contains(&&colours[..]) { Some(in_memory(SRGB).map_err(plain)?) } else { None };
+        let icc = srgb.as_ref().map(|f| named("icc", f));
+        let turn = icc.as_ref().map_or(vec![], |i| to_srgb(i));
         // PNG has no rotation tag, so turn the picture itself.
-        let o = Command::new("magick").args(["-background", "none", &from, "-delete", "1--1", "-auto-orient", "png:-"]).stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
+        let o = Command::new("magick").args(["-background", "none", &from, "-delete", "1--1", "-auto-orient"]).args(turn).arg("png:-").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
         if !o.status.success() || o.stdout.is_empty() { return Err(String::from_utf8_lossy(&o.stderr).lines().next().unwrap_or("转换失败").into()); }
         ops::save_new(f.parent().unwrap_or(Path::new("/")), &format!("{}.png", stem(f)), &o.stdout).map_err(plain)
     };
@@ -250,8 +267,8 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
         let mut args = vec!["-limit".into(), "memory".into(), limit.to_string(), format!("{from}[0]"), "-auto-orient".into()];
         // Its own profile says what the colours are, and it can't go with the RGB they become.
         if colours != "sRGB" {
-            fs::write(tmp.join("srgb.icc"), include_bytes!("srgb.icc")).map_err(plain)?;
-            args.extend(["-intent", "relative", "-profile", "icc:srgb.icc", "-colorspace", "sRGB", "+profile", "icc"].map(Into::into));
+            fs::write(tmp.join("srgb.icc"), SRGB).map_err(plain)?;
+            args.extend(to_srgb("icc:srgb.icc").into_iter().map(Into::into));
         }
         // Upright, as PNG has no rotation tag.
         args.extend(["-depth".into(), "8".into(), format!("{to}:in.png")]);
@@ -587,6 +604,23 @@ mod tests {
         let s = run(Command::new("magick").arg(&r.made[0].1).args(["-format", "%[fx:255*mean.r] %[fx:255*mean.g] %[fx:255*mean.b]", "info:"]));
         let v: Vec<f64> = s.split(' ').map(|n| n.parse().unwrap()).collect();
         assert!(v.iter().zip([132.0, 84.0, 78.0]).all(|(a, b)| (a - b).abs() < 4.0), "{s}");
+    }
+
+    #[test]
+    fn a_png_has_the_right_colours() {
+        let icc = Path::new("/usr/share/ghostscript/iccprofiles");
+        if find_program("magick").is_none() || !icc.exists() { return; }
+        let t = tempfile::tempdir().unwrap();
+        let run = |c: &mut Command| { let o = c.output().unwrap(); assert!(o.status.success(), "{o:?}"); String::from_utf8(o.stdout).unwrap() };
+        let look = |f: &Path| run(Command::new("magick").arg(f).args(["-format", "%[fx:255*mean.r] %#", "info:"]));
+        for (profile, red) in [("default_cmyk.icc", Some(132.0)), ("sgray.icc", Some(97.0)), ("a98.icc", None)] {
+            let f = t.path().join(format!("{profile}.tiff"));
+            run(Command::new("magick").args(["-size", "30x20", "xc:rgb(132,84,78)", "-profile"]).arg(icc.join("srgb.icc")).arg("-profile").arg(icc.join(profile)).arg(&f));
+            let r = to_png(&[f.clone()], &Progress::default());
+            let (png, there) = (&r.made[0].1, look(&r.made[0].1));
+            let kept = fs::read(png).unwrap().windows(4).any(|w| w == b"iCCP");
+            match red { Some(n) => assert!(!kept && (there.split(' ').next().unwrap().parse::<f64>().unwrap() - n).abs() < 4.0, "{profile}: {there}"), None => assert!(kept && there == look(&f), "{profile}: {there}") }
+        }
     }
 
     #[test]
