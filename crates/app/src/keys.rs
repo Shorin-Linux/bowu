@@ -47,7 +47,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
                 ('1', _) => Cmd::View(View::Icons), ('2', _) => Cmd::View(View::List), ('3', _) => Cmd::View(View::Columns),
                 ('w', false) => { let i = s.cur; s.close_tab(i, tx); return true; }
                 ('q', false) if s.choose.is_some() => { s.leave(); return true; }
-                ('q', false) => { s.close(tx); return true; }
+                ('q', false) => { s.ask_to_close(tx); return true; }
                 ('f', false) => { start_search(s); return true; }
                 ('l', false) => { focus_path(s); return true; }
                 _ => return false,

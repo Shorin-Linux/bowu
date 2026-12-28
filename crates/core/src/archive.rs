@@ -54,6 +54,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     let mime = crate::mime::of_name(&name);
     let single = SINGLE.contains(&mime);
     let tmp = match TempDir::new(dir) { Ok(t) => t, Err(e) => return other(format!("不能写入“{}”：{e}", dir.display())) };
+    let disk = fs::File::open(dir);
     let mut c;
     match (seven(), bsdtar()) {
         (s, Some(b)) if TARS.contains(&mime) || s.is_none() && !single => { c = Command::new(b); c.arg("-xf").arg(a).arg("-C").arg(tmp.path()); }
@@ -77,6 +78,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     let inside: Vec<PathBuf> = fs::read_dir(tmp.path()).into_iter().flatten().flatten().map(|e| e.path()).collect();
     if inside.is_empty() && !ok { return other(reason(&out)); }
     let mut failed = (!ok).then(|| Failed::Other(format!("部分内容解压失败：\n{}", reason(&out))));
+    if let Err(e) = disk.and_then(|d| crate::disk::settle(&d, p)) { return if p.cancel.load(Relaxed) { (vec![], None) } else { other(format!("写入失败：{e}")) }; }
     let folder = stem(&name);
     let moves: Vec<(PathBuf, String)> = match &inside[..] {
         _ if here || single => inside.iter().map(|f| (f.clone(), f.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect(),
@@ -174,6 +176,7 @@ pub fn create(files: &[PathBuf], dir: &Path, name: &str, format: usize, password
     if p.cancel.load(Relaxed) { return Ok(None); }
     // An archive with something missing would look complete, so there's none at all.
     if !ok { return Err(reason(&text)); }
+    if let Err(e) = crate::disk::written(&out, p) { return if p.cancel.load(Relaxed) { Ok(None) } else { Err(format!("写入失败：{e}")) }; }
     ops::place(&out, dir, &format!("{name}.{ending}")).map(Some).map_err(|e| e.to_string())
 }
 

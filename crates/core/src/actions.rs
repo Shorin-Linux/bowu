@@ -106,7 +106,7 @@ fn each(files: &[PathBuf], p: &Progress, make: impl Fn(&Path, &Path, f64, u64) -
         let x = TempDir::new(dir).map_err(|e| e.to_string()).and_then(|t| {
             let seconds = probe(f).map_or(0.0, |i| i.seconds);
             let (from, name) = make(f, t.path(), seconds, base)?;
-            ops::place(&from, dir, &name).map_err(|e| e.to_string())
+            crate::disk::written(&from, p).and_then(|()| ops::place(&from, dir, &name)).map_err(|e| e.to_string())
         });
         if p.cancel.load(Relaxed) { r.cancelled = true; break; }
         match x { Ok(to) => r.made.push((f.clone(), to)), Err(e) => r.errors.push(format!("{}：{e}", f.file_name().unwrap_or_default().to_string_lossy())) }

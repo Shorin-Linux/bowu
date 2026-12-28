@@ -38,5 +38,6 @@ fn main() {
     let r = bowu_ui::window::run(id, &title, parent.as_deref(), size, (480, 320), &family, |w| { if choose.is_none() { cli::listen(w.waker()); } state::App::new(theme, w.waker(), choose, places) });
     // The window may have gone without asking.
     bowu_core::drives::finish();
+    state::wait_for_jobs();
     if let Err(e) = r { eprintln!("bowu: {e}"); std::process::exit(1); }
 }

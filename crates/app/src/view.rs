@@ -84,7 +84,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let b = &mut s.ui.side[2];
     match at { Some(at) => b.update(at, on), None => b.off() }
     let s = &*s;
-    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l) }));
+    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l, p, w - SIDE) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l, w)).child(main);
     root = root.children(s.ui.sort().map(|d| lifted(s, &l, d)));
     let f = &s.ui.fades;
@@ -312,16 +312,35 @@ fn footer(s: &App, l: &Look, c: &Choose, w: f32) -> El {
         .child(if on { main.hover(a(l.view, 0.15)).on_press(Act::Accept) } else { main }))
 }
 
-fn status(s: &App, l: &Look) -> El {
+fn status(s: &App, l: &Look, p: &mut Painter, w: f32) -> El {
     let mode = s.tab().visual.as_ref().map(|_| row().h(20.0).px(8.0).center().radius(6.0).fill(l.accent).child(text("可视", l.small * 0.95, l.accent_text)));
-    let r = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
+    let own = |on: bool| row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(if on { s.ui.status.clone().unwrap_or_default() } else { String::new() }, l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
     match &s.jobs[..] {
-        [] => r,
-        [j] => r.child(text(done(j).map_or(j.label.into(), |f| format!("{} {:.0}%", j.label, f * 100.0)), l.small, l.text)).child(bar(l, done(j).unwrap_or(0.0), 90.0)).child(stop(s, l, j)),
+        [] => own(true),
+        [j] => {
+            const BAR: f32 = 110.0;
+            let k = s.scale.get();
+            let mut wide = |t: &str| (p.line(t, Style { size: (l.small * k * 64.0) as i32, bold: false, mono: false }).width / k).ceil() + 1.0;
+            // The edges, the gaps, the bar and the button are always there.
+            let (name, room, least) = (named(j), w - 24.0 - 46.0 - BAR - 22.0 - if s.tab().visual.is_some() { 60.0 } else { 0.0 }, wide(j.label));
+            // First the name gets shorter, then the speed goes, and then the time.
+            let (mut end, mut name_w) = (String::new(), 0.0);
+            for i in 0..3 {
+                end = says(j, i);
+                name_w = wide(&name).min(room - wide(&end));
+                if name_w >= least { break; }
+            }
+            // Too little of a name says nothing.
+            let name = if name_w < (least + 40.0).min(wide(&name)) { name_w = least; j.label.into() } else { name };
+            // In steps, so it doesn't shift with every digit.
+            let n = (wide(&end) / 12.0).ceil() * 12.0;
+            // The folder's own words go before only their first letters are left.
+            own(room - name_w - n > 60.0).child(row().gap(6.0).child(text(name, l.small, l.text).w(name_w).cut(Cut::Middle)).child(text(end, l.small, l.text).w(n))).child(bar(l, done(j).unwrap_or(0.0), BAR)).child(stop(s, l, j))
+        }
         all => {
             let f = all.iter().filter_map(done).sum::<f32>() / all.len() as f32;
-            r.child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if s.jobs_open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
-                .child(text(format!("{} 个任务 {:.0}%", all.len(), f * 100.0), l.small, l.text)).child(bar(l, f, 90.0)).child(glyph(s, if s.jobs_open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
+            own(true).child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if s.jobs_open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
+                .child(text(format!("{} 个任务 {}%", all.len(), ((f * 100.0) as u32).min(99)), l.small, l.text)).child(bar(l, f, 90.0)).child(glyph(s, if s.jobs_open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
         }
     }
 }
@@ -329,24 +348,42 @@ fn status(s: &App, l: &Look) -> El {
 /// How far a job is, once that's known.
 fn done(j: &Job) -> Option<f32> {
     let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
-    (total > 0).then(|| (done as f32 / total as f32).min(1.0))
+    (total > 0 && !j.progress.blind.load(Relaxed)).then(|| (done as f32 / total as f32).min(1.0))
+}
+fn named(j: &Job) -> String { if j.what.is_empty() { j.label.into() } else { format!("{} {}", j.label, j.what) } }
+/// How far it is, how fast, and how long it still takes, or less of that. It's never all done, as then it's gone.
+fn says(j: &Job, less: usize) -> String {
+    let Some(f) = done(j) else { return if j.progress.blind.load(Relaxed) { "正在写入".into() } else { String::new() } };
+    let mut v = vec![format!("{}%", ((f * 100.0) as u32).min(99))];
+    if let Some(p) = &j.pace && let Some((n, _)) = p.speed {
+        if less < 1 { v.push(speed(n)); }
+        if less < 2 && let Some(t) = p.left { v.push(format!("剩余 {}", time_left(t))); }
+    }
+    v.join("  |  ")
+}
+fn speed(n: u64) -> String {
+    let s = bowu_core::human_size(n);
+    // Two digits are enough to follow.
+    match s.split_once('.') { Some((a, b)) if a.len() > 1 => format!("{a}{}/s", &b[1..]), _ => format!("{s}/s") }
+}
+fn time_left(s: u64) -> String {
+    match (s / 3600, s % 3600 / 60) { (0, 0) => format!("{s} 秒"), (0, m) => format!("{m} 分钟"), (h, 0) => format!("{h} 小时"), (h, m) => format!("{h} 小时 {m} 分钟") }
 }
 fn bar(l: &Look, f: f32, w: f32) -> El { el().size(w, 5.0).radius(2.5).fill(l.field).child(el().size(w * f, 5.0).radius(2.5).fill(l.accent)) }
 fn stop(s: &App, l: &Look, j: &Job) -> El {
-    if j.progress.settled.load(Relaxed) || done(j).is_none() && !j.stops { return el().size(22.0, 22.0); }
+    if j.progress.settled.load(Relaxed) || j.progress.total.load(Relaxed) == 0 && !j.stops { return el().size(22.0, 22.0); }
     row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
 }
 
 /// Every running job, above the status bar.
 fn jobs(s: &App, l: &Look) -> El {
-    const W: f32 = 320.0;
+    const W: f32 = 400.0;
     col().key("job-list").pin(None, None, Some(12.0), Some(36.0)).w(W).max_h(360.0).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
         .children(s.jobs.iter().map(|j| {
-            let f = done(j);
             row().w_full().px(10.0).py(7.0).gap(10.0).center_y()
                 .child(col().grow(1.0).gap(6.0)
-                    .child(row().w_full().gap(8.0).child(text(format!("{} {}", j.label, j.what), l.small, l.text).grow(1.0).cut(Cut::Middle)).child(l.s(f.map_or(String::new(), |f| format!("{:.0}%", f * 100.0)))))
-                    .child(bar(l, f.unwrap_or(0.0), W - 64.0)))
+                    .child(row().w_full().gap(8.0).child(text(named(j), l.small, l.text).grow(1.0).cut(Cut::Middle)).child(l.s(says(j, 0))))
+                    .child(bar(l, done(j).unwrap_or(0.0), W - 64.0)))
                 .child(stop(s, l, j))
         }))
 }
@@ -682,6 +719,12 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         }
         Dialog::Delete(v) => (format!("永久删除{}？", names(v)), elsewhere(v, red).into_iter().chain([para("删除后无法恢复".into())]).collect(), vec![cancel(), danger("永久删除")]),
         Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text), ok("移到回收站")),
+        Dialog::Quit => {
+            let mut v: Vec<El> = s.at_work().take(5).map(|j| row().w_full().gap(12.0).child(text(named(j), l.size, a(l.text, 0.8)).grow(1.0).cut(Cut::Middle)).child(text(says(j, 2), l.size, a(l.text, 0.8)))).collect();
+            let more = s.at_work().count().saturating_sub(5);
+            if more > 0 { v.push(l.s(format!("还有 {more} 项"))); }
+            ("以下操作仍在进行中，确认退出？".into(), v, vec![cancel(), danger("退出")])
+        }
         Dialog::Overwrite(p) => (format!("替换已有的“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![], vec![cancel(), danger("替换")]),
         Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "*.jpg;*.png")], ok("选择")),
         Dialog::NameBookmark(_, e) => ("更改显示名称".into(), vec![field(e, 0, "留空为文件夹名称")], ok("确定")),

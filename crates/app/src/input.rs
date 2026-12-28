@@ -655,7 +655,7 @@ impl Program for App {
             Event::DragEnd => {}
             Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m.id) { self.menu = None; } else if m.sub.is_some_and(|i| id == view::sub_id(m.id, i)) { m.sub = None; self.ui.unlight(); } },
             Event::Close if self.choose.is_some() => self.leave(),
-            Event::Close => { self.close(w); if self.jobs.is_empty() { return; } }
+            Event::Close => self.ask_to_close(w),
         }
         if let Some(a) = self.choose.as_mut().and_then(|c| c.answer.take()) {
             use std::io::Write;

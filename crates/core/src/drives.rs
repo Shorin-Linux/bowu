@@ -193,8 +193,8 @@ static GOING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
 pub struct Going(());
 impl Going { #[allow(clippy::new_without_default)] pub fn new() -> Self { *GOING.0.lock().unwrap() += 1; Going(()) } }
 impl Drop for Going { fn drop(&mut self) { *GOING.0.lock().unwrap() -= 1; GOING.1.notify_all(); } }
-/// Waits until no drive is halfway, for the end of the program.
-pub fn finish() { drop(GOING.1.wait_while(GOING.0.lock().unwrap(), |n| *n > 0)); }
+/// Waits until no drive is halfway, for the end of the program. Not forever, as udisks may hang.
+pub fn finish() { drop(GOING.1.wait_timeout_while(GOING.0.lock().unwrap(), Duration::from_secs(60), |n| *n > 0)); }
 
 /// `device` is a block device or a gvfs address, and `title` what it's called. `on` is the drive it was on when it was
 /// chosen. False if it was cancelled, and then it's mounted again.
