@@ -111,8 +111,7 @@ pub fn listen(w: Waker, chooser: bool) {
         if !chooser { libc::sigaction(libc::SIGUSR1, &a, std::ptr::null_mut()); }
         for n in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
             let mut old: libc::sigaction = std::mem::zeroed();
-            // `nohup` and the like stay as they are, and a second Ctrl+C doesn't wait.
-            a.sa_flags = libc::SA_RESTART | if n == libc::SIGINT { libc::SA_RESETHAND } else { 0 };
+            // `nohup` and the like stay as they are.
             if libc::sigaction(n, std::ptr::null(), &mut old) == 0 && old.sa_sigaction != libc::SIG_IGN { libc::sigaction(n, &a, std::ptr::null_mut()); }
         }
     }

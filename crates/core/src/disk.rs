@@ -107,6 +107,9 @@ fn blind(kind: &str, dir: &Path) -> bool {
     }
 }
 
+/// Nobody knows which file it was about.
+fn whose(e: io::Error) -> io::Error { if e.kind() == io::ErrorKind::Interrupted { e } else { io::Error::new(e.kind(), format!("写入失败：{e}")) } }
+
 /// Some can't be asked at all, which is no failure.
 fn told(r: i32) -> io::Result<()> {
     if r == 0 { return Ok(()); }
@@ -216,13 +219,19 @@ impl<'a> Disk<'a> {
     /// Nothing more can be brought here.
     pub fn over(&self) -> bool { self.lost || self.full }
 
-    /// Looks at what the disk said to something new on it. A bad name or a file too big for it is only that one's trouble.
+    /// Makes sure of what was only renamed so far.
+    pub fn renamed(&mut self) -> io::Result<()> { self.now.filled = true; self.add(FILE, None); self.flush() }
+
+    /// Looks at what the disk said to something new on it. A bad name or a file too big for it is only that one's trouble,
+    /// and where every file is asked for on its own so is anything else, unless the whole place is gone.
     pub fn target<T>(&mut self, r: io::Result<T>) -> io::Result<T> {
-        const OWN: [i32; 14] = [libc::EEXIST, libc::ENOENT, libc::EINVAL, libc::EACCES, libc::EPERM, libc::ENAMETOOLONG, libc::EFBIG, libc::EILSEQ, libc::ENOTDIR, libc::ELOOP, libc::EOPNOTSUPP, libc::EMFILE, libc::ENFILE, libc::EMLINK];
+        const GONE: [i32; 9] = [libc::EROFS, libc::ENODEV, libc::ENXIO, libc::ENOMEDIUM, libc::ENOTCONN, libc::ESHUTDOWN, libc::ETIMEDOUT, libc::EHOSTDOWN, libc::EHOSTUNREACH];
+        const OWN: [i32; 16] = [libc::EEXIST, libc::ENOENT, libc::EINVAL, libc::EACCES, libc::EPERM, libc::ENAMETOOLONG, libc::EFBIG, libc::EILSEQ, libc::ENOTDIR, libc::ELOOP, libc::EOPNOTSUPP, libc::EMFILE, libc::ENFILE, libc::EMLINK, libc::ENOSYS, libc::ENOTTY];
         r.map_err(|e| {
             match e.raw_os_error() {
                 Some(libc::ENOSPC | libc::EDQUOT) => self.full = true,
-                Some(n) if OWN.contains(&n) => {}
+                Some(n) if OWN.contains(&n) || self.each && !GONE.contains(&n) => {}
+                None if self.each => {}
                 _ if e.kind() == io::ErrorKind::Interrupted => {}
                 _ => self.lose(),
             }
@@ -299,7 +308,7 @@ impl<'a> Disk<'a> {
         if self.each || b.cost == 0 || !self.moves && self.cloned && !b.filled { self.safe += 1; return Ok(()); }
         match self.top.as_ref().map(|f| ask(f, whole)) {
             Some(Ok(rx)) => { self.before = Some((b, rx, Instant::now())); Ok(()) }
-            r => { self.now = b; self.lose(); Err(r.and_then(Result::err).unwrap_or(io::ErrorKind::NotFound.into())) }
+            r => { self.now = b; self.lose(); Err(whose(r.and_then(Result::err).unwrap_or(io::ErrorKind::NotFound.into()))) }
         }
     }
     fn wait(&mut self) -> io::Result<()> {
@@ -310,7 +319,7 @@ impl<'a> Disk<'a> {
     }
     fn arrived(&mut self, r: io::Result<()>) -> io::Result<()> {
         let Some((b, _, t)) = self.before.take() else { return Ok(()) };
-        if let Err(e) = r { self.now.made.extend(b.made); self.lose(); return Err(e); }
+        if let Err(e) = r { self.now.made.extend(b.made); self.lose(); return Err(whose(e)); }
         self.count(b.bytes);
         self.safe += 1;
         let fits = b.cost as f64 * 2.0 / t.elapsed().as_secs_f64().max(1e-6);
@@ -353,6 +362,16 @@ fn follow(f: &File, p: &Progress, fuse: bool, large: bool, todo: &Receiver<u64>,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_refusal_does_not_end_it_all() {
+        let p = Progress::default();
+        let after = |each: bool, n: i32| { let mut d = Disk::new(Path::new("/dev/shm"), &p); d.each = each; assert!(d.target::<()>(Err(io::Error::from_raw_os_error(n))).is_err()); (d.lost, d.full) };
+        for each in [false, true] {
+            for n in [libc::ENOSYS, libc::EPERM, libc::EOPNOTSUPP, libc::EFBIG, libc::ENAMETOOLONG] { assert_eq!(after(each, n), (false, false), "{n}"); }
+            assert_eq!((after(each, libc::ENOSPC), after(each, libc::EROFS), after(each, libc::EIO)), ((false, true), (true, false), (!each, false)));
+        }
+    }
 
     #[test]
     fn places_that_cannot_tell() {
