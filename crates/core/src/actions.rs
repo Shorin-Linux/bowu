@@ -6,7 +6,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, TryLockError};
+use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
@@ -102,8 +102,9 @@ fn unpacked(f: File, most: u64) -> Result<File, String> {
     let mut b = [0; 3];
     let n = f.read_at(&mut b, 0).map_err(plain)?;
     if !b[..n].starts_with(b"\x1f\x8b") && &b[..n] != b"BZh" { return Ok(f); }
-    // Comes with libarchive.
-    let mut c = Command::new("bsdcat");
+    // Each unpacks one layer and starts nothing for what's in there.
+    let mut c = Command::new(if b[0] == 0x1f { "gzip" } else { "bzip2" });
+    c.arg("-dc");
     process::die_with_us(&mut c);
     let mut c = c.stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "无法读取图片")?;
     let r = in_memory(b"").and_then(|mut to| Ok((io::copy(&mut c.stdout.take().unwrap().take(most + 1), &mut to)?, to)));
@@ -256,17 +257,31 @@ pub const SCALES: [(&str, &str, u32); 4] = [("照片 2 倍", "realesrgan-x4plus"
 /// The most pixels a picture may have, about what a camera makes. That's minutes and 4 GB of memory, and not much more fits the 2 GB the backend can count.
 const MOST: u64 = 27_000_000;
 
+/// A place in the line of enlargements, given up when dropped.
+struct Turn(u64);
+static LINE: Mutex<(u64, Vec<u64>)> = Mutex::new((0, vec![]));
+impl Turn {
+    fn take() -> Turn {
+        let mut l = LINE.lock().unwrap_or_else(PoisonError::into_inner);
+        l.0 += 1;
+        let n = l.0;
+        l.1.push(n);
+        Turn(n)
+    }
+    fn now(&self) -> bool { LINE.lock().unwrap_or_else(PoisonError::into_inner).1.first() == Some(&self.0) }
+}
+impl Drop for Turn { fn drop(&mut self) { LINE.lock().unwrap_or_else(PoisonError::into_inner).1.retain(|n| *n != self.0); } }
+
 /// Draws each picture larger, as a PNG beside it.
 pub fn upscale(files: &[PathBuf], how: (&str, &str, u32), p: &Progress) -> Report { enlarge(files, how, "realesrgan-ncnn-vulkan", p) }
 fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, p: &Progress) -> Report {
     // One at a time, as each takes all of the graphics card and much memory. The total is what makes a waiting one show as at the start.
-    static BUSY: Mutex<()> = Mutex::new(());
     p.total.store(files.len() as u64 * 1000, Relaxed);
-    let _turn = loop {
-        match BUSY.try_lock() { Ok(g) => break g, Err(TryLockError::Poisoned(g)) => break g.into_inner(), Err(TryLockError::WouldBlock) => {} }
+    let turn = Turn::take();
+    while !turn.now() {
         if p.cancel.load(Relaxed) { return Report { cancelled: true, ..Report::default() }; }
         std::thread::sleep(Duration::from_millis(100));
-    };
+    }
     each(files, &format!("_{by}x.png"), p, |f, tmp, base| {
         let bar = |n: f64| p.done.store(base + n as u64, Relaxed);
         // Working in there with plain names, no path can be taken for an option or a pattern, or show up in what's printed.
@@ -657,7 +672,7 @@ mod tests {
 
     #[test]
     fn packed_pictures_are_looked_into() {
-        if ["magick", "bsdcat", "gzip", "bzip2"].iter().any(|p| find_program(p).is_none()) { return; }
+        if ["magick", "gzip", "bzip2"].iter().any(|p| find_program(p).is_none()) { return; }
         let t = tempfile::tempdir().unwrap();
         let pack = |with: &str, n: &str, b: &[u8]| { let (a, f) = (t.path().join("in"), t.path().join(n)); fs::write(&a, b).unwrap(); assert!(Command::new(with).arg("-c").stdin(File::open(&a).unwrap()).stdout(File::create(&f).unwrap()).status().unwrap().success()); f };
         let svg = b"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='10'><rect width='9' height='9'/></svg>";
@@ -674,6 +689,18 @@ mod tests {
         let bad = t.path().join("e.jpg");
         fs::write(&bad, b"\xff\xd8\xffnothing").unwrap();
         assert!(to_png(&[bad], &Progress::default()).errors[0].ends_with("e.jpg：转换失败"));
+    }
+
+    #[test]
+    fn the_line_keeps_its_order() {
+        // Other tests stand in it too.
+        let (a, b, c) = (Turn::take(), Turn::take(), Turn::take());
+        while !a.now() { std::thread::sleep(Duration::from_millis(5)); }
+        assert!(!b.now() && !c.now());
+        drop(b);
+        assert!(a.now() && !c.now());
+        drop(a);
+        assert!(c.now());
     }
 
     #[test]
