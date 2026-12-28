@@ -28,6 +28,7 @@ const PAD: f32 = 12.0;
 const FOOT: f32 = 42.0;
 /// What a film has between its picture and that line.
 const BAR: f32 = 36.0;
+const KNOB: f32 = 13.0;
 /// Narrower than this there'd be no room for a name.
 const NARROW: f32 = 460.0;
 /// Lines of text get hard to follow beyond this.
@@ -61,8 +62,8 @@ pub struct Quick {
     face: Option<Face>,
     /// Where the pages are: for which width and how many, how far down each begins, and the width of a point.
     tops: ([u32; 2], Vec<f32>, f32),
-    /// Where the bar for the time is held.
-    drag: Option<f64>,
+    /// Where the bar for the time is held, and whether the film only went near that place yet.
+    drag: Option<(f64, bool)>,
 }
 
 /// Everything there is to draw.
@@ -212,13 +213,30 @@ impl App {
         self.prefs.sound = on;
         self.prefs.save();
     }
-    /// Goes to a part of the film, from 0 to 1. `done` once the pointer let go.
-    pub fn seek_quick(&mut self, part: f32, done: bool) {
+    /// Takes hold of the bar at `x`. Off the knob, that comes to where the pointer is. The answer is how far from the knob's middle it's held.
+    pub fn hold_time(&mut self, x: f32) -> f32 {
+        let Some(k) = self.ui.tree.find(&|e| e.key == "look-knob").map(|e| e.rect) else { return 0.0 };
+        let off = x - k[0] - k[2] / 2.0;
+        if off.abs() > k[2] / 2.0 { self.drag_time(x, false); return 0.0; }
+        let at = self.film().map(|f| f.at());
+        if let Some(q) = &mut self.large { q.drag = at.map(|t| (t, false)); }
+        off
+    }
+    /// The knob's middle goes to `x`. `near` while more will follow.
+    pub fn drag_time(&mut self, x: f32, near: bool) {
+        let Some(r) = self.ui.tree.find(&|e| e.key == "look-seek").map(|e| e.rect) else { return };
+        let had = self.large.as_ref().and_then(|q| q.drag);
         let Some(f) = self.film().filter(|f| f.long > 0.0) else { return };
-        // The very end would be over at once.
-        let to = (f.long * part.clamp(0.0, 1.0) as f64).min((f.long - 0.05).max(0.0));
-        f.to(to, !done);
-        if let Some(q) = &mut self.large { q.drag = (!done).then_some(to); }
+        let to = f.long * ((x - r[0] - KNOB / 2.0) / (r[2] - KNOB).max(1.0)).clamp(0.0, 1.0) as f64;
+        let to = f.within(to);
+        if had.is_some_and(|d| d.0 == to) { return; }
+        f.to(to, near);
+        if let Some(q) = &mut self.large { q.drag = Some((to, near)); }
+    }
+    /// Lets go of it.
+    pub fn drop_time(&mut self) {
+        let Some((to, near)) = self.large.as_mut().and_then(|q| q.drag.take()) else { return };
+        if near && let Some(f) = self.film() { f.to(to, false); }
     }
     /// How far the preview is scrolled, how much is in sight, and how high all of it is.
     pub fn quick_extent(&self) -> Option<(f32, f32, f32)> {
@@ -373,7 +391,7 @@ impl App {
                     let music = f.w == 0;
                     size = if music { [NARROW.min(room[0]), 190.0 + BAR] } else { let c = f.frame.as_ref().map_or([f.w as f32, f.h as f32], |p| [p.w as f32, p.h as f32]).map(|v| v / k); [c[0], c[1] + BAR] };
                     if !music && !f.cover { dims = Some(format!("{} × {}", f.w, f.h)); }
-                    Show::Film(f.frame.clone(), Playing { paused: f.paused, sound: f.sound, at: q.drag.unwrap_or(f.at), long: f.long, music })
+                    Show::Film(f.frame.clone(), Playing { paused: f.paused, sound: f.sound, at: q.drag.map_or_else(|| f.at(), |d| d.0), long: f.long, music })
                 }
                 (Content::Note(t), _) => { size = [240.0, 210.0]; Show::Icon((*t).into()) }
                 _ => { size = [240.0, 210.0]; Show::Icon(String::new()) }
@@ -463,8 +481,8 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
             let room = 16.0 + l.small * 0.62 * if t.long > 0.0 { clock(t.long).len() * 2 + 3 } else { 6 } as f32;
             let line = wide - 28.0 - 10.0 * 2.0 - room - if t.sound { 38.0 } else { 0.0 };
             let bar = row().key("look-seek").label("进度").size(line, 28.0).center_y().on_press(Act::Seek)
-                .child(el().size(line, 5.0).radius(2.5).fill(l.field).child(el().size((line * at).max(5.0), 5.0).radius(2.5).fill(l.accent)))
-                .child(el().size(13.0, 13.0).radius(6.5).fill(l.accent).pin(Some(((line - 13.0) * at).max(0.0)), Some(7.5), None, None));
+                .child(el().size(line, 5.0).radius(2.5).fill(l.field).child(el().size(((line - KNOB) * at + KNOB / 2.0).max(5.0), 5.0).radius(2.5).fill(l.accent)))
+                .child(el().key("look-knob").size(KNOB, KNOB).radius(KNOB / 2.0).fill(l.accent).pin(Some(((line - KNOB) * at).max(0.0)), Some(7.5), None, None));
             let bar = row().w(wide).h(BAR).pt(8.0).gap(10.0).center_y().child(button("look-pause", if t.paused { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, if t.paused { "播放" } else { "暂停" }, Act::Pause)).child(bar)
                 .child(l.s(times).w(room - 10.0).text_center());
             let on = s.prefs.sound;

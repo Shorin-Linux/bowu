@@ -43,7 +43,7 @@ impl Strip { pub fn key(self) -> &'static str { match self { Strip::Files => "ba
 pub enum Field { Path, Search, /** In columns, what the cursor is to jump to. */ Find, /** What a file is saved as. */ Name, /** In the dialog, by its place there. */ Dialog(usize) }
 
 #[derive(Default)]
-enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** One of the places, on its way to another spot. */ Sort(Sort), /** A file, which may be dragged off. Bool: select it when let go. */ File(PathBuf, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(Strip, f32), Text(Field), /** The bar for the time, in the large preview. */ Seek }
+enum Held { #[default] None, /** Pressed something that acts when let go. */ On(String), /** One of the places, on its way to another spot. */ Sort(Sort), /** A file, which may be dragged off. Bool: select it when let go. */ File(PathBuf, f32, f32, bool), Band, /** Where on its handle the scroll bar was taken. */ Bar(Strip, f32), Text(Field), /** The bar for the time, in the large preview, and how far from its middle the knob was taken. */ Seek(f32) }
 
 /// A place being dragged: which one, how far below its top it was taken, where the pointer is, and before which one it would go now.
 pub struct Sort { pub id: places::Id, pub place: Place, grab: f32, at: (f32, f32), pub to: Option<usize>, tick: Instant }
@@ -298,7 +298,6 @@ impl App {
 
     /// Where a scroll bar's strip begins.
     fn strip_top(&self, s: Strip) -> f32 { if s != Strip::Over { return self.ui.area[1]; } self.ui.tree.find(&|e| e.key == s.key()).map_or(0.0, |e| e.rect[1]) }
-    fn seek_rect(&self) -> Option<[f32; 4]> { self.ui.tree.find(&|e| e.key == "look-seek").map(|e| e.rect) }
 
     fn path_of(&self, i: usize) -> Option<PathBuf> { self.shown().nth(i).map(|e| e.path.clone()) }
 
@@ -360,7 +359,7 @@ impl App {
                 self.ui.held = Held::Bar(*s, if on >= top && on <= top + h { on - top } else { h / 2.0 });
                 self.motion(x, y, w);
             },
-            (Button::Left, Act::Seek) => { self.ui.held = Held::Seek; self.motion(x, y, w); }
+            (Button::Left, Act::Seek) => self.ui.held = Held::Seek(self.hold_time(x)),
             (Button::Left, _) => self.ui.held = Held::On(key),
             (Button::Middle, Act::Place(p)) => { let t = p.target.clone(); self.open_place(&t, Goes::Tab); }
             (Button::Middle, Act::Tab(i)) => { let i = *i; self.close_tab(i, w); }
@@ -401,7 +400,7 @@ impl App {
                 if self.ui.presses.twice && !m.ctrl && !m.shift { self.open(&e, false); } else if wait { self.click(&e.path, m.ctrl, m.shift); }
             }
             Held::Band => self.band = None,
-            Held::Seek => if let Some(r) = self.seek_rect() { self.seek_quick((x - r[0]) / r[2].max(1.0), true); },
+            Held::Seek(_) => self.drop_time(),
             _ => {}
         }
     }
@@ -470,7 +469,7 @@ impl App {
                 }
                 w.redraw();
             }
-            Held::Seek => { if let Some(r) = self.seek_rect() { self.seek_quick((x - r[0]) / r[2].max(1.0), false); } w.redraw(); }
+            Held::Seek(off) => { self.drag_time(x - off, true); w.redraw(); }
             Held::Text(f) => { let to = self.byte_under(f, x); if let Some(e) = self.edit(f) { e.go(to, true); } w.redraw(); }
             _ => {
                 let (key, act) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.action.clone())).unwrap_or_default();
