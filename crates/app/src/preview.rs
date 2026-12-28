@@ -147,7 +147,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     if e.size > 0 {
         if !far && archive::is_archive(e.mime) {
             if let Some(f) = &q.had && (e.modified, e.size) == (old.modified, old.size) { return one(Loaded::Folder(f.clone())); }
-            return one(match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => Loaded::Folder(f), Seen::Locked => Loaded::Note("已加密"), Seen::Failed => Loaded::Note("无法读取") });
+            match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => return one(Loaded::Folder(f)), Seen::Locked => return one(Loaded::Note("已加密")), Seen::Failed => return one(Loaded::Note("无法读取")), Seen::Missing => {} }
         }
         // What would play has to be read from end to end. Not all that's called ".ts" is a film, nor is a playlist.
         if q.live && !far && let Some(s) = live::sort(e.mime) && (s == Sort::Pages || !peek::open(&e.path).and_then(|f| peek::text(f, false)).is_ok_and(|t| t.is_some())) { return one(Loaded::Live(s)); }
@@ -162,6 +162,9 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     if far && !sure { return one(Loaded::Plain); }
     match peek::open(&e.path).and_then(|f| peek::text(f, sure)) { Ok(Some(t)) => one(Loaded::Text(t)), Ok(None) => one(Loaded::Plain), Err(x) => one(Loaded::Note(why(x))) }
 }
+
+/// What's said of one without anything in it.
+pub fn nothing(f: &Folder) -> &'static str { if f.pack.is_some() { "压缩包是空的" } else { crate::view::EMPTY } }
 
 const FILE: u32 = 0o100000;
 const LINK: u32 = 0o120000;
@@ -401,7 +404,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
             None => quiet(i, *line, "仅显示开头".into()),
         }),
         Content::Shut(e) => words(&shut(e)),
-        Content::Folder(f) if f.entries.is_empty() => words(crate::view::EMPTY),
+        Content::Folder(f) if f.entries.is_empty() => words(nothing(f)),
         Content::Folder(f) => {
             let (rest, columns, pack) = (rest(f), s.columns(), f.pack.is_some());
             // What's in an archive has no file to make a picture of, and can't be pressed.

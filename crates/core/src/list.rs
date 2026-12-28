@@ -42,8 +42,10 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy { Name, Size, Type, Modified }
 
-pub fn sort(v: &mut [Entry], by: SortBy, descending: bool) {
-    v.sort_by(|a, b| {
+pub fn sort(v: &mut [Entry], by: SortBy, descending: bool) { v.sort_by(order(by, descending)); }
+/// Which of two comes first.
+pub fn order(by: SortBy, descending: bool) -> impl Fn(&Entry, &Entry) -> Ordering {
+    move |a, b| {
         let o = match by {
             SortBy::Name => Ordering::Equal,
             SortBy::Size => a.size.cmp(&b.size),
@@ -51,7 +53,7 @@ pub fn sort(v: &mut [Entry], by: SortBy, descending: bool) {
             SortBy::Modified => a.modified.cmp(&b.modified),
         }.then_with(|| natural(&a.name, &b.name));
         b.is_dir.cmp(&a.is_dir).then(if descending { o.reverse() } else { o })
-    });
+    }
 }
 
 /// Ignores case and compares runs of digits as numbers, so "2" comes before "10".

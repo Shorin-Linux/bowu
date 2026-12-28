@@ -19,9 +19,9 @@ use bowu_ui::paint::{Painter, Pixels};
 use crate::input::{Act, Strip};
 use crate::live::{Film, Moves, PAGES, Pages, Said, Sort};
 use crate::pictures::cut;
-use crate::preview::{Content, EDGE, Shown, Spot, kind, rest, rows, size_of, sums};
+use crate::preview::{Content, EDGE, Shown, Spot, kind, nothing, rest, rows, size_of, sums};
 use crate::state::{App, Msg, Turn};
-use crate::view::{EMPTY, El, Look, glyph, handle, look, row_picture, scroll_bar, shut};
+use crate::view::{El, Look, glyph, handle, look, row_picture, scroll_bar, shut};
 
 /// Around the content, and the line below it.
 const PAD: f32 = 12.0;
@@ -412,7 +412,7 @@ impl App {
                 }
                 (Content::Text { text, .. }, _) if text.text.is_empty() => { size = [240.0, 210.0]; Show::Icon("空文件".into()) }
                 (Content::Text { text, rows, line, .. }, _) => { total = (rows.len() + text.more as usize) as f32 * line + EDGE * 2.0; size = [wide, total.min(room[1])]; Show::Text }
-                (Content::Folder(f), _) if f.entries.is_empty() => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(EMPTY.into()) }
+                (Content::Folder(f), _) if f.entries.is_empty() => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(nothing(f).into()) }
                 (Content::Folder(f), _) => { dims = match &f.pack { Some(p) => sums(p), None => Some(format!("{} 项", f.entries.len() + f.more)) }; total = (f.entries.len() + rest(f).is_some() as usize) as f32 * ROW + EDGE * 2.0; size = [LIST.min(room[0]), total.min(room[1])]; Show::Folder }
                 (Content::Shut(e), _) => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(shut(e)) }
                 (Content::Live(_), Some(Live::Pages(d))) => {

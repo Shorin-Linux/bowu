@@ -31,14 +31,14 @@ const MEMORY: u64 = 1 << 30;
 const ORDERS: [SortBy; 4] = [SortBy::Name, SortBy::Size, SortBy::Type, SortBy::Modified];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum End { /** All of it was read. */ Whole, /** It goes on, or is damaged from there. */ Cut, Locked, /** Neither the list nor any of it. */ Failed }
-const ENDS: [End; 4] = [End::Whole, End::Cut, End::Locked, End::Failed];
+enum End { /** All of it was read. */ Whole, /** It goes on, or is damaged from there. */ Cut, Locked, /** Neither the list nor any of it. */ Failed, /** There's no library to read it. */ Missing }
+const ENDS: [End; 5] = [End::Whole, End::Cut, End::Locked, End::Failed, End::Missing];
 
-pub enum Seen { List(Folder), Locked, Failed }
+pub enum Seen { List(Folder), Locked, Failed, /** Nothing here can read it. */ Missing }
 
 /// Lists what's in `e`. None once nobody wants it any more.
 pub fn list(e: &Entry, (by, down): (SortBy, bool), stop: &Arc<AtomicBool>) -> Option<Seen> {
-    let end = Instant::now() + LIMIT;
+    let (end, mut last) = (Instant::now() + LIMIT, Seen::Failed);
     for with in ["lib", "7z"] {
         let left = end.saturating_duration_since(Instant::now());
         if left.is_zero() || with == "7z" && (/* It would only find the tar in it. */ archive::is_tar(e.mime) || archive::is_single(e.mime) || archive::seven().is_none()) { break; }
@@ -47,10 +47,11 @@ pub fn list(e: &Entry, (by, down): (SortBy, bool), stop: &Arc<AtomicBool>) -> Op
         match r {
             Some((End::Locked, _)) => return Some(Seen::Locked),
             Some((End::Whole | End::Cut, d)) if let Some(f) = Folder::unpack(&d, &e.path, MOST) => return Some(Seen::List(f)),
-            _ => {}
+            Some((End::Missing, _)) => last = Seen::Missing,
+            _ => last = Seen::Failed,
         }
     }
-    Some(Seen::Failed)
+    Some(last)
 }
 
 fn ask(with: &str, e: &Entry, by: SortBy, down: bool, left: Duration, stop: &Arc<AtomicBool>) -> Option<(End, Vec<u8>)> {
@@ -93,7 +94,7 @@ pub fn serve() {
         let how = if f.single { End::Whole } else { End::Cut };
         send(&mut f, how)
     });
-    let how = if lib { by_library(file, &found) } else { by_seven(file, &found) }.unwrap_or(End::Failed);
+    let how = if lib { by_library(file, &found).unwrap_or(End::Missing) } else { by_seven(file, &found).unwrap_or(End::Failed) };
     send(&mut found.lock().unwrap(), how)
 }
 

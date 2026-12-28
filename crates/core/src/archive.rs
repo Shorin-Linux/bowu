@@ -108,11 +108,14 @@ impl Found {
         let code = (!self.odd.is_empty()).then(|| guess(&self.odd));
         let name = |b: &[u8]| shown(&String::from_utf8(b.to_vec()).ok().or_else(|| convert(b, code?)).unwrap_or_else(|| String::from_utf8_lossy(b).into_owned()));
         let mut v: Vec<Entry> = list.into_iter().map(|(n, i)| { let name = name(&n); entry(name, i.mode, i.size.unwrap_or(if i.is_dir() { 0 } else { UNSIZED }), i.time, by == SortBy::Type) }).collect();
+        // Putting hundreds of thousands in order takes seconds, and only the first are shown.
+        let more = v.len().saturating_sub(most);
+        if more > 0 { v.select_nth_unstable_by(most, list::order(by, descending)); v.truncate(most); }
         list::sort(&mut v, by, descending);
         let sum = self.files.values().try_fold(0u64, |a, s| Some(a.saturating_add((*s)?)));
         let mut out = vec![];
-        for n in [cut as u64, self.files.len() as u64, sum.unwrap_or(UNSIZED), v.len().saturating_sub(most) as u64] { out.extend(n.to_ne_bytes()); }
-        for e in v.into_iter().take(most) {
+        for n in [cut as u64, self.files.len() as u64, sum.unwrap_or(UNSIZED), more as u64] { out.extend(n.to_ne_bytes()); }
+        for e in v {
             let t = e.modified.and_then(|t| t.duration_since(SystemTime::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
             for n in [e.mode as u64, e.size, t, e.name.len() as u64] { out.extend(n.to_ne_bytes()); }
             out.extend(e.name.as_bytes());
@@ -312,6 +315,12 @@ mod tests {
         let list = |v: &[(&[u8], u32, u64)], most, cut| { let mut f = Found::default(); for (n, m, s) in v { assert!(f.add(n, *m, Some(*s), None)); } Folder::unpack(&f.pack(SortBy::Name, false, most, cut), d, most).unwrap() };
         let names = |f: &Folder| f.entries.iter().map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect::<Vec<_>>().join(" ");
         const F: u32 = 0o100644;
+        // Those shown are the first of all, whichever way they're ordered.
+        for (by, down) in [(SortBy::Name, false), (SortBy::Name, true), (SortBy::Size, false)] {
+            let all = |most| { let mut f = Found::default(); for i in 0..2000u64 { f.add(format!("f{i}{}", if i % 7 == 0 { "/x" } else { "" }).as_bytes(), F, Some(i * 37 % 50), None); } Folder::unpack(&f.pack(by, down, most, false), d, most).unwrap() };
+            let (some, whole) = (all(300), all(5000));
+            assert_eq!((names(&some), some.more), (whole.entries[..300].iter().map(|e| format!("{}{}", e.name, if e.is_dir { "/" } else { "" })).collect::<Vec<_>>().join(" "), 1700));
+        }
         // Folders that are only on the way to something, twice the same file, and nothing that leads out.
         let f = list(&[(b"b.txt", F, 3), (b"a/b/c.txt", F, 5), (b"./b.txt", F, 4), (b"../../up", F, 1), (b"/abs/x", F, 1), (b"/", DIR, 0)], 9, false);
         assert_eq!((names(&f).as_str(), f.pack.as_ref().unwrap()), ("a/ abs/ b.txt up", &Pack { cut: false, files: 4, size: Some(11) }));
