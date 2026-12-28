@@ -3146,6 +3146,27 @@ pub mod tests {
     }
 
     #[test]
+    fn moving_right_opens_no_file() {
+        let (mut s, d) = app("into", "a.zip");
+        // Without a program for it, opening asks for one.
+        s.apps = vec![Program { id: "x.desktop".into(), name: "x".into(), icon: String::new(), file: PathBuf::new(), mimes: vec!["text/plain".into()] }].into();
+        s.go_in();
+        assert!(s.dialog.is_none());
+        s.open_quick();
+        s.quick_key(&Key::Text("l".into()), Default::default(), false);
+        assert!(s.dialog.is_none() && s.large.is_some());
+        s.quick_key(&Key::Text("o".into()), Default::default(), false);
+        assert!(matches!(s.dialog, Some(Dialog::OpenWith { .. })) && s.large.is_none());
+        s.dialog = None;
+        std::fs::remove_file(d.join("a.zip")).unwrap();
+        std::fs::create_dir(d.join("b")).unwrap();
+        s.load(true);
+        wait(&mut s);
+        s.go_in();
+        assert_eq!(s.dir(), Some(d.join("b")));
+    }
+
+    #[test]
     fn large_preview() {
         use bowu_ui::keys::Mods;
         let (mut s, d) = app("large", "a b c d");

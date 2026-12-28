@@ -188,7 +188,7 @@ impl App {
             Key::Tab if columns && plain && !held => self.large = None,
             Key::Text(t) if columns && !m.ctrl && !m.alt && !m.logo && ["j", "k", "J", "K", "l", "o"].contains(&t.as_str()) => match t.as_str() {
                 "j" => self.step_quick(1), "k" => self.step_quick(-1), "J" => self.scroll_quick(ROW * 3.0), "K" => self.scroll_quick(-ROW * 3.0),
-                _ => if !held { self.open_shown(true); },
+                t => if !held && (t == "o" || self.large.as_ref().is_some_and(|q| self.leads(&q.entry))) { self.open_shown(true); },
             },
             Key::Enter if plain && !held => self.open_shown(false),
             Key::Left if plain => self.step_quick(-1),

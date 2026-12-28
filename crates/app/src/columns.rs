@@ -437,6 +437,9 @@ impl App {
         if self.choose.is_some() && !e.is_dir && !self.tab().selected.is_empty() { return self.accept(); }
         self.open(&e, launch);
     }
+    /// Whether moving right goes into it. A file isn't opened by that, as one press too many is easy.
+    pub fn leads(&self, e: &Entry) -> bool { e.is_dir && self.tab().loc != Loc::Trash }
+    pub fn go_in(&mut self) { if self.tab().under_cursor().is_some_and(|e| self.leads(e)) { self.enter(true); } }
 
     // Finding
 
@@ -532,7 +535,7 @@ pub fn on_key(s: &mut App, key: &Key, w: &mut Window) -> bool {
         Key::Left => s.up(),
         // Holding these down would open file after file, or throw away one after another.
         Key::Right | Key::Enter | Key::Delete if held => {}
-        Key::Right => s.enter(true),
+        Key::Right => s.go_in(),
         Key::Enter => s.enter(false),
         Key::Tab if !m.shift && !held => { s.open_quick(); }
         Key::Escape => {
@@ -551,7 +554,8 @@ fn letter(s: &mut App, t: &str, g: bool, held: bool, w: &mut Window) {
         "j" => s.step(1, false),
         "k" => s.step(-1, false),
         "h" => s.up(),
-        "l" | "o" => s.enter(true),
+        "l" => s.go_in(),
+        "o" => s.enter(true),
         "g" if g => s.cursor_to(0, false),
         "g" => s.chord = Some(Instant::now()),
         "G" => s.to_end(false),
