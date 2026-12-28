@@ -109,7 +109,13 @@ impl Tab {
     }
 }
 
-pub struct Job { pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool, /** For those that count bytes. */ pub pace: Option<Pace> }
+/// The list of jobs: not there yet, opened by itself, opened by hand, or closed by hand until all of them are done.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Listed { #[default] Not, Own, Open, Shut }
+/// Those that are done sooner never show it.
+const LISTED: Duration = Duration::from_millis(500);
+
+pub struct Job { began: Instant, pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool, /** For those that count bytes. */ pub pace: Option<Pace> }
 
 /// How fast a job is and how long it still takes, calm enough to read.
 pub struct Pace { began: Instant, seen: VecDeque<(Instant, u64)>, /** Bytes a second, and when that was last said anew. */ pub speed: Option<(u64, Instant)>, /** Seconds left. */ pub left: Option<u64>, /** What it would be now, and since when. */ want: (u64, Instant) }
@@ -138,6 +144,11 @@ impl Pace {
 }
 
 pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<ops::TrashItem>), /** Steps that belong together, in the order they were done. */ All(Vec<Undo>) }
+impl Job {
+    /// Whether its progress is in bytes.
+    pub fn bytes(&self) -> bool { ["复制", "移动", "正在解压", "正在压缩", "正在撤销", "正在重做", "正在取消"].contains(&self.label) }
+}
+
 impl Undo {
     fn is_empty(&self) -> bool { match self { Undo::Move(v) => v.is_empty(), Undo::Made(v) => v.is_empty(), Undo::Trash(v) => v.is_empty(), Undo::All(v) => v.iter().all(Undo::is_empty) } }
     /// Where the things of this step are now.
@@ -303,7 +314,7 @@ pub struct App {
     /// The window goes as soon as this is handled.
     pub gone: bool,
     /// Whether the list of running jobs is open.
-    pub jobs_open: bool,
+    pub listed: Listed,
     pub cut: HashSet<PathBuf>,
     pub undo: Vec<Undo>,
     pub redo: Vec<Undo>,
@@ -482,7 +493,7 @@ impl App {
         let special = places::special_dirs();
         let mut s = App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], jobs_open: false,
+            best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch,
@@ -587,6 +598,18 @@ impl App {
     }
 
     /// The jobs worth waiting for. Reaching a server isn't: it may never answer, and nothing is lost.
+    pub fn jobs_open(&self) -> bool { matches!(self.listed, Listed::Own | Listed::Open) && !self.jobs.is_empty() }
+    pub fn flip_jobs(&mut self) { self.listed = if self.jobs_open() { Listed::Shut } else { Listed::Open }; }
+    /// Opens the list once something takes its time, and forgets about it when all is done. Says when to look again.
+    fn list_jobs(&mut self, now: Instant) -> Option<Duration> {
+        let first = self.at_work().map(|j| j.began).min();
+        let over = if self.listed == Listed::Open { self.jobs.is_empty() } else { first.is_none() };
+        if over { self.listed = Listed::Not; }
+        if self.listed != Listed::Not { return None; }
+        let left = LISTED.saturating_sub(now - first?);
+        if left.is_zero() { self.listed = Listed::Own; return None; }
+        Some(left)
+    }
     pub fn at_work(&self) -> impl Iterator<Item = &Job> { self.jobs.iter().filter(|j| j.label != "正在连接") }
     /// Closes the window, but asks first if something is still going on.
     pub fn ask_to_close(&mut self, tx: &mut Tx) {
@@ -1148,13 +1171,15 @@ impl App {
         r
     }
 
+    #[cfg(test)]
+    pub fn start_for_test(&mut self, v: &[(&'static str, u64, u64)]) { for (l, done, total) in v { let p = self.job(l).1; p.done.store(*done, Relaxed); p.total.store(*total, Relaxed); } }
     fn job(&mut self, label: &'static str) -> (u64, Arc<Progress>) {
         self.next += 1;
         let progress = Arc::<Progress>::default();
         let mut left = LEFT.lock().unwrap();
         left.retain(|p| p.strong_count() > 0);
         left.push(Arc::downgrade(&progress));
-        self.jobs.push(Job { id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: matches!(label, "复制" | "移动").then(|| Pace::new(Instant::now())) });
+        self.jobs.push(Job { began: Instant::now(), id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: matches!(label, "复制" | "移动").then(|| Pace::new(Instant::now())) });
         (self.next, progress)
     }
 
@@ -1854,12 +1879,14 @@ impl App {
     // Messages
 
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
-        let mut any = !self.jobs.is_empty();
+        let (mut any, listed) = (!self.jobs.is_empty(), self.listed);
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         if self.dialog.is_none() && let Some(m) = self.unsaid.pop_front() { self.handle(m); any = true; }
         // What was in the way of closing is done.
         if self.gone || matches!(self.dialog, Some(Dialog::Quit)) && self.at_work().next().is_none() { self.save_tabs(); tx.close(); return false; }
         let (cur, now) = (self.cur, Instant::now());
+        if let Some(t) = self.list_jobs(now) { tx.wake_after(t); }
+        any |= self.listed != listed;
         for j in &mut self.jobs { if let Some(p) = &mut j.pace { p.see(now, j.progress.done.load(Relaxed), j.progress.total.load(Relaxed)); } }
         if let Some(t) = self.settle.get() { if t > now { tx.wake_after(t - now); } else { self.settle.set(None); any = true; } }
         for t in [self.preview.next(), self.over.next(), self.above.next()].into_iter().flatten() { if t > now { tx.wake_after(t - now); } else { any = true; } }
@@ -1890,7 +1917,6 @@ impl App {
 
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
         self.jobs.retain(|j| j.id != id);
-        if self.jobs.len() < 2 { self.jobs_open = false; }
         if !errors.is_empty() {
             self.fail("部分文件处理失败", brief(errors));
         }
@@ -2201,6 +2227,39 @@ pub mod tests {
         let v = run(|i| if i < 40 { 20 * MB } else { 0 }, 2400 * MB, 30);
         assert_eq!(v.last().unwrap(), &(Some(0), None));
         assert_eq!([59.0, 61.0, 3500.0, 3900.0].map(Pace::round), [60, 120, 3540, 3900]);
+    }
+
+    #[test]
+    fn the_list_of_jobs_comes_and_goes() {
+        let (mut s, _) = app("listed", "a");
+        let t = Instant::now();
+        let at = |s: &mut App, ms: u64| { let w = s.list_jobs(t + Duration::from_millis(ms)); (s.jobs_open(), w.is_some()) };
+        let job = |s: &mut App, label, ms: u64| { let id = s.job(label).0; s.jobs.last_mut().unwrap().began = t + Duration::from_millis(ms); id };
+        assert_eq!(at(&mut s, 0), (false, false));
+        // A quick one never shows it, and waiting for others doesn't either.
+        let a = job(&mut s, "复制", 0);
+        assert_eq!(at(&mut s, 499), (false, true));
+        s.end_job(a, vec![]);
+        let c = job(&mut s, "正在连接", 0);
+        assert_eq!(at(&mut s, 5000), (false, false));
+        let a = job(&mut s, "复制", 5000);
+        assert_eq!((at(&mut s, 5499), at(&mut s, 5500)), ((false, true), (true, false)));
+        // Closed by hand it stays so, whatever comes, until all of them are done.
+        s.flip_jobs();
+        let b = job(&mut s, "移动", 6000);
+        s.end_job(a, vec![]);
+        assert_eq!(at(&mut s, 9000), (false, false));
+        s.end_job(b, vec![]);
+        at(&mut s, 9000);
+        let a = job(&mut s, "移动", 9000);
+        assert_eq!((at(&mut s, 9100), at(&mut s, 9600)), ((false, true), (true, false)));
+        s.end_job(a, vec![]);
+        assert_eq!(at(&mut s, 9700), (false, false));
+        // By hand it opens at once, for anything.
+        s.flip_jobs();
+        assert_eq!(at(&mut s, 9800), (true, false));
+        s.end_job(c, vec![]);
+        assert_eq!((at(&mut s, 9900), s.listed), ((false, false), Listed::Not));
     }
 
     #[test]

@@ -206,7 +206,7 @@ impl App {
             Act::Place(p) => self.open_place(&p.target, Goes::Here),
             Act::Eject(p) => self.eject(&p, false),
             Act::Tab(i) => self.switch(i), Act::CloseTab(i) => self.close_tab(i, w),
-            Act::Jobs => self.jobs_open = !self.jobs_open,
+            Act::Jobs => self.flip_jobs(),
             Act::CancelJob(id) => self.cancel_job(id),
             Act::Above(i) => self.press_above(i), Act::Under(i) => self.press_under(i),
             Act::Sort(b) => self.sort_by(b),
@@ -588,7 +588,7 @@ impl App {
         use std::hash::{DefaultHasher, Hash, Hasher};
         // One kind of dialog turning into another counts as a new one. Typing in it doesn't.
         let dialog = self.dialog.as_ref().map(|d| { let mut h = DefaultHasher::new(); std::mem::discriminant(d).hash(&mut h); h.finish() });
-        let (veil, jobs) = (dialog.map(|_| 0), (self.jobs_open && !self.jobs.is_empty()).then_some(0));
+        let (veil, jobs) = (dialog.map(|_| 0), self.jobs_open().then_some(0));
         let look = self.large.as_ref().map(|_| 0);
         let loud = self.loud_open();
         if loud && !self.ui.loud && self.loud_until().is_none() { self.mark_loud(); }

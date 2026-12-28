@@ -84,12 +84,12 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let b = &mut s.ui.side[2];
     match at { Some(at) => b.update(at, on), None => b.off() }
     let s = &*s;
-    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l, p, w - SIDE) }));
+    let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l, w - SIDE) }));
     let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l, w)).child(main);
     root = root.children(s.ui.sort().map(|d| lifted(s, &l, d)));
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
-    if s.jobs_open && !s.jobs.is_empty() { root = root.child(jobs(s, &l).shown(f.jobs.shown())); }
+    if s.jobs_open() { root = root.child(jobs(s, &l, p, w, h).shown(f.jobs.shown())); }
     let whole = || col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     // The large preview is below the dialogs, and has a veil of its own.
     let shade = if s.large.is_some() { f.shade.shown().max(f.shade.left()) } else { f.shade.left() };
@@ -257,7 +257,7 @@ pub fn filter_name(f: &Filter) -> String {
 
 /// What's going on, whatever is chosen.
 fn news(s: &App) -> Option<String> {
-    s.jobs.first().map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| "正在读取…".into()))
+    s.jobs.first().filter(|_| !s.jobs_open()).map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| "正在读取…".into()))
 }
 /// What the main button would take.
 fn picked_text(s: &App, c: &Choose) -> String {
@@ -312,49 +312,38 @@ fn footer(s: &App, l: &Look, c: &Choose, w: f32) -> El {
         .child(if on { main.hover(a(l.view, 0.15)).on_press(Act::Accept) } else { main }))
 }
 
-fn status(s: &App, l: &Look, p: &mut Painter, w: f32) -> El {
+fn status(s: &App, l: &Look, w: f32) -> El {
     let mode = s.tab().visual.as_ref().map(|_| row().h(20.0).px(8.0).center().radius(6.0).fill(l.accent).child(text("可视", l.small * 0.95, l.accent_text)));
-    let own = |on: bool| row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(if on { s.ui.status.clone().unwrap_or_default() } else { String::new() }, l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
-    match &s.jobs[..] {
-        [] => own(true),
-        [j] => {
-            const BAR: f32 = 110.0;
-            let k = s.scale.get();
-            let mut wide = |t: &str| (p.line(t, Style { size: (l.small * k * 64.0) as i32, bold: false, mono: false }).width / k).ceil() + 1.0;
-            // The edges, the gaps, the bar and the button are always there.
-            let (name, room, least) = (named(j), w - 24.0 - 46.0 - BAR - 22.0 - if s.tab().visual.is_some() { 60.0 } else { 0.0 }, wide(j.label));
-            // First the name gets shorter, then the speed goes, and then the time.
-            let (mut end, mut name_w) = (String::new(), 0.0);
-            for i in 0..3 {
-                end = says(j, i);
-                name_w = wide(&name).min(room - wide(&end));
-                if name_w >= least { break; }
-            }
-            // Too little of a name says nothing.
-            let name = if name_w < (least + 40.0).min(wide(&name)) { name_w = least; j.label.into() } else { name };
-            // In steps, so it doesn't shift with every digit.
-            let n = (wide(&end) / 12.0).ceil() * 12.0;
-            // The folder's own words go before only their first letters are left.
-            own(room - name_w - n > 60.0).child(row().gap(6.0).child(text(name, l.small, l.text).w(name_w).cut(Cut::Middle)).child(text(end, l.small, l.text).w(n))).child(bar(l, done(j).unwrap_or(0.0), BAR)).child(stop(s, l, j))
-        }
-        all => {
-            let f = all.iter().filter_map(done).sum::<f32>() / all.len() as f32;
-            own(true).child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if s.jobs_open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
-                .child(text(format!("{} 个任务 {}%", all.len(), ((f * 100.0) as u32).min(99)), l.small, l.text)).child(bar(l, f, 90.0)).child(glyph(s, if s.jobs_open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
-        }
-    }
+    let own = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
+    if s.jobs.is_empty() { return own; }
+    let (n, f, open) = (s.jobs.len(), together(&s.jobs), s.jobs_open());
+    let says = match f { Some(f) => format!("{n} 个任务 {}", percent(f)), None => format!("{n} 个任务") };
+    own.child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
+        .child(text(says, l.small, l.text)).children((w >= 240.0).then(|| bar(l, f.unwrap_or(0.0), if w < 320.0 { 40.0 } else { 90.0 }))).child(glyph(s, if open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
 }
 
-/// How far a job is, once that's known.
+/// How far a job is, or how far it is with comparing at its end, once that's known.
 fn done(j: &Job) -> Option<f32> {
-    let (done, total) = (j.progress.done.load(Relaxed), j.progress.total.load(Relaxed));
-    (total > 0 && !j.progress.blind.load(Relaxed)).then(|| (done as f32 / total as f32).min(1.0))
+    let of = |a: &std::sync::atomic::AtomicU64, b: &std::sync::atomic::AtomicU64| { let n = b.load(Relaxed); (n > 0).then(|| (a.load(Relaxed) as f32 / n as f32).min(1.0)) };
+    let p = &j.progress;
+    of(&p.looked, &p.to_look).or_else(|| of(&p.done, &p.total).filter(|_| !p.blind.load(Relaxed)))
 }
+/// How far all of them are that can tell. Those that count bytes weigh as much as they have to do, the others as much as those do on average.
+fn together(v: &[Job]) -> Option<f32> {
+    let known: Vec<(f32, Option<f32>)> = v.iter().filter_map(|j| Some((done(j)?, j.bytes().then(|| j.progress.total.load(Relaxed).max(1) as f32)))).collect();
+    let bytes: Vec<f32> = known.iter().filter_map(|k| k.1).collect();
+    let mean = if bytes.is_empty() { 1.0 } else { bytes.iter().sum::<f32>() / bytes.len() as f32 };
+    let all: f32 = known.iter().map(|k| k.1.unwrap_or(mean)).sum();
+    (!known.is_empty()).then(|| known.iter().map(|k| k.0 * k.1.unwrap_or(mean)).sum::<f32>() / all)
+}
+/// It's never all done, as then it's gone.
+fn percent(f: f32) -> String { format!("{}%", ((f * 100.0) as u32).min(99)) }
 fn named(j: &Job) -> String { if j.what.is_empty() { j.label.into() } else { format!("{} {}", j.label, j.what) } }
-/// How far it is, how fast, and how long it still takes, or less of that. It's never all done, as then it's gone.
+/// How far it is, how fast, and how long it still takes, or less of that.
 fn says(j: &Job, less: usize) -> String {
     let Some(f) = done(j) else { return if j.progress.blind.load(Relaxed) { "正在写入".into() } else { String::new() } };
-    let mut v = vec![format!("{}%", ((f * 100.0) as u32).min(99))];
+    if j.progress.to_look.load(Relaxed) > 0 { return format!("正在核对 {}", percent(f)); }
+    let mut v = vec![percent(f)];
     if let Some(p) = &j.pace && let Some((n, _)) = p.speed {
         if less < 1 { v.push(speed(n)); }
         if less < 2 && let Some(t) = p.left { v.push(format!("剩余 {}", time_left(t))); }
@@ -375,15 +364,21 @@ fn stop(s: &App, l: &Look, j: &Job) -> El {
     row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
 }
 
-/// Every running job, above the status bar.
-fn jobs(s: &App, l: &Look) -> El {
-    const W: f32 = 400.0;
-    col().key("job-list").pin(None, None, Some(12.0), Some(36.0)).w(W).max_h(360.0).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
+/// Every running job, above the status bar. As much of it as fits below the toolbar.
+fn jobs(s: &App, l: &Look, p: &mut Painter, w: f32, h: f32) -> El {
+    let (w, up) = ((w - 24.0).clamp(0.0, 400.0), foot(s, w) + 6.0);
+    let (k, inner) = (s.scale.get(), (w - 64.0).max(0.0));
+    let mut wide = |t: &str| (p.line(t, Style { size: (l.small * k * 64.0) as i32, bold: false, mono: false }).width / k).ceil() + 1.0;
+    col().key("job-list").pin(None, None, Some(12.0), Some(up)).w(w).max_h((h - up - 54.0 - 6.0).clamp(0.0, 360.0)).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
         .children(s.jobs.iter().map(|j| {
-            row().w_full().px(10.0).py(7.0).gap(10.0).center_y()
+            // First the name gets shorter, then the speed goes, and then the time. In steps, so nothing shifts with every digit.
+            let (name, mut end, mut n) = (named(j), String::new(), 0.0);
+            let least = wide(&name).min(wide(j.label) + 50.0);
+            for i in 0..3 { end = says(j, i); n = (wide(&end) / 12.0).ceil() * 12.0; if inner - 8.0 - n >= least { break; } }
+            row().key(format!("job-{}", j.id)).w_full().px(10.0).py(7.0).gap(10.0).center_y()
                 .child(col().grow(1.0).gap(6.0)
-                    .child(row().w_full().gap(8.0).child(text(named(j), l.small, l.text).grow(1.0).cut(Cut::Middle)).child(l.s(says(j, 0))))
-                    .child(bar(l, done(j).unwrap_or(0.0), W - 64.0)))
+                    .child(row().w_full().gap(8.0).child(text(name, l.small, l.text).grow(1.0).cut(Cut::Middle)).child(row().w(n).child(el().grow(1.0)).child(l.s(end))))
+                    .child(bar(l, done(j).unwrap_or(0.0), inner)))
                 .child(stop(s, l, j))
         }))
 }
@@ -953,6 +948,24 @@ mod tests {
     #[test]
     fn what_is_lit_follows_the_corners() {
         assert_eq!([0.0, 6.0, 12.0, 16.0, 32.0].map(inner), [0.0, 3.0, 6.0, 10.0, 16.0]);
+    }
+
+    #[test]
+    fn jobs_count_by_what_there_is_to_do() {
+        let (mut s, _) = crate::state::tests::app("weighed", "a");
+        assert!(together(&s.jobs).is_none());
+        s.start_for_test(&[("复制", 90, 900), ("移动", 10, 100), ("正在卸载", 0, 0)]);
+        assert_eq!(together(&s.jobs), Some(0.1));
+        s.start_for_test(&[("正在转换", 1000, 2000)]);
+        assert!((together(&s.jobs).unwrap() - (100.0 + 250.0) / 1500.0).abs() < 1e-5);
+        s.jobs.truncate(3);
+        s.jobs.drain(..2);
+        assert_eq!((together(&s.jobs), says(&s.jobs[0], 0)), (None, String::new()));
+        s.start_for_test(&[("移动", 100, 100)]);
+        let j = &s.jobs[1];
+        assert_eq!(says(j, 0), "99%");
+        j.progress.to_look.store(50, Relaxed); j.progress.looked.store(20, Relaxed);
+        assert_eq!(says(j, 0), "正在核对 40%");
     }
 
     #[test]
