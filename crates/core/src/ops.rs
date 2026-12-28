@@ -21,6 +21,8 @@ pub struct Progress {
     pub cancel: AtomicBool,
     /// It's too late to cancel.
     pub settled: AtomicBool,
+    /// `total` is for several transfers.
+    planned: AtomicBool,
     /// Nothing tells how much is really written.
     pub blind: AtomicBool,
 }
@@ -247,6 +249,15 @@ impl Ours {
     }
 }
 
+/// Whether the folder `id` is somewhere below `p`.
+fn holds(p: &Path, id: (u64, u64), d: &Disk) -> io::Result<bool> {
+    d.check()?;
+    for e in fs::read_dir(p).into_iter().flatten().flatten() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) && (e.metadata().is_ok_and(|m| (m.dev(), m.ino()) == id) || holds(&e.path(), id, d)?) { return Ok(true); }
+    }
+    Ok(false)
+}
+
 /// Brings one thing. If it was copied, there's a list of what was, and nothing says yet that it's on the disk.
 fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, d: &mut Disk, ours: impl Fn(&Path) -> bool, old: &mut Option<TrashItem>) -> io::Result<Option<(PathBuf, Option<Vec<Seen>>)>> {
     let name = from.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
@@ -256,7 +267,9 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, d: &mut Disk, ours: i
     if kind == Kind::Move && same_dir { return Ok(None); }
     if m.is_dir() && kind != Kind::Link {
         let (src, dst) = (from.canonicalize()?, dir.canonicalize()?);
-        if dst.starts_with(&src) { return Err(io::Error::other("不能把文件夹放进自身")); }
+        let id = |m: &fs::Metadata| (m.dev(), m.ino());
+        // Another mount may show the folder at a second place, or just something inside it.
+        if dst.starts_with(&src) || dst.ancestors().any(|a| a.metadata().is_ok_and(|a| id(&a) == id(&m))) || crate::disk::twice(&src, &dst) && holds(&src, id(&dst.metadata()?), d)? { return Err(io::Error::other("不能把文件夹放进自身")); }
     }
     let target = dir.join(name);
     if !same_dir && exists(&target) {
@@ -361,11 +374,17 @@ impl Due {
 /// Nothing came to take its place, so the old one goes back.
 fn put_back(old: Option<TrashItem>, r: &mut Report) { if let Some(i) = old && crate::trash::restore(&i, &Progress::default()).is_err() { r.replaced.push(i); } }
 
+/// Counts what several transfers will bring, so that `p` doesn't start anew with each.
+pub fn plan(all: &[PathBuf], p: &Progress) {
+    p.total.store(all.iter().map(|s| total_size(s, &p.cancel).0).sum(), Relaxed);
+    p.planned.store(true, Relaxed);
+}
+
 pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &Progress) -> Report {
     let mut r = Report::default();
     let sizes: Vec<u64> = if kind == Kind::Link { vec![] } else { sources.iter().map(|s| total_size(s, &p.cancel).0).collect() };
     // Another transfer may have counted here before.
-    if kind != Kind::Link { p.total.store(p.done.load(Relaxed) + sizes.iter().sum::<u64>(), Relaxed); }
+    if kind != Kind::Link && !p.planned.load(Relaxed) { p.total.store(p.done.load(Relaxed) + sizes.iter().sum::<u64>(), Relaxed); }
     let mut ours = if how == Conflict::Replace { Ours::new(sources) } else { Ours::default() };
     let (mut d, mut due) = (Disk::new(dir, p).moving(kind == Kind::Move), Vec::<Due>::new());
     let mut waiting = HashSet::new();
@@ -505,6 +524,9 @@ mod tests {
         for k in [Kind::Copy, Kind::Move] {
             assert_eq!(go(k, &[d.clone()], &d.join("in"), Conflict::KeepBoth).errors.len(), 1);
         }
+        let (p, id) = (Progress::default(), |p: &Path| p.metadata().map(|m| (m.dev(), m.ino())).unwrap());
+        fs::create_dir(t.path().join("other")).unwrap();
+        assert!(holds(&d, id(&d.join("in")), &Disk::new(&d, &p)).unwrap() && !holds(&d, id(&t.path().join("other")), &Disk::new(&d, &p)).unwrap());
         assert_eq!(fs::read_dir(d.join("in")).unwrap().count(), 0);
     }
 

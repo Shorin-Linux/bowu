@@ -80,6 +80,11 @@ fn mount(all: &str, id: &str) -> Option<(String, String)> {
     let mut w = all.lines().find(|l| l.split(' ').next() == Some(id))?.split_once(" - ")?.1.split(' ');
     Some((w.next()?.into(), w.next()?.into()))
 }
+/// Whether two places are on different mounts of the same file system.
+pub(crate) fn twice(a: &Path, b: &Path) -> bool {
+    let of = |p: &Path| { let f = File::open(p).ok()?; let i = fs::read_to_string(format!("/proc/self/fdinfo/{}", f.as_raw_fd())).ok()?; Some((i.lines().find_map(|l| l.strip_prefix("mnt_id:"))?.trim().to_owned(), mounted(&f)?.1)) };
+    of(a).zip(of(b)).is_some_and(|(a, b)| a.0 != b.0 && a.1 == b.1)
+}
 /// Whether that's a solid disk inside the computer, which has written anything at once.
 fn quick(source: &str) -> bool {
     fn all(d: &Path) -> bool {
@@ -308,9 +313,9 @@ impl<'a> Disk<'a> {
         if let Err(e) = r { self.now.made.extend(b.made); self.lose(); return Err(e); }
         self.count(b.bytes);
         self.safe += 1;
-        let fits = b.cost as f64 * 0.5 / t.elapsed().as_secs_f64().max(1e-6);
+        let fits = b.cost as f64 * 2.0 / t.elapsed().as_secs_f64().max(1e-6);
         self.there += b.cost;
-        self.limit = fits.clamp(ROOM.0 as f64, (self.there / 3).clamp(ROOM.0, 512 * MB) as f64) as u64;
+        self.limit = fits.clamp(ROOM.0 as f64, (self.there / 16).clamp(ROOM.0, 512 * MB) as f64) as u64;
         Ok(())
     }
     /// What isn't known to be there goes, and nothing after it is believed.

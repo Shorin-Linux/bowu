@@ -31,8 +31,9 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         s.menu_key(key, tx);
         return true;
     }
-    if s.large.is_some() { s.quick_key(key, tx.mods(), tx.is_repeat()); return true; }
-    if s.columns() && crate::columns::on_key(s, key, tx) { return true; }
+    let quit = matches!(key, Key::Command('q')) && !tx.mods().shift;
+    if s.large.is_some() && !quit { s.quick_key(key, tx.mods(), tx.is_repeat()); return true; }
+    if s.columns() && !quit && crate::columns::on_key(s, key, tx) { return true; }
     let (m, cols) = (tx.mods(), if s.prefs.view.rows() { 1 } else { s.cols.get().max(1) as isize });
     match key {
         Key::Command(c) => {

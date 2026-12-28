@@ -151,16 +151,33 @@ impl Undo {
         match self {
             Undo::Move(v) => {
                 let mut done = vec![];
-                for (from, to) in v.into_iter().rev() {
-                    let (Some(dir), Some(name)) = (from.parent(), from.file_name().and_then(|n| n.to_str())) else { continue };
-                    if from.symlink_metadata().is_ok() { errors.push(format!("{} 已存在，未移回", from.display())); continue; }
-                    if to.parent() == Some(dir) { errors.extend(ops::rename(&to, name).err().map(|e| e.to_string())); }
-                    else {
-                        let r = ops::transfer(Kind::Move, std::slice::from_ref(&to), dir, Conflict::KeepBoth, p);
-                        errors.extend(r.errors);
-                        for (_, now) in r.made { if now != from { errors.extend(ops::rename(&now, name).err().map(|e| e.to_string())); } }
+                let there = |p: &Path| p.symlink_metadata().is_ok();
+                let name = |p: &Path| p.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+                let (near, mut far): (Vec<_>, Vec<_>) = v.into_iter().rev().partition(|m| m.0.parent() == m.1.parent());
+                for (from, to) in near {
+                    let Some(name) = name(&from) else { continue };
+                    if there(&from) { errors.push(format!("{} 已存在，未移回", from.display())); continue; }
+                    errors.extend(ops::rename(&to, &name).err().map(|e| e.to_string()));
+                    if there(&from) { done.push((to, from)); }
+                }
+                // Those that go to the same folder go together.
+                while let Some(dir) = far.first().and_then(|m| m.0.parent()).map(Path::to_owned) {
+                    let some: Vec<_>;
+                    (some, far) = far.into_iter().partition(|m| m.0.parent() == Some(&dir));
+                    let (taken, some): (Vec<_>, Vec<_>) = some.into_iter().partition(|m| there(&m.0));
+                    errors.extend(taken.iter().map(|m| format!("{} 已存在，未移回", m.0.display())));
+                    if some.is_empty() { continue; }
+                    let r = ops::transfer(Kind::Move, &some.iter().map(|m| m.1.clone()).collect::<Vec<_>>(), &dir, Conflict::KeepBoth, p);
+                    errors.extend(r.errors);
+                    let old: HashMap<PathBuf, PathBuf> = some.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+                    let mut wrong: Vec<(PathBuf, String)> = r.made.into_iter().filter_map(|(to, now)| { let f = old.get(&to).filter(|f| **f != now)?; Some((now, name(f)?)) }).collect();
+                    // One may still have the name of another.
+                    while !wrong.is_empty() {
+                        let (n, mut failed) = (wrong.len(), vec![]);
+                        wrong.retain(|(now, name)| ops::rename(now, name).inspect_err(|e| failed.push(e.to_string())).is_err());
+                        if wrong.len() == n { errors.extend(failed); break; }
                     }
-                    if from.symlink_metadata().is_ok() { done.push((to, from)); }
+                    done.extend(some.into_iter().filter(|m| there(&m.0)).map(|(from, to)| (to, from)));
                 }
                 Undo::Move(done)
             }
@@ -1059,10 +1076,12 @@ impl App {
             Read::Image(dir, ending) => {
                 let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "无法读取剪贴板里的图片"); return None };
                 let name = format!("图片_{}.{ending}", bowu_core::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
-                let (id, _) = self.job_for("正在粘贴", &[dir.join(&name)]);
+                let (id, p) = self.job_for("正在粘贴", &[dir.join(&name)]);
                 self.jobs.last_mut().unwrap().on.push(dir.clone());
                 self.spawn(move || {
                     let r = ops::save_new(&dir, &name, &d);
+                    // Until here the end of the program waits for it.
+                    drop(p);
                     Some(Msg::Done(id, Kind::Copy, match r { Ok(p) => Report { made: vec![(p.clone(), p)], ..Report::default() }, Err(e) => Report { errors: vec![e.to_string()], ..Report::default() } }))
                 });
             }
@@ -1151,6 +1170,7 @@ impl App {
         let (id, p) = self.job_for("复制", &v);
         self.spawn(move || {
             let mut all = Report::default();
+            ops::plan(&v, &p);
             while let Some(d) = v.first().and_then(|p| p.parent()).map(PathBuf::from) {
                 let one: Vec<PathBuf>;
                 (one, v) = v.into_iter().partition(|p| p.parent() == Some(&d));
@@ -1267,6 +1287,7 @@ impl App {
         self.jobs.last_mut().unwrap().on = u.touched();
         self.spawn(move || {
             let mut errors = vec![];
+            ops::plan(&u.moves().into_iter().filter(|(from, to)| from.parent() != to.parent()).map(|m| m.1).collect::<Vec<_>>(), &p);
             let other = u.back(&p, &mut errors);
             Some(Msg::Undone(id, errors, other, back))
         });
@@ -2758,6 +2779,27 @@ pub mod tests {
         let r = ops::transfer(Kind::Move, &[d.join("a/x"), d.join("c/x")], &d.join("c"), Conflict::Replace, &Progress::default());
         assert!(r.replaced.is_empty() && r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(std::fs::read_to_string(d.join("c/x")).unwrap(), d.join("c/x").to_str().unwrap());
+    }
+
+    #[test]
+    fn moves_are_taken_back_together() {
+        let (_, d) = app("back", "a/1 b/1 to/1");
+        let at = |n: &str| d.join(n);
+        for (f, s) in [("a/x", "1"), ("a/x (1)", "2"), ("b/x", "3")] { std::fs::write(at(f), s).unwrap(); }
+        let all = ["a/x", "a/x (1)", "b/x"].map(at);
+        let r = ops::transfer(Kind::Move, &all, &at("to"), Conflict::KeepBoth, &Progress::default());
+        assert!(r.errors.is_empty() && !at("a/x").exists());
+        let p = Progress::default();
+        let u = Undo::Move(r.made);
+        let Undo::Move(again) = u.back(&p, &mut vec![]) else { panic!() };
+        assert_eq!((again.len(), names(&at("to")).len()), (3, 1));
+        assert_eq!(all.map(|f| std::fs::read_to_string(f).unwrap()), ["1", "2", "3"]);
+        // All of it is counted from the start.
+        let p = Progress::default();
+        ops::plan(&[at("a"), at("b")], &p);
+        let all = p.total.load(Relaxed);
+        for f in ["a/x", "b/x"] { ops::transfer(Kind::Copy, &[at(f)], &at("to"), Conflict::KeepBoth, &p); assert_eq!(p.total.load(Relaxed), all); }
+        assert_eq!(p.done.load(Relaxed), 2);
     }
 
     #[test]
