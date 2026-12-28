@@ -8,7 +8,7 @@ use bowu_core::list::{Entry, SortBy};
 use bowu_core::ops::Kind;
 use bowu_core::places::{self, Place, Target};
 use bowu_core::{archive, custom};
-use bowu_ui::{edit::TextEdit, window::Window as Tx};
+use bowu_ui::{edit::TextEdit, window::{Side, Window as Tx}};
 
 use crate::columns;
 use crate::prefs::View;
@@ -24,7 +24,7 @@ pub enum Cmd {
 #[derive(Clone, Debug)]
 pub enum Item { Do { label: String, icon: String, hint: &'static str, cmd: Cmd, on: bool }, Sub { label: String, icon: String, items: Vec<Item> }, Line }
 
-pub struct Menu { /** Tells one opening from the next, so a new menu never slides over from the old one. */ pub id: u64, pub x: f32, pub y: f32, pub items: Vec<Item>, pub sub: Option<usize>, /** The files it's about. None if it isn't about files, empty for the open folder, whatever is under the cursor. */ pub on: Option<Vec<Entry>>, /** That's one in a column beside the files. */ pub beside: bool }
+pub struct Menu { /** Tells one opening from the next. */ pub id: u64, /** What it belongs to: a button, or the place that was pressed. */ pub at: [f32; 4], pub side: Side, pub items: Vec<Item>, pub sub: Option<usize>, /** The files it's about. None if it isn't about files, empty for the open folder, whatever is under the cursor. */ pub on: Option<Vec<Entry>>, /** That's one in a column beside the files. */ pub beside: bool }
 
 fn item(label: &str, icon: &str, hint: &'static str, cmd: Cmd) -> Item { Item::Do { label: label.into(), icon: icon.into(), hint, cmd, on: true } }
 fn off(i: Item, on: bool) -> Item { match i { Item::Do { label, icon, hint, cmd, .. } => Item::Do { label, icon, hint, cmd, on }, i => i } }
@@ -52,9 +52,18 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
 }
 
 impl Menu {
-    pub fn new(x: f32, y: f32, items: Vec<Item>) -> Self {
+    pub fn new(at: [f32; 4], side: Side, items: Vec<Item>) -> Self {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), x, y, items, sub: None, on: None, beside: false }
+        Menu { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), at, side, items, sub: None, on: None, beside: false }
+    }
+    /// The items of the menu itself, or of the one that's open beside it.
+    pub fn list(&self, top: bool) -> &[Item] { if top { &self.items } else if let Some(Item::Sub { items, .. }) = self.sub.and_then(|s| self.items.get(s)) { items } else { &[] } }
+    /// The next one that can be chosen from there on, round the end. `by` is 1 or -1.
+    pub fn next(&self, top: bool, from: Option<usize>, by: isize) -> Option<usize> {
+        let v = self.list(top);
+        let n = v.len() as isize;
+        let from = from.map_or(if by > 0 { -1 } else { n }, |i| i as isize);
+        (1..=n).map(|d| (from + by * d).rem_euclid(n) as usize).find(|i| matches!(v[*i], Item::Do { on: true, .. } | Item::Sub { .. }))
     }
 }
 

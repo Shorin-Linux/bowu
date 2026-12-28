@@ -1540,10 +1540,11 @@ impl App {
         let mut v = self.pics.borrow_mut();
         if v.values().filter_map(|p| p.pixels.borrow().as_ref().map(|p| p.data.len())).sum::<usize>() > most { v.retain(|_, p| p.used.get() == self.frame || p.pixels.borrow().is_none()); v.shrink_to_fit(); self.quick.borrow_mut().clear(); }
     }
-    /// Waits a moment for icons on their way.
-    pub fn await_icons(&mut self, most: Duration) {
-        let until = Instant::now() + most;
-        while self.asked.borrow().values().any(|k| self.pics.borrow().get(k).is_some_and(|p| p.icon)) && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); }
+    /// Waits a moment for icons on their way. True if anything came, which may be something else.
+    pub fn await_icons(&mut self, most: Duration) -> bool {
+        let (until, mut came) = (Instant::now() + most, false);
+        while self.asked.borrow().values().any(|k| self.pics.borrow().get(k).is_some_and(|p| p.icon)) && let Ok(m) = self.rx.recv_timeout(until.saturating_duration_since(Instant::now())) { self.handle(m); came = true; }
+        came
     }
 
     /// A themed icon; the first name that exists wins. Symbolic ones come as a shape to colour.

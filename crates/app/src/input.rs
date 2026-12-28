@@ -15,7 +15,7 @@ use bowu_ui::edit::TextEdit;
 use bowu_ui::font::Fonts;
 use bowu_ui::keys::Key;
 use bowu_ui::paint::Painter;
-use bowu_ui::window::{Button, Cursor, Event, Program, Window};
+use bowu_ui::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
 
 use crate::fade::{Bar, Fade};
 use crate::keys;
@@ -29,7 +29,7 @@ use crate::view::{self, Grid};
 pub enum Act {
     /** Swallows the press. */ Nothing,
     MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(Place), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
-    /** The folder's own ground beside its files. */ Around, Area, File(usize), /** In the folder above, and in the one at the right. */ Above(usize), Under(usize), Bar(Strip), Sort(SortBy), CloseMenu, Item(bool, usize),
+    /** The folder's own ground beside its files. */ Around, Area, File(usize), /** In the folder above, and in the one at the right. */ Above(usize), Under(usize), Bar(Strip), Sort(SortBy), Item(bool, usize),
     OpenUrl(&'static str),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
     /** For another program: the main button. */ Accept, Leave, NewDir, View, /** Shows or hides the sidebar on the right. */ Preview, Filters, /** Opens a question's options. */ Options(usize), /** Turns a yes or no question over. */ Flip(usize),
@@ -55,7 +55,7 @@ const SLIDE: f32 = 0.1;
 
 /// Everything that opens over the window. The veil darkens it behind dialogs.
 #[derive(Default)]
-pub struct Fades { pub menu: Fade<Act>, pub sub: Fade<Act>, pub dialog: Fade<Act>, pub veil: Fade<Act>, /** The large preview and what darkens the window behind it. */ pub look: Fade<Act>, pub shade: Fade<Act>, pub jobs: Fade<Act> }
+pub struct Fades { pub dialog: Fade<Act>, pub veil: Fade<Act>, /** The large preview and what darkens the window behind it. */ pub look: Fade<Act>, pub shade: Fade<Act>, pub jobs: Fade<Act> }
 
 /// The large preview, a dialog and which kind, and a menu.
 type Front = (bool, Option<std::mem::Discriminant<crate::state::Dialog>>, bool);
@@ -66,7 +66,7 @@ impl Presses { fn then(self, front: Front, on: PathBuf, clicks: u32) -> Self { l
 
 pub struct Ui {
     pub fades: Fades,
-    pub tree: El<Act>, pub hot: String, held: Held, presses: Presses, /** The key that's held down has opened or closed something, and does no more until it's pressed again. */ spent: bool, at: Option<(f32, f32)>, /** Where the left button went down. */ pressed: (f32, f32), /** How far places are from where they belong, and how fast they get there. */ pub slides: HashMap<places::Id, (f32, f32)>, slid: Option<Instant>,
+    pub tree: El<Act>, /** The open menus, each on the one before, with their popup's number and where it is. */ pub menus: Vec<(u64, [f32; 4], El<Act>)>, /** The keys have moved the light in a menu, and the pointer hasn't since it was there. */ keyed: Option<(f32, f32)>, pointer: (f32, f32), pub hot: String, held: Held, presses: Presses, /** The key that's held down has opened or closed something, and does no more until it's pressed again. */ spent: bool, at: Option<(f32, f32)>, /** Where the left button went down. */ pressed: (f32, f32), /** How far places are from where they belong, and how fast they get there. */ pub slides: HashMap<places::Id, (f32, f32)>, slid: Option<Instant>,
     /// How far the files are scrolled, in points, and where the wheel wants them.
     pub scroll: f32, target: Option<f32>, speed: f32, moved: Option<Instant>, tick: Option<Instant>,
     /// The files' scroll bar.
@@ -94,7 +94,7 @@ pub struct Ui {
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     ids: Cell<u32>, family: String,
 }
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -104,7 +104,11 @@ impl Ui {
     pub fn bar_of(&self, s: Strip) -> &Bar { match s { Strip::Files => &self.bar, Strip::Above => &self.side[0], Strip::Under => &self.side[1], Strip::Over => &self.side[2] } }
     pub fn sort(&self) -> Option<&Sort> { if let Held::Sort(s) = &self.held { Some(s) } else { None } }
     fn most(&self) -> f32 { (self.grid.total() - self.area[3]).max(0.0) }
-    fn hit(&self, x: f32, y: f32) -> Option<&El<Act>> { self.tree.hit(x, y, &|e| e.action.is_some()) }
+    fn hit(&self, x: f32, y: f32) -> Option<&El<Act>> { self.under(x, y, &|e| e.action.is_some()) }
+    /// The menu there, and where that is on it.
+    fn menu_at(&self, x: f32, y: f32) -> Option<(&El<Act>, f32, f32)> { self.menus.iter().rev().find(|(_, r, _)| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]).map(|(_, r, e)| (e, x - r[0] + AROUND, y - r[1] + AROUND)) }
+    /// Nothing in the window while a menu is open.
+    fn under(&self, x: f32, y: f32, want: &impl Fn(&El<Act>) -> bool) -> Option<&El<Act>> { if self.menus.is_empty() { self.tree.hit(x, y, want) } else { let (e, x, y) = self.menu_at(x, y)?; e.hit(x, y, want) } }
 }
 
 fn fields(d: &mut Dialog) -> Vec<&mut TextEdit> {
@@ -192,7 +196,7 @@ impl App {
         match a {
             Act::Shut => self.large = None, Act::Pause => self.pause(), Act::Sound => self.sound(), Act::Look | Act::Seek => {}
             Act::Nothing | Act::Around | Act::Area | Act::Side | Act::File(_) | Act::Bar(_) | Act::Field(_) => {}
-            Act::MainMenu => { let v = menu::main(self); self.open_menu(8.0, 48.0, v); }
+            Act::MainMenu => { let v = menu::main(self); self.menu_by("menu", Side::Below, v); }
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
             Act::Place(p) => self.open_place(&p.target, Goes::Here),
@@ -202,16 +206,14 @@ impl App {
             Act::CancelJob(id) => self.cancel_job(id),
             Act::Above(i) => self.press_above(i), Act::Under(i) => self.press_under(i),
             Act::Sort(b) => self.sort_by(b),
-            Act::CloseMenu => self.menu = None,
-            Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => { let v = menu::views(self); if let Some(r) = self.ui.tree.find(&|e| e.key == "view").map(|e| e.rect) { self.open_menu(r[0], r[1] + r[3] + 4.0, v); } }
+            Act::Accept => self.accept(), Act::Leave => self.leave(), Act::NewDir => self.new_dialog(None, true), Act::View => { let v = menu::views(self); self.menu_by("view", Side::Below, v); }
             Act::Preview => self.toggle_preview(),
-            Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_over("filters", v); },
-            Act::Options(i) => if let Some(q) = self.choose.as_ref().and_then(|c| c.request.choices.get(i)) { let v = q.options.iter().enumerate().map(|(n, o)| menu::tick(&o.1, o.0 == q.value, menu::Cmd::Option(i, n))).collect(); self.menu_over(&format!("choice-{i}"), v); },
+            Act::Filters => if let Some(c) = &self.choose { let v = c.request.filters.iter().enumerate().map(|(i, f)| menu::tick(&view::filter_name(f), i == c.request.filter, menu::Cmd::Filter(i))).collect(); self.menu_by("filters", Side::Above, v); },
+            Act::Options(i) => if let Some(q) = self.choose.as_ref().and_then(|c| c.request.choices.get(i)) { let v = q.options.iter().enumerate().map(|(n, o)| menu::tick(&o.1, o.0 == q.value, menu::Cmd::Option(i, n))).collect(); self.menu_by(&format!("choice-{i}"), Side::Above, v); },
             Act::Flip(i) => if let Some(q) = self.choose.as_mut().and_then(|c| c.request.choices.get_mut(i)) { q.value = if q.value == "true" { "false" } else { "true" }.into(); },
             Act::Item(top, i) => {
                 let Some(m) = &mut self.menu else { return };
-                let v = if top { &m.items } else if let Some(Item::Sub { items, .. }) = m.sub.and_then(|s| m.items.get(s)) { items } else { return };
-                match v.get(i) { Some(Item::Do { cmd, .. }) => { let c = cmd.clone(); menu::run(self, c, w); } Some(Item::Sub { .. }) if top => m.sub = Some(i), _ => {} }
+                match m.list(top).get(i) { Some(Item::Do { cmd, .. }) => { let c = cmd.clone(); menu::run(self, c, w); } Some(Item::Sub { .. }) if top => m.sub = Some(i), _ => {} }
             }
             Act::Ok | Act::Cancel | Act::Pick(_) | Act::Action(_) | Act::OpenUrl(_) => self.answer(a),
             Act::Format(i) => if let Some(Dialog::Archive { format, .. }) = &mut self.dialog { *format = i; },
@@ -229,10 +231,51 @@ impl App {
         }
     }
 
-    /// A menu that opens upwards from a button.
-    fn menu_over(&mut self, key: &str, v: Vec<Item>) {
+    /// The menu of a button, a little away from it.
+    fn menu_by(&mut self, key: &str, side: Side, v: Vec<Item>) {
         let Some(r) = self.ui.tree.find(&|e| e.key == key).map(|e| e.rect) else { return };
-        self.open_menu(r[0], r[1] - view::height(&v) - 4.0, v);
+        self.open_menu_at([r[0], r[1] - 4.0, r[2], r[3] + 8.0], side, v);
+    }
+    /// The menu for what's chosen, at the cursor, or for the folder.
+    pub fn menu_by_key(&mut self, w: &mut Window) {
+        let on = self.tab().cursor.clone().and_then(|p| self.shown().position(|e| e.path == p));
+        let a = self.ui.area;
+        let at = on.and_then(|i| self.ui.tree.find(&|e| matches!(e.action, Some(Act::File(n)) if n == i))).map(|e| e.rect).filter(|r| r[1] + r[3] > a[1] && r[1] < a[1] + a[3]);
+        self.focus(None);
+        let on = self.chosen();
+        if on.is_empty() { return self.background_menu(a[0] + 12.0, a[1] + 12.0, w); }
+        let v = menu::files(self);
+        // Below its name, so that it can still be seen.
+        self.open_menu_at(at.map_or([a[0] + 12.0, a[1] + 12.0, 1.0, 1.0], |r| [r[0] + (r[2] / 3.0).min(60.0), r[1], 1.0, r[3]]), Side::Below, v);
+        if let Some(m) = &mut self.menu { m.on = Some(on); }
+    }
+    /// Arrows move the light in a menu, and Enter chooses.
+    pub fn menu_key(&mut self, k: &Key, w: &mut Window) {
+        let Some(m) = &mut self.menu else { return };
+        let of = |s: &str, top: bool| s.strip_prefix(&format!("item-{top}-"))?.parse::<usize>().ok();
+        let top = m.sub.is_none() || of(&self.ui.hot, false).is_none();
+        let at = of(&self.ui.hot, top);
+        let sub = at.filter(|i| top && matches!(m.items.get(*i), Some(Item::Sub { .. })));
+        let to = match k {
+            Key::Escape => { self.menu = None; return; }
+            Key::Down => m.next(top, at, 1).map(|i| (top, i)),
+            Key::Up => m.next(top, at, -1).map(|i| (top, i)),
+            Key::Home => m.next(top, None, 1).map(|i| (top, i)),
+            Key::End => m.next(top, None, -1).map(|i| (top, i)),
+            Key::Left if !top => m.sub.take().map(|i| (true, i)),
+            Key::Right | Key::Enter if sub.is_some() => { m.sub = sub; m.next(false, None, 1).map(|i| (false, i)) }
+            Key::Enter if !w.is_repeat() => return if let Some(i) = at { self.act(Act::Item(top, i), w); },
+            _ => return,
+        };
+        let Some((top, i)) = to else { return };
+        if top { m.sub = None; }
+        self.ui.hot = format!("item-{top}-{i}");
+        self.ui.keyed = Some(self.ui.pointer);
+        // In a long one it may be out of sight.
+        if let Some((_, r, e)) = self.ui.menus.get(!top as usize) && let Some(s) = e.scroll {
+            let end = view::height(&m.list(top)[..=i]);
+            self.ui.scrolls.insert(e.key.clone(), s.min(end - 48.0).max(end - r[3]));
+        }
     }
 
     /// What a scroll bar is for: how far that's scrolled, how much is in sight, and how high all of it is.
@@ -265,6 +308,8 @@ impl App {
         let free = self.dialog.is_none() && self.large.is_none();
         if free && b == Button::Back { return self.back(); }
         if free && b == Button::Forward { return self.forward(); }
+        // Beside an open menu. The right button goes on to open another one there.
+        if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
         let Some((key, name, a)) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.label.clone(), e.action.clone().unwrap())) else { return };
         // The files have changed since the last frame, and this row may be another one's by now.
         if matches!(a, Act::File(_)) && self.ui.drawn != self.arranged { return w.redraw(); }
@@ -330,7 +375,6 @@ impl App {
             (Button::Right, Act::Area | Act::Around) => { self.focus(None); self.background_menu(x, y, w); }
             (Button::Right, Act::Side) => { let v = menu::sidebar(self); self.open_menu(x, y, v); }
             (Button::Right, Act::Place(p)) => { let v = menu::place(p); self.open_menu(x, y, v); }
-            (Button::Right, Act::CloseMenu) => self.menu = None,
             _ => {}
         }
     }
@@ -365,6 +409,9 @@ impl App {
 
     fn motion(&mut self, x: f32, y: f32, w: &mut Window) {
         self.ui.at = Some((x, y));
+        // A menu that opened under it doesn't take the light from the keys. The same place may come a little off from there.
+        if self.menu.is_some() && self.ui.keyed.is_some_and(|k| (k.0 - x).abs() < 1.0 && (k.1 - y).abs() < 1.0) { return; }
+        (self.ui.keyed, self.ui.pointer) = (None, (x, y));
         let (a, b) = self.ui.pressed;
         if let Held::On(k) = &self.ui.held && let Some(i) = k.strip_prefix(PLACE).and_then(|i| i.parse::<usize>().ok()) && (x - a).hypot(y - b) > 6.0 {
             let r = self.ui.tree.find(&|e| e.key == *k).map(|e| e.rect);
@@ -424,7 +471,7 @@ impl App {
                 if key == self.ui.hot { return; }
                 self.ui.hot = key;
                 if let Some(Act::Item(true, i)) = act && let Some(m) = &mut self.menu { m.sub = matches!(m.items.get(i), Some(Item::Sub { .. })).then_some(i); }
-                w.redraw();
+                if self.menu.is_some() { w.redraw_popups(); } else { w.redraw(); }
             }
         }
     }
@@ -433,7 +480,7 @@ impl App {
         let Some((x, y)) = self.ui.at else { return };
         let over = self.large.is_some() && self.dialog.is_none();
         let modal = self.menu.is_some() || self.dialog.is_some() || over;
-        let on = self.ui.tree.hit(x, y, &|e| if e.key == "area" || e.key == "files" { !modal } else { e.scroll.is_some() && (!over || e.key.starts_with("over-")) }).map(|e| (e.key.clone(), e.scroll));
+        let on = self.ui.under(x, y, &|e| if e.key == "area" || e.key == "files" { !modal } else { e.scroll.is_some() && (!over || e.key.starts_with("over-")) }).map(|e| (e.key.clone(), e.scroll));
         let Some((key, at)) = on else { return };
         let at = at.filter(|_| key != "area");
         if w.mods().ctrl && !modal { if wheel && dy != 0.0 { self.zoom(if dy < 0.0 { 1 } else { -1 }); w.redraw(); } return; }
@@ -520,14 +567,12 @@ impl App {
     /// Follows what opened and closed over the window. True while some of it is still appearing or going.
     fn fade(&mut self) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
-        let menu = self.menu.as_ref().map(|m| m.id);
-        let sub = self.menu.as_ref().and_then(|m| Some(view::sub_id(m.id, m.sub?)));
         // One kind of dialog turning into another counts as a new one. Typing in it doesn't.
         let dialog = self.dialog.as_ref().map(|d| { let mut h = DefaultHasher::new(); std::mem::discriminant(d).hash(&mut h); h.finish() });
         let (veil, jobs) = (dialog.map(|_| 0), (self.jobs_open && !self.jobs.is_empty()).then_some(0));
         let look = self.large.as_ref().map(|_| 0);
         let (f, t, hot) = (&mut self.ui.fades, &self.ui.tree, &self.ui.hot[..]);
-        [f.menu.update(menu, |i| format!("menu-{i}"), t, hot), f.sub.update(sub, |i| format!("sub-{i}"), t, hot), f.dialog.update(dialog, |_| "dialog".into(), t, hot),
+        [f.dialog.update(dialog, |_| "dialog".into(), t, hot),
             f.veil.update(veil, |_| "veil".into(), t, hot), f.look.update(look, |_| "look".into(), t, hot), f.shade.update(look, |_| "shade".into(), t, hot), f.jobs.update(jobs, |_| "job-list".into(), t, hot)].contains(&true)
     }
 
@@ -563,6 +608,9 @@ impl App {
     }
 }
 
+/// Remembers how far things are scrolled.
+fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
+
 impl Program for App {
     fn event(&mut self, e: Event, w: &mut Window) {
         if !matches!(e, Event::Motion(..) | Event::Scroll { .. } | Event::DragOver(..)) { self.ui.status = None; }
@@ -573,7 +621,7 @@ impl Program for App {
             Event::Motion(x, y) => return self.motion(x, y, w),
             Event::Scroll { dy, wheel, end, .. } => return self.wheel(dy, wheel, end, w),
             Event::DragOver(x, y) => return self.over(x, y, w),
-            Event::Leave => { self.end_sort(false); self.ui.at = None; self.ui.hot.clear(); w.set_cursor(Cursor::Default); }
+            Event::Leave => { self.end_sort(false); self.ui.at = None; if self.ui.keyed.is_none() { self.ui.hot.clear(); } w.set_cursor(Cursor::Default); }
             Event::Mods(m) => self.shift = m.shift,
             Event::Released => { if self.put_off.take() { w.redraw(); } return; }
             Event::Focus(_) => {}
@@ -584,7 +632,7 @@ impl Program for App {
                 if !w.is_repeat() { self.ui.spent = false; } else if self.ui.spent || k == Key::Escape { return; }
                 if self.ui.sort().is_some() && k == Key::Escape { self.end_sort(false); return w.redraw(); }
                 let front = self.front();
-                if self.focused().is_none_or(|f| !self.edit_key(f, &k, w)) { keys::on_key(self, &k, w); }
+                if self.menu.is_some() || self.focused().is_none_or(|f| !self.edit_key(f, &k, w)) { keys::on_key(self, &k, w); }
                 if self.front() != front { self.ui.spent = true; self.let_go(); }
             }
             Event::Preedit(t) => if let Some(e) = self.focused().and_then(|f| self.edit(f)) { if e.preedit == t { return; } e.preedit = t; },
@@ -598,6 +646,7 @@ impl Program for App {
                 if let Some(d) = self.drop_on.take() && !v.is_empty() && !v.contains(&d) { self.dropped(&v, d, w); }
             }
             Event::DragEnd => {}
+            Event::Dismissed(id) => if let Some(m) = &mut self.menu { if id == view::menu_id(m.id) { self.menu = None; } else if m.sub.is_some_and(|i| id == view::sub_id(m.id, i)) { m.sub = None; } },
             Event::Close if self.choose.is_some() => self.leave(),
             Event::Close => { self.close(w); if self.jobs.is_empty() { return; } }
         }
@@ -624,28 +673,61 @@ impl Program for App {
         let mut tree = view::view(self, p, pw, ph);
         // The icons of what just opened would otherwise pop up in it a moment later.
         let f = &self.ui.fades;
-        let opened = f.menu.fresh() || f.sub.fresh() || f.dialog.fresh() || f.jobs.fresh() || f.look.fresh();
+        let opened = f.dialog.fresh() || f.jobs.fresh() || f.look.fresh();
         if std::mem::take(&mut self.new_icons) || opened {
-            // The first frame and a menu or dialog are in more of a hurry than a frame that replaces another.
-            self.await_icons(Duration::from_millis(if self.frame == 1 || opened { 40 } else { 250 }));
+            // The first frame and a dialog are in more of a hurry than a frame that replaces another.
+            // Some may be a menu's.
+            if self.await_icons(Duration::from_millis(if self.frame == 1 || opened { 40 } else { 250 })) { w.redraw_popups(); }
             tree = view::view(self, p, pw, ph);
         }
         // Asking about devices runs other programs, which would only slow the first frame down.
         if self.frame == 1 { self.setup(); }
         tree.layout(p, k, [0.0, 0.0, pw, ph]);
-        fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
-        self.ui.scrolls.clear();
+        self.ui.scrolls.retain(|k, _| ["menu", "sub"].contains(&&**k) && self.menu.is_some());
         keep(&tree, &mut self.ui.scrolls);
         // Things may have moved under a pointer that didn't.
-        if let Some((x, y)) = self.ui.at && matches!(self.ui.held, Held::None) { self.ui.hot = tree.hit(x, y, &|e| e.action.is_some()).map(|e| e.key.clone()).unwrap_or_default(); }
+        if let Some((x, y)) = self.ui.at && matches!(self.ui.held, Held::None) && self.ui.menus.is_empty() { self.ui.hot = tree.hit(x, y, &|e| e.action.is_some()).map(|e| e.key.clone()).unwrap_or_default(); }
         for s in [Strip::Files, Strip::Above, Strip::Under, Strip::Over] { let b = self.ui.bar_of(s); if b.moving() { w.redraw_briefly(); } else if self.ui.on_strip(s) != b.held() && self.strip(s).is_some() { w.redraw(); } }
-        tree.paint(p, k, &self.ui.hot, matches!(self.ui.held, Held::On(_)));
+        tree.paint(p, k, if self.menu.is_some() { "" } else { &self.ui.hot }, matches!(self.ui.held, Held::On(_)));
         w.set_ime(tree.find(&|e| e.field.as_ref().is_some_and(|f| f.focused && !f.secret)).and_then(|e| e.field.as_ref()).map(|f| f.caret));
         (self.ui.tree, self.ui.drawn, self.ui.beside) = (tree, self.arranged, self.beside_dirs());
         for t in [self.preview.next(), self.over.next(), self.ui.side[2].next(), self.ui.bar.next(), self.above.next(), self.ui.side[0].next(), self.ui.side[1].next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
         if let Some(t) = self.settle.get() { w.wake_after(t.saturating_duration_since(Instant::now())); }
         self.grant_wishes();
-        self.trim_pictures(12 << 20);
+        // A menu's icons are used without a frame of the window.
+        if self.menu.is_none() { self.trim_pictures(12 << 20); }
+    }
+
+    fn popups(&mut self) -> Vec<Popup> {
+        let mut out = vec![];
+        if self.menu.is_none() { self.ui.keyed = None; }
+        if let Some(m) = &self.menu {
+            let one = |id, at, side, v: &[Item]| Popup { id, at, side, size: (view::MENU_W, view::height(v)) };
+            out.push(one(view::menu_id(m.id), m.at, m.side, &m.items));
+            // Its first item is level with the one it opens from, and it covers the edge a little on either side.
+            if let Some(i) = m.sub && let Some((_, r, e)) = self.ui.menus.first().filter(|n| n.0 == out[0].id) && let Some(e) = e.find(&|e| e.key == format!("item-true-{i}")) {
+                out.push(one(view::sub_id(m.id, i), [4.0, e.rect[1] - AROUND - view::MENU_PAD, r[2] - 8.0, e.rect[3] + view::MENU_PAD * 2.0], Side::Beside, m.list(false)));
+            }
+        }
+        self.ui.menus.retain(|n| out.iter().any(|p| p.id == n.0));
+        // Another one begins at its top.
+        for k in ["menu", "sub"] { if !self.ui.menus.iter().any(|m| m.2.key == k) { self.ui.scrolls.remove(k); } }
+        out
+    }
+
+    fn draw_popup(&mut self, id: u64, p: &mut Painter, w: &mut Window, place: [f32; 4], k: f32) {
+        let at = self.ui.menus.iter().position(|n| n.0 == id);
+        let whole = self.scale.replace(k);
+        let make = |s: &Self| s.menu.as_ref().map_or_else(el, |m| view::menu(s, m, id == view::menu_id(m.id), place[3]));
+        let mut e = make(self);
+        // It comes with its icons, not a moment before them.
+        if self.await_icons(Duration::from_millis(40)) { e = make(self); w.redraw(); }
+        e.layout(p, k, [AROUND, AROUND, place[2], place[3]]);
+        keep(&e, &mut self.ui.scrolls);
+        match at { Some(i) => (self.ui.menus[i].1, self.ui.menus[i].2) = (place, e), None => self.ui.menus.push((id, place, e)) }
+        if let Some((x, y)) = self.ui.at && self.ui.keyed.is_none() && matches!(self.ui.held, Held::None) { self.ui.hot = self.ui.hit(x, y).map(|e| e.key.clone()).unwrap_or_default(); }
+        if let Some((_, _, e)) = self.ui.menus.iter().find(|n| n.0 == id) { e.paint(p, k, &self.ui.hot, matches!(self.ui.held, Held::On(_))); }
+        self.scale.set(whole);
     }
 
     fn drag_image(&mut self, p: &mut Painter, k: f32) -> [f32; 4] {
@@ -655,7 +737,7 @@ impl Program for App {
         r
     }
 
-    fn idle(&mut self) { self.trim_pictures(0); bowu_core::memory::release(); }
+    fn idle(&mut self) { if self.menu.is_none() { self.trim_pictures(0); } bowu_core::memory::release(); }
 }
 
 #[cfg(test)]

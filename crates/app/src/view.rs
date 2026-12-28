@@ -90,8 +90,6 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
     if s.jobs_open && !s.jobs.is_empty() { root = root.child(jobs(s, &l).shown(f.jobs.shown())); }
-    root = root.children(f.menu.old()).children(f.sub.old());
-    if let Some(m) = &s.menu { root = root.child(menu_layer(s, &l, m, w, h, (f.menu.shown(), f.sub.shown()))); }
     let whole = || col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
     // The large preview is below the dialogs, and has a veil of its own.
     let shade = if s.large.is_some() { f.shade.shown().max(f.shade.left()) } else { f.shade.left() };
@@ -596,28 +594,26 @@ fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
 const ITEM: f32 = 32.0;
 const LINE: f32 = 9.0;
 pub fn sub_id(menu: u64, i: usize) -> u64 { menu << 8 | i as u64 }
-pub fn height(v: &[Item]) -> f32 { v.iter().map(|i| if matches!(i, Item::Line) { LINE } else { ITEM }).sum::<f32>() + 12.0 }
+/// The menu itself. No item has this number.
+pub fn menu_id(menu: u64) -> u64 { sub_id(menu, 255) }
+/// The room inside its edge.
+pub const MENU_PAD: f32 = 6.0;
+pub const MENU_W: f32 = 270.0;
+pub fn height(v: &[Item]) -> f32 { v.iter().map(|i| if matches!(i, Item::Line) { LINE } else { ITEM }).sum::<f32>() + MENU_PAD * 2.0 }
+/// The corners of what's lit in a menu, which run beside its own.
+fn inner(radius: f32) -> f32 { (radius - MENU_PAD).max(radius * 0.5).min(ITEM / 2.0) }
 
-fn menu_layer(s: &App, l: &Look, m: &Menu, w: f32, h: f32, shown: (f32, f32)) -> El {
-    const W: f32 = 270.0;
-    let (x, y) = (m.x.min(w - W - 4.0).max(4.0), m.y.min(h - height(&m.items) - 4.0).max(4.0));
-    let mut e = el().key("menu-layer").pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).on_press(Act::CloseMenu).child(panel(s, l, &m.items, x, y, W, h, m.sub, true, format!("menu-{}", m.id)).shown(shown.0));
-    if let Some(i) = m.sub && let Some(Item::Sub { items, .. }) = m.items.get(i) {
-        let top = y + height(&m.items[..i]) - 12.0;
-        let sx = if x + W * 2.0 - 4.0 < w { x + W - 4.0 } else { (x - W + 4.0).max(4.0) };
-        e = e.child(panel(s, l, items, sx, top.min(h - height(items) - 4.0).max(4.0), W, h, None, false, format!("sub-{}", sub_id(m.id, i))).shown(shown.1));
-    }
-    e
-}
-
-#[allow(clippy::too_many_arguments)]
-fn panel(s: &App, l: &Look, items: &[Item], x: f32, y: f32, w: f32, h: f32, open: Option<usize>, top: bool, key: String) -> El {
-    let mut v = col().key(key.clone()).pin(Some(x), Some(y), None, None).w(w).max_h(h - 8.0).padding(6.0).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing);
-    if height(items) > h - 8.0 { v = v.scroll(s.ui.scrolls.get(&key).copied().unwrap_or(0.0)); }
+/// One menu, `h` high. `top` is the one the others open from.
+pub fn menu(s: &App, m: &Menu, top: bool, h: f32) -> El {
+    let l = &look(s);
+    let (items, open, radius) = (m.list(top), m.sub.filter(|_| top), s.prefs.menu_radius);
+    let key = if top { "menu" } else { "sub" };
+    let mut v = col().key(key).padding(MENU_PAD).radius(radius).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing);
+    if height(items) > h { v = v.scroll(s.ui.scrolls.get(key).copied().unwrap_or(0.0)); }
     v.children(items.iter().enumerate().map(|(i, it)| {
         let base = |label: &str, icon: &str, on: bool| {
             let t = if on { l.text } else { a(l.text, 0.4) };
-            let e = row().key(format!("item-{top}-{i}")).label(label).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(8.0).child(glyph(s, icon, 16.0, t)).child(text(label, l.size, t).grow(1.0).cut(Cut::End));
+            let e = row().key(format!("item-{top}-{i}")).label(label).h(ITEM).w_full().px(10.0).gap(10.0).center_y().radius(inner(radius)).child(glyph(s, icon, 16.0, t)).child(text(label, l.size, t).grow(1.0).cut(Cut::End));
             if on { e.hover(a(l.text, 0.1)).press(a(l.accent, 0.35)).on_press(Act::Item(top, i)) } else { e.on_press(Act::Nothing) }
         };
         match it {
@@ -809,6 +805,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                     item("切换标签页", &["Ctrl", "PgUp/Dn"]),
                     item("新建窗口", &["Ctrl", "N"]),
                     item("添加到侧栏", &["Ctrl", "D"]),
+                    item("打开菜单", &["Shift", "F10"]),
                     item("退出", &["Ctrl", "Q"]),
                 ]));
 
@@ -892,6 +889,24 @@ fn mode(m: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_keys_go_round_in_a_menu() {
+        let item = |on| Item::Do { label: String::new(), icon: String::new(), hint: "", cmd: menu::Cmd::Rename, on };
+        let sub = Item::Sub { label: String::new(), icon: String::new(), items: vec![item(false), item(true)] };
+        let mut m = Menu::new([0.0; 4], bowu_ui::window::Side::Below, vec![item(false), item(true), Item::Line, item(false), sub]);
+        assert_eq!([(None, 1), (Some(1), 1), (Some(4), 1), (Some(1), -1), (None, -1)].map(|(from, by)| m.next(true, from, by)), [Some(1), Some(4), Some(1), Some(4), Some(4)]);
+        assert_eq!(m.next(false, None, 1), None);
+        m.sub = Some(4);
+        assert_eq!((m.next(false, None, 1), m.next(false, Some(1), 1)), (Some(1), Some(1)));
+        m.items = vec![item(false), Item::Line];
+        assert_eq!((m.next(true, None, 1), m.next(true, None, -1)), (None, None));
+    }
+
+    #[test]
+    fn what_is_lit_follows_the_corners() {
+        assert_eq!([0.0, 6.0, 12.0, 16.0, 32.0].map(inner), [0.0, 3.0, 6.0, 10.0, 16.0]);
+    }
 
     #[test]
     fn the_status_is_about_the_folder() {

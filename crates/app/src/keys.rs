@@ -28,8 +28,8 @@ pub fn stop_search(s: &mut App) {
 pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
     if s.dialog.is_some() { return s.dialog_key(key, tx.mods(), tx.is_repeat()); }
     if s.menu.is_some() {
-        if *key == Key::Escape { s.menu = None; return true; }
-        return false;
+        s.menu_key(key, tx);
+        return true;
     }
     if s.large.is_some() { s.quick_key(key, tx.mods(), tx.is_repeat()); return true; }
     if s.columns() && crate::columns::on_key(s, key, tx) { return true; }
@@ -79,6 +79,8 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Backspace => s.up(),
         Key::Delete if m.shift => run(s, Cmd::Delete, tx),
         Key::Delete => s.trash(),
+        Key::Menu => s.menu_by_key(tx),
+        Key::Function(10) if m.shift => s.menu_by_key(tx),
         Key::Function(1) => { s.dialog = Some(Dialog::Shortcuts); }
         Key::Function(2) => s.rename_dialog(),
         Key::Function(5) => run(s, Cmd::Reload, tx),

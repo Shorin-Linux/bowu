@@ -12,7 +12,7 @@ impl View {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String }
+pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String, /** The corners of menus. */ pub menu_radius: f32 }
 
 impl Prefs {
     fn file() -> std::path::PathBuf { bowu_core::config_dir().join("bowu/config") }
@@ -41,12 +41,14 @@ impl Prefs {
                 "format" => p.format = v.parse().unwrap_or(0),
                 "desc" => p.desc = v == "1",
                 "folder" => p.folder = v.into(),
+                // Only set by hand.
+                "menu-radius" => if let Some(r) = v.trim().parse::<f32>().ok().filter(|r| r.is_finite() && *r >= 0.0) { p.menu_radius = r.min(32.0); },
                 _ => {}
             }
         }
     }
 
-    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0, chooser: false, folder: String::new() } }
+    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec![], format: 0, chooser: false, folder: String::new(), menu_radius: 16.0 } }
 
     pub fn load() -> Self {
         let mut p = Self::fresh();
@@ -76,11 +78,14 @@ impl Prefs {
         format!("view={}\npreview={}\nsound={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\n", self.view.key(), self.preview as u8, self.sound as u8, self.zoom, self.hidden as u8, self.desc as u8)
     }
 
+    /// What's only in the file, as it is there now.
+    fn by_hand(s: &str) -> String { s.lines().filter(|l| l.starts_with("menu-radius=")).flat_map(|l| [l, "\n"]).collect() }
+
     pub fn save(&self) {
         let view = self.shared();
         // What the sidebar leaves out is the window's to say.
         let (f, s) = if self.chooser { (Self::chooser_file(), format!("{view}folder={}\n", self.folder)) }
-            else { (Self::file(), format!("{view}format={}\nhide=\n{}", self.format, self.hide.iter().map(|h| format!("hide={h}\n")).collect::<String>())) };
+            else { (Self::file(), format!("{view}format={}\n{}hide=\n{}", self.format, Self::by_hand(&std::fs::read_to_string(Self::file()).unwrap_or_default()), self.hide.iter().map(|h| format!("hide={h}\n")).collect::<String>())) };
         if let Err(e) = std::fs::create_dir_all(f.parent().unwrap()).and_then(|()| std::fs::write(&f, s)) { eprintln!("bowu: {}: {e}", f.display()); }
     }
 }
@@ -95,6 +100,12 @@ mod tests {
         assert_eq!(["list=1\nzoom=2", "list=0", "view=list", "view=columns", "view=icons", "view=grid", "view=", ""].map(|s| read(s).view),
             [View::List, View::Icons, View::List, View::Columns, View::Icons, View::Icons, View::Icons, View::Icons]);
         assert_eq!(["preview=1", "preview=0", "list=1"].map(|s| read(s).preview), [true, false, false]);
+    }
+    #[test]
+    fn the_corners_of_menus_are_set_by_hand() {
+        assert_eq!(["", "menu-radius=0", "menu-radius=8", "menu-radius= 12.5 ", "menu-radius=900", "menu-radius=-3", "menu-radius=NaN", "menu-radius=inf", "menu-radius=", "menu-radius=big"].map(|s| read(s).menu_radius), [16.0, 0.0, 8.0, 12.5, 32.0, 16.0, 16.0, 16.0, 16.0, 16.0]);
+        assert_eq!(Prefs::by_hand("view=list\nmenu-radius=9\nzoom=2\n"), "menu-radius=9\n");
+        assert_eq!(Prefs::by_hand("view=list\n"), "");
     }
     #[test]
     fn what_is_saved_is_read_back() {
