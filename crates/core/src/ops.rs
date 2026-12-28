@@ -79,6 +79,12 @@ fn claim<T>(dir: &Path, name: &str, is_dir: bool, make: impl Fn(&Path) -> io::Re
     Err(io::Error::other("重名的文件太多"))
 }
 
+/// Whether `claim` will find a name like this one, asked before there's anything to put there. The disk says which are too long.
+pub(crate) fn free_name(dir: &Path, name: &str) -> io::Result<()> {
+    for n in 0..10_000 { match dir.join(numbered(name, n, false)).symlink_metadata() { Ok(_) => {} Err(e) if e.kind() == io::ErrorKind::NotFound => break, Err(e) => return Err(e) } }
+    Ok(())
+}
+
 fn exists(p: &Path) -> bool { p.symlink_metadata().is_ok() }
 
 /// Names in `sources` that `dir` already has, not counting the files themselves.
