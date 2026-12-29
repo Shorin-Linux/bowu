@@ -778,7 +778,7 @@ impl Program for App {
         r
     }
 
-    fn idle(&mut self) { if self.menu.is_none() { self.trim_pictures(0); } bowu_core::memory::release(); }
+    fn idle(&mut self) { self.previews.rest(); if self.menu.is_none() { self.trim_pictures(0); } bowu_core::memory::release(); }
 }
 
 #[cfg(test)]

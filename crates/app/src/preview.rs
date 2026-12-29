@@ -23,6 +23,7 @@ use bowu_ui::paint::{Painter, Pixels};
 
 use crate::columns;
 use crate::input::Act;
+use crate::kept::{For, Stamp};
 use crate::inside::{self, Seen};
 use crate::pictures::{Got, Pictures, Want};
 use crate::live::{self, Sort};
@@ -44,7 +45,7 @@ const ICON: f32 = 96.0;
 const HIGH: f32 = 1900.0;
 
 /// What another thread made of a file.
-pub enum Loaded { /** Nothing but its icon. */ Plain, /** Why there's nothing to see. */ Note(&'static str), /** A folder that can't be opened, and why. */ Shut(String), Text(Text), Folder(Folder), Picture(Got), /** A picture of which there are more to come. */ Moving(Got), /** Something `live` shows, page by page or as it plays. */ Live(Sort) }
+pub enum Loaded { /** Nothing but its icon. */ Plain, /** Why there's nothing to see. */ Note(&'static str), /** A folder that can't be opened, and why. */ Shut(String), Text(Text), Folder(Folder), Picture(Got), /** A picture of which there are more to come. */ Moving(Got), /** Something `live` shows, page by page or as it plays. */ Live(Sort), /** What was made of it before is still right. */ Kept(u64) }
 /// The two places something is previewed in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Spot { Side, Over }
@@ -111,10 +112,7 @@ impl Eyes {
     }
 }
 
-struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Eyes, stop: Arc<AtomicBool>, /** Whether there's room for more than a first look. */ live: bool, /** What's in it, if the other place has that. */ had: Option<Had> }
-/// What takes a helper to find out, and is worth keeping for that.
-#[derive(Clone)]
-enum Had { List(Folder), Text(Text) }
+struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Eyes, stop: Arc<AtomicBool>, /** Whether there's room for more than a first look. */ live: bool, /** What was made of it before, and of which state of it. */ had: Option<(u64, Stamp)> }
 
 fn why(e: std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
@@ -150,7 +148,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     if let Err(x) = peek::open(&e.path) { return one(Loaded::Note(why(x))); }
     let image = e.mime.starts_with("image/");
     if e.size > 0 {
-        if let Some(h) = &q.had && (e.modified, e.size) == (old.modified, old.size) { return one(match h.clone() { Had::List(f) => Loaded::Folder(f), Had::Text(t) => Loaded::Text(t) }); }
+        if let Some((id, s)) = &q.had && Stamp::of(&e.path).as_ref() == Some(s) { return one(Loaded::Kept(*id)); }
         if !far && let Some(k) = office_kind(e.mime) { match office::look(&e, k, stop)? { Ok(t) => return one(Loaded::Text(t)), Err(End::Locked) => return one(Loaded::Note("已加密")), Err(End::Missing) => {} Err(_) => return one(Loaded::Note("无法读取")) } }
         if !far && (archive::is_archive(e.mime) || archive::is_package(e.mime)) {
             match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => return one(Loaded::Folder(f)), Seen::Locked => return one(Loaded::Note("已加密")), Seen::Failed => return one(Loaded::Note("无法读取")), Seen::Missing => {} }
@@ -189,13 +187,15 @@ impl App {
         let Some(e) = want else { return self.look_away(at) };
         let (now, k) = (Instant::now(), self.scale.get());
         let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
+        // Finding out whether that's still right takes no time, so there's nothing to wait for.
+        let known = self.spot(at).want.as_ref().is_none_or(|w| w.0.path != e.path) && self.previews.find(&e, &self.made_for(at, px, at == Spot::Over)).is_some();
         let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }
         if v.stale || v.want.as_ref().is_none_or(|w| w.0 != key) {
             let same = v.want.as_ref().is_some_and(|w| w.0.path == key.path);
             v.stop.store(true, Relaxed);
-            v.due = if same { v.due.or(Some(now + AGAIN.max(v.took * 5))) } else { Some(if v.turned.is_none_or(|t| now - t > QUICK) { now } else { now + QUICK }) };
+            v.due = if same { v.due.or(Some(now + AGAIN.max(v.took * 5))) } else { Some(if known || v.turned.is_none_or(|t| now - t > QUICK) { now } else { now + QUICK }) };
             if !same || v.want.as_ref().is_some_and(|w| w.0.modified != key.modified || w.0.size != key.size) { v.poor = None; }
             if !same { v.turned = Some(now); v.took = Duration::ZERO; v.late = v.late.or(Some(now)); }
             (v.want, v.stale) = (Some((key, e.clone())), false);
@@ -225,7 +225,7 @@ impl App {
         self.unwatch(watch);
     }
 
-    fn start_look(&mut self, at: Spot, e: Entry, room: [u32; 2]) {
+    pub fn start_look(&mut self, at: Spot, e: Entry, room: [u32; 2]) {
         self.spot(at).due = None;
         // The addresses of a place only gvfs can list aren't files.
         if matches!(self.tab().loc, Loc::Net(_)) { return self.spot(at).show(e, Content::Plain); }
@@ -235,30 +235,35 @@ impl App {
         if !watch { let old = self.spot(at).watch.take(); self.unwatch(old); }
         let (watcher, send) = (self.watcher.clone(), self.sender());
         let order = (self.prefs.sort, self.prefs.desc, self.prefs.hidden);
-        let (path, sort) = (&e.path, Some(order));
-        let other = if at == Spot::Side { &self.over } else { &self.preview };
-        let had = other.shown.as_ref().filter(|s| s.entry.path == *path && (s.entry.modified, s.entry.size) == (e.modified, e.size) && other.want.as_ref().is_some_and(|w| w.0.path == *path && w.0.order == sort) && other.due.is_none());
-        let had = had.and_then(|s| match &s.content { Content::Folder(f) if f.pack.is_some() => Some(Had::List(f.clone())), Content::Text { text, .. } if office_kind(e.mime).is_some() => Some(Had::Text(text.clone())), _ => None });
+        let live = at == Spot::Over && self.over.poor.is_none();
+        let made_for = self.made_for(at, room, live);
+        let had = self.previews.find(&e, &made_for);
         let v = self.spot(at);
         v.serial += 1;
         v.stop = Arc::default();
         v.began = Some(Instant::now());
-        let (serial, q) = (v.serial, Ask { entry: e, room, order, eyes: v.eyes.get_or_insert_with(Eyes::new).clone(), stop: v.stop.clone(), live: at == Spot::Over && v.poor.is_none(), had });
+        let (serial, q) = (v.serial, Ask { entry: e, room, order, eyes: v.eyes.get_or_insert_with(Eyes::new).clone(), stop: v.stop.clone(), live, had });
         self.spawn(move || {
             // Even this waits for ever on a drive that's gone.
             if watch { send(Msg::Watched { wd: watcher.add(&q.entry.path), path: q.entry.path.clone(), by: if at == Spot::Side { Watcher::Side } else { Watcher::Over } }); }
-            load(&q).map(|(e, l)| Msg::Preview(at, serial, e, l))
+            let (was, now) = (Stamp::of(&q.entry.path), SystemTime::now());
+            let (e, l) = load(&q)?;
+            // Changed meanwhile, it may be of neither state.
+            let was = was.filter(|s| s.settled(now) && Stamp::of(&e.path).as_ref() == Some(s));
+            Some(Msg::Preview(at, serial, e, l, was, made_for))
         });
     }
 
+    fn made_for(&self, at: Spot, room: [u32; 2], live: bool) -> For { For { order: (self.prefs.sort, self.prefs.desc), at, room, live } }
+
     /// Another thread's answer.
-    pub fn looked(&mut self, at: Spot, serial: u64, e: Entry, l: Loaded) {
+    pub fn looked(&mut self, at: Spot, serial: u64, e: Entry, l: Loaded, stamp: Option<Stamp>, made_for: For) {
         let id = self.ui.next_id();
         let v = self.spot(at);
         if v.serial != serial || v.stop.load(Relaxed) { return; }
         v.took = v.began.map_or(Duration::ZERO, |t| t.elapsed());
         let picture = |g: Got| Rc::new(if at == Spot::Over { Pixels::apart(id, g.w, g.h, g.data) } else { Pixels { id, w: g.w, h: g.h, mask: false, data: g.data.into(), apart: None } });
-        v.show(e, match l {
+        let content = match l {
             Loaded::Plain => Content::Plain,
             Loaded::Note(s) => Content::Note(s),
             Loaded::Shut(s) => Content::Shut(s),
@@ -267,7 +272,14 @@ impl App {
             Loaded::Picture(g) => { let full = g.full; Content::Picture(picture(g), full, false) }
             Loaded::Moving(g) => { let full = g.full; Content::Picture(picture(g), full, true) }
             Loaded::Live(s) => Content::Live(s),
-        });
+            Loaded::Kept(id) => match self.previews.take(id) {
+                Some(c) => return self.spot(at).show(e, c),
+                // Something else has taken its room in the meantime.
+                None => return self.spot(at).due = Some(Instant::now()),
+            },
+        };
+        self.previews.put(&e, stamp, made_for, &content);
+        self.spot(at).show(e, content);
     }
 }
 

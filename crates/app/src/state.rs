@@ -270,7 +270,7 @@ pub enum Msg {
     Thumb(PathBuf, Option<std::time::SystemTime>, Option<PathBuf>),
     Pixels(Got),
     /// What the preview shows of a file, for its newest question.
-    Preview(Spot, u64, Entry, Loaded),
+    Preview(Spot, u64, Entry, Loaded, Option<crate::kept::Stamp>, crate::kept::For),
     /// From what shows the file in the large preview.
     Live(u64, live::Said),
 }
@@ -396,6 +396,8 @@ pub struct App {
     own_watch: Option<i32>,
     /// Where the file for the look really is, if it's only a link.
     look_watch: Vec<i32>,
+    /// Previews made before.
+    pub previews: crate::kept::Kept,
 }
 
 type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
@@ -501,7 +503,7 @@ impl App {
             best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, look_watch,
+            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, look_watch, previews: Default::default(),
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
@@ -2069,7 +2071,7 @@ impl App {
                 if let Some(f) = &t { self.pics.borrow_mut().retain(|k, _| k.0 != *f); self.rough.borrow_mut().retain(|k, _| k.0 != *f); self.best.borrow_mut().remove(f); }
                 self.thumbs.borrow_mut().insert(p, (m, t.map_or(Thumb::None, Thumb::File)));
             }
-            Msg::Preview(at, serial, e, l) => self.looked(at, serial, e, l),
+            Msg::Preview(at, serial, e, l, was, made_for) => self.looked(at, serial, e, l, was, made_for),
             Msg::Live(serial, m) => self.heard(serial, m),
             Msg::Pixels(g) => {
                 let Some(k) = self.asked.borrow_mut().remove(&g.id) else { return };
