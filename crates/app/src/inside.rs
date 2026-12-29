@@ -173,12 +173,13 @@ fn read(file: &Path, found: &Mutex<Found>, package: Option<Package>, zip: &CStr)
             if call!(l, c"archive_read_open", (P, *mut c_void, *const c_void, More, *const c_void) -> c_int, a, (&raw mut *i).cast(), null(), more, null()) != 0 { return Some(End::Cut); }
         }
         let mut known = package != Some(Package::Arch);
+        // What an Arch package says about itself comes first in it. Without that it's a tar file like any other.
+        let tar = || { *found.lock().unwrap() = Found::default(); read(file, found, None, zip) };
         loop {
             let mut e = null_mut();
             match next(a, &mut e) {
                 1 if known => return Some(End::Whole),
-                // Not one after all.
-                1 => { *found.lock().unwrap() = Found::default(); return Some(End::Failed) }
+                1 => return tar(),
                 // It can go on after these.
                 0 | -10 | -20 if !e.is_null() => {}
                 _ => return failed(a),
@@ -191,6 +192,7 @@ fn read(file: &Path, found: &Mutex<Found>, package: Option<Package>, zip: &CStr)
                 let n = n.strip_prefix(b"./").unwrap_or(n);
                 known |= n == ABOUT[0];
                 if ABOUT.contains(&n) { continue; }
+                if !known { return tar(); }
             }
             if !single {
                 if !found.lock().unwrap().add(n, mode(e), s, t) { return Some(End::Cut); }
@@ -337,11 +339,13 @@ mod tests {
         assert_eq!(look("e.pkg.tar", &tar(&[], &[".PKGINFO"])), (End::Whole, String::new(), 0));
         for n in ["z.deb", "z.rpm", "z.pkg.tar.zst"] { for b in [&zip[..], b"words", b"!<arch>\n", &[0; 5000], &rpm(&zip)[..], &deb(&[("debian-binary", b"2.0\n"), ("data.tar", &zip)])] {
             let (e, names, _) = look(n, b);
-            assert!(names.is_empty() && e != End::Whole, "{n}: {e:?} {names}");
+            // Nothing but zeros is a tar file with nothing in it.
+            assert!(names.is_empty() && (e != End::Whole || n == "z.pkg.tar.zst" && b[0] == 0), "{n}: {e:?} {names}");
         } }
         // Any other tar file goes on as it was, and so does one that only sounds like a package.
         assert_eq!(look("a.tar.gz", &tar(&["--gzip"], &[".PKGINFO", "usr"])).1, "usr .PKGINFO");
-        assert_eq!(look("b.pkg.tar.gz", &whole), (End::Failed, String::new(), 0));
+        assert_eq!(look("b.pkg.tar.gz", &whole), (End::Whole, "bin .PKGINFO".into(), 3));
+        assert_eq!(look("b.pkg.tar", &tar(&[], &[".MTREE"])), (End::Whole, ".MTREE".into(), 1));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

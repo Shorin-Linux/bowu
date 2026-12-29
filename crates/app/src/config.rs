@@ -58,6 +58,12 @@ fn text(p: &Path) -> (String, Option<String>) {
     (String::from_utf8_lossy(&v).into_owned(), long.then(|| "超过 64 KiB，后面的内容已忽略".into()))
 }
 
+/// Where it really is, if it's only a link. Changes there aren't heard of in its own folder.
+pub fn elsewhere() -> Option<std::path::PathBuf> {
+    let p = bowu_core::config_dir().join(FILE);
+    p.is_symlink().then(|| p.canonicalize().ok()?.parent().map(Path::to_owned))?
+}
+
 /// Draws as the file says from now on. It's fine to ask again whenever it may have changed.
 pub fn load() {
     thread_local! { static LAST: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) }; }

@@ -244,6 +244,8 @@ pub enum Msg {
     Counts(Vec<(PathBuf, Option<std::time::SystemTime>, Option<(usize, usize)>)>),
     Changed(i32),
     Interface,
+    /// The file for the look may have changed.
+    Design,
     Devices(Vec<Place>),
     Mounts(Vec<Place>, Vec<Place>),
     Undone(u64, Vec<String>, Undo, bool),
@@ -392,6 +394,8 @@ pub struct App {
     theme_watch: [Option<i32>; 2],
     /// Our own settings, where another window may put the places in another order.
     own_watch: Option<i32>,
+    /// Where the file for the look really is, if it's only a link.
+    look_watch: Option<i32>,
 }
 
 type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
@@ -487,6 +491,7 @@ impl App {
         let config = bowu_core::config_dir();
         std::fs::create_dir_all(config.join("bowu")).ok();
         let own_watch = watcher.add(&config.join("bowu"));
+        let look_watch = crate::config::elsewhere().and_then(|d| watcher.add(&d));
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         decoders[0].prepare();
@@ -496,7 +501,7 @@ impl App {
             best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch,
+            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, look_watch,
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
@@ -650,7 +655,7 @@ impl App {
 
     /// Two tabs on the same folder share one watch, and so may the preview.
     pub fn unwatch(&self, wd: Option<i32>) {
-        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.own_watch != Some(wd) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
+        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.own_watch != Some(wd) && self.look_watch != Some(wd) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
     }
 
     pub fn go(&mut self, loc: Loc) {
@@ -1942,7 +1947,9 @@ impl App {
                 t.rest = t.asked.map(|a| Instant::now() + a.elapsed() * 9);
             }
             Msg::Changed(wd) => {
-                if self.own_watch == Some(wd) { crate::config::load(); self.places = places::places(&self.special); }
+                if self.own_watch == Some(wd) { self.places = places::places(&self.special); }
+                // Some programs move a file away before they write the new one.
+                if [self.own_watch, self.look_watch].contains(&Some(wd)) { self.spawn(|| { std::thread::sleep(Duration::from_millis(100)); Some(Msg::Design) }); }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
@@ -1969,6 +1976,12 @@ impl App {
             Msg::Above(serial, v) => self.above_read(serial, v),
             Msg::Counts(v) => self.counted(v),
             Msg::Interface => self.reload_theme(),
+            Msg::Design => {
+                crate::config::load();
+                let wd = crate::config::elsewhere().and_then(|d| self.watcher.add(&d));
+                let old = std::mem::replace(&mut self.look_watch, wd);
+                self.unwatch(old);
+            }
             Msg::Devices(d) => self.devices = d,
             Msg::Mounts(p, s) => (self.phones, self.shares) = (p, s),
             Msg::Undone(id, errors, other, back) => {
