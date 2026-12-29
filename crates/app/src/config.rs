@@ -15,7 +15,7 @@ const TOLD: usize = 20;
 
 /// A key, the least and the most it can be, what it's divided by, and where it goes. One with four numbers has four places.
 type Key = (&'static str, f32, f32, f32, fn(&mut Design) -> &mut [f32]);
-const KEYS: [Key; 8] = [
+const KEYS: [Key; 9] = [
     ("corner-smoothing", 0.0, 1.0, 1.0, |d| std::slice::from_mut(&mut d.smoothing)),
     ("menu-open-ms", 0.0, 1000.0, 1000.0, |d| std::slice::from_mut(&mut d.open)),
     ("menu-open-scale", 0.5, 1.0, 1.0, |d| std::slice::from_mut(&mut d.open_from)),
@@ -25,6 +25,7 @@ const KEYS: [Key; 8] = [
     ("menu-text-from", 0.0, 1.0, 1.0, |d| std::slice::from_mut(&mut d.ink_from)),
     ("menu-close-ms", 0.0, 1000.0, 1000.0, |d| std::slice::from_mut(&mut d.close)),
     ("menu-close-scale", 0.5, 1.0, 1.0, |d| std::slice::from_mut(&mut d.close_to)),
+    ("menu-background-opacity", 0.0, 1.0, 1.0, |d| std::slice::from_mut(&mut d.ground)),
 ];
 
 /// Takes what `s` says into `d`. Says what's wrong with it, by line.
@@ -94,7 +95,7 @@ pub fn load() {
 mod tests {
     use super::*;
     /// Nothing in it is as it is by default.
-    const ODD: Design = Design { smoothing: 0.9, open: 0.9, open_from: 0.6, open_ease: [0.9, 0.1, 0.9, 0.1], ink: 0.9, ink_from: 0.9, close: 0.9, close_to: 0.6 };
+    const ODD: Design = Design { smoothing: 0.9, open: 0.9, open_from: 0.6, open_ease: [0.9, 0.1, 0.9, 0.1], ink: 0.9, ink_from: 0.9, close: 0.9, close_to: 0.6, ground: 0.6 };
     fn of(s: &str) -> (Design, Vec<usize>) { let mut d = Design::default(); let w = read(s, &mut d); (d, w.into_iter().map(|w| w.0).collect()) }
 
     #[test]
