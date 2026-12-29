@@ -109,10 +109,12 @@ fn by_library(file: &Path, found: &Mutex<Found>) -> Option<End> {
     // Names in UTF-16 come out as UTF-8 then. Only this thread is told.
     // SAFETY: what's made is never freed, and there's one for each run.
     unsafe { libc::uselocale(libc::newlocale(libc::LC_CTYPE_MASK, c"C.UTF-8".as_ptr(), null_mut())); }
-    let how = read(file, found, c"archive_read_support_format_zip_seekable")?;
-    if archive::package(&file.file_name()?.to_string_lossy()).is_some() { return Some(how); }
+    let package = archive::package(&file.file_name()?.to_string_lossy());
+    if package.is_some() { *found.lock().unwrap() = Found::package(MOST); }
+    let how = read(file, found, package, c"archive_read_support_format_zip_seekable")?;
+    if package.is_some() { return Some(how); }
     // The list is at the end of a zip. Without that it can still be read from the start, but nothing tells whether that's all.
-    if how == End::Cut && found.lock().unwrap().is_empty() && read(file, found, c"archive_read_support_format_zip_streamable")? == End::Locked { return Some(End::Locked); }
+    if how == End::Cut && found.lock().unwrap().is_empty() && read(file, found, None, c"archive_read_support_format_zip_streamable")? == End::Locked { return Some(End::Locked); }
     Some(how)
 }
 /// What's read from the one archive in another, a piece at a time.
@@ -122,10 +124,9 @@ unsafe extern "C" fn more(_: P, i: *mut c_void, to: *mut *const c_void) -> isize
     unsafe { let i = &mut *i.cast::<Inner>(); *to = i.buf.as_ptr().cast(); (i.data)(i.from, i.buf.as_mut_ptr().cast(), i.buf.len()).max(-1) }
 }
 
-fn read(file: &Path, found: &Mutex<Found>, zip: &CStr) -> Option<End> {
+fn read(file: &Path, found: &Mutex<Found>, package: Option<Package>, zip: &CStr) -> Option<End> {
     let l = Lib::open(c"libarchive.so.13")?;
-    let own = file.file_name()?.to_string_lossy();
-    let (single, package) = (archive::is_single(bowu_core::mime::of_name(&own)), archive::package(&own));
+    let single = archive::is_single(bowu_core::mime::of_name(&file.file_name()?.to_string_lossy()));
     // Any archive passes for the inside of one of these.
     if package == Some(Package::Rpm) { let mut b = [0; 4]; if std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut b)).is_err() || b != [0xed, 0xab, 0xee, 0xdb] { return Some(End::Failed); } }
     let parts: Vec<CString> = archive::volumes(file).iter().filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok()).collect();
@@ -186,7 +187,11 @@ fn read(file: &Path, found: &Mutex<Found>, zip: &CStr) -> Option<End> {
             let n = if n.is_null() { "\u{fffd}".as_bytes() } else { CStr::from_ptr(n).to_bytes() };
             // A link may not say how long it is.
             let (s, t) = (if sized(e) != 0 { Some(size(e).max(0) as u64) } else if mode(e) & 0o170000 == 0o120000 { Some(0) } else { None }, (timed(e) != 0).then(|| time(e)));
-            if package == Some(Package::Arch) { let n = n.strip_prefix(b"./").unwrap_or(n); known |= n == ABOUT[0]; if ABOUT.contains(&n) { continue; } }
+            if package == Some(Package::Arch) {
+                let n = n.strip_prefix(b"./").unwrap_or(n);
+                known |= n == ABOUT[0];
+                if ABOUT.contains(&n) { continue; }
+            }
             if !single {
                 if !found.lock().unwrap().add(n, mode(e), s, t) { return Some(End::Cut); }
                 continue;
@@ -311,7 +316,7 @@ mod tests {
             let l = Folder::unpack(&found.into_inner().unwrap().pack(SortBy::Name, false, 9, end != End::Whole), &f, 9).unwrap();
             (end, l.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>().join(" "), l.pack.unwrap().files)
         };
-        let all = (End::Whole, "etc usr".to_owned(), 4);
+        let all = (End::Whole, "/usr/bin/a /usr/bin/b /etc/名字 /usr/.PKGINFO".to_owned(), 4);
         for (z, n) in [("", ""), ("--gzip", ".gz"), ("--xz", ".xz"), ("--zstd", ".zst"), ("--bzip2", ".bz2")] {
             let how: Vec<&str> = [z].into_iter().filter(|z| !z.is_empty()).collect();
             let data = tar(&how, &["./usr", "./etc"]);
@@ -332,11 +337,11 @@ mod tests {
         assert_eq!(look("e.pkg.tar", &tar(&[], &[".PKGINFO"])), (End::Whole, String::new(), 0));
         for n in ["z.deb", "z.rpm", "z.pkg.tar.zst"] { for b in [&zip[..], b"words", b"!<arch>\n", &[0; 5000], &rpm(&zip)[..], &deb(&[("debian-binary", b"2.0\n"), ("data.tar", &zip)])] {
             let (e, names, _) = look(n, b);
-            assert!(e != End::Whole && names.is_empty() || n == "z.rpm" && b.len() == 128, "{n}: {e:?} {names}");
+            assert!(names.is_empty() && e != End::Whole, "{n}: {e:?} {names}");
         } }
         // Any other tar file goes on as it was, and so does one that only sounds like a package.
         assert_eq!(look("a.tar.gz", &tar(&["--gzip"], &[".PKGINFO", "usr"])).1, "usr .PKGINFO");
-        assert_eq!(look("b.pkg.tar.gz", &whole).0, End::Failed);
+        assert_eq!(look("b.pkg.tar.gz", &whole), (End::Failed, String::new(), 0));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

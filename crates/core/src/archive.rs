@@ -1,7 +1,8 @@
 //! Packing and unpacking. 7-Zip does most formats; libarchive's bsdtar does tar files, in one step
 //! and with their permissions, and stands in for 7-Zip where that's missing.
 
-use std::collections::HashMap;
+use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -75,7 +76,46 @@ pub fn volumes(p: &Path) -> Vec<PathBuf> {
 /// What's been found in an archive so far. Only what's at its top is kept, or in the one folder that's there, and of
 /// everything else how large it is.
 #[derive(Default)]
-pub struct Found { top: HashMap<Vec<u8>, Item>, under: HashMap<Vec<u8>, Item>, /** By a hash of the path, as one that comes again replaces the first. */ files: HashMap<u64, Option<u64>>, /** Names that aren't UTF-8, which show what they are. */ odd: Vec<u8>, kept: usize, /** One compressed file, not a list. */ pub single: bool }
+pub struct Found { top: HashMap<Vec<u8>, Item>, under: HashMap<Vec<u8>, Item>, /** By a hash of the path, as one that comes again replaces the first. */ files: HashMap<u64, Option<u64>>, /** Names that aren't UTF-8, which show what they are. */ odd: Vec<u8>, kept: usize, /** One compressed file, not a list. */ pub single: bool, /** For a package, what's put where. */ paths: Option<Paths> }
+/// The first files by their whole paths, and the folders for as long as there are only those.
+#[derive(Default)]
+struct Paths { most: usize, files: BTreeMap<Way, Item>, dirs: BTreeMap<Way, Item> }
+/// Programs come first, then what's in menus, settings, and the rest.
+#[derive(PartialEq, Eq)]
+struct Way { rank: u8, path: Vec<u8> }
+impl Way {
+    fn new(path: Vec<u8>) -> Self {
+        let opt = || path.strip_prefix(b"/opt/").is_some_and(|p| { let mut p = p.split(|b| *b == b'/').skip(1); matches!(p.next(), Some(b"bin" | b"sbin")) && p.next().is_some() });
+        let rank = if PROGRAMS.iter().any(|d| path.starts_with(d)) || opt() { 0 } else if MENUS.iter().any(|d| path.starts_with(d)) && path.ends_with(b".desktop") { 1 } else if path.starts_with(b"/etc/") { 2 } else { 3 };
+        Way { rank, path }
+    }
+}
+impl Ord for Way {
+    fn cmp(&self, o: &Self) -> Ordering {
+        // Most have many folders in common, which are the same either way.
+        let same = self.path.iter().zip(&o.path).take_while(|(a, b)| a == b).count();
+        let from = self.path[..same].iter().rposition(|b| *b == b'/').unwrap_or(0);
+        self.rank.cmp(&o.rank).then_with(|| list::natural(&String::from_utf8_lossy(&self.path[from..]), &String::from_utf8_lossy(&o.path[from..]))).then_with(|| self.path.cmp(&o.path))
+    }
+}
+impl PartialOrd for Way { fn partial_cmp(&self, o: &Self) -> Option<Ordering> { Some(self.cmp(o)) } }
+const PROGRAMS: [&[u8]; 8] = [b"/usr/bin/", b"/usr/sbin/", b"/usr/local/bin/", b"/usr/local/sbin/", b"/bin/", b"/sbin/", b"/usr/games/", b"/usr/local/games/"];
+const MENUS: [&[u8]; 2] = [b"/usr/share/applications/", b"/usr/local/share/applications/"];
+impl Paths {
+    fn add(&mut self, path: Vec<u8>, i: Item) {
+        let (m, w) = if i.is_dir() { if !self.files.is_empty() { return; } (&mut self.dirs, Way::new(path)) } else { self.dirs.clear(); (&mut self.files, Way::new(path)) };
+        // Only so many are ever shown, however many there are.
+        if m.len() >= self.most && m.last_key_value().is_some_and(|l| w > *l.0) { return; }
+        m.insert(w, i);
+        if m.len() > self.most { m.pop_last(); }
+    }
+    fn list(self) -> Vec<(Vec<u8>, Item)> {
+        if !self.files.is_empty() { return self.files.into_iter().map(|(w, i)| (w.path, i)).collect(); }
+        // Those that lead to others say nothing more.
+        let v: Vec<_> = self.dirs.into_iter().map(|(w, i)| (w.path, i)).collect();
+        v.iter().filter(|(d, _)| !v.iter().any(|(o, _)| o.strip_prefix(&d[..]).is_some_and(|r| r.starts_with(b"/")))).cloned().collect()
+    }
+}
 #[derive(Clone, Copy)]
 struct Item { mode: u32, size: Option<u64>, time: Option<i64> }
 const DIR: u32 = 0o040000;
@@ -84,13 +124,16 @@ impl Item { fn is_dir(&self) -> bool { self.mode & 0o170000 == DIR } }
 /// As many bytes of names as are kept, and as many files as are counted.
 const NAMES: usize = 32 << 20;
 const FILES: usize = 4 << 20;
-/// No file system takes a longer name.
+/// No file system takes a longer name, nor a longer path.
 const LONG: usize = 255;
+const FAR: usize = 4096;
 /// Stands for a size that isn't known.
 pub const UNSIZED: u64 = u64::MAX;
 
 impl Found {
-    pub fn is_empty(&self) -> bool { self.top.is_empty() }
+    /// For the files of a package. Only the `most` first by their paths are kept, and how many there are.
+    pub fn package(most: usize) -> Self { Found { paths: Some(Paths { most, ..Paths::default() }), ..Self::default() } }
+    pub fn is_empty(&self) -> bool { self.top.is_empty() && self.paths.as_ref().is_none_or(|p| p.files.is_empty() && p.dirs.is_empty()) }
     /// False once there's too much of it.
     pub fn add(&mut self, path: &[u8], mode: u32, size: Option<u64>, time: Option<i64>) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -103,6 +146,13 @@ impl Found {
         let mut h = DefaultHasher::new();
         first.hash(&mut h);
         if std::str::from_utf8(path).is_err() && self.odd.len() < 64 << 10 { for p in path.split(|b| *b == b'/').filter(|p| std::str::from_utf8(p).is_err()) { self.odd.extend(p); self.odd.push(b'\n'); } }
+        if let Some(p) = &mut self.paths {
+            let mut whole = [b"/", first].concat();
+            for p in parts { p.hash(&mut h); if whole.len() + p.len() < FAR { whole.push(b'/'); whole.extend(p); } }
+            p.add(whole, item);
+            if !item.is_dir() { self.files.insert(h.finish(), size); }
+            return self.files.len() < FILES;
+        }
         let second = parts.next();
         self.kept += put(&mut self.top, first, if second.is_some() { way } else { item });
         if let Some(second) = second {
@@ -120,11 +170,15 @@ impl Found {
         let list = if self.top.len() == 1 && self.top.values().all(Item::is_dir) { self.under } else { self.top };
         let code = (!self.odd.is_empty()).then(|| guess(&self.odd));
         let name = |b: &[u8]| shown(&String::from_utf8(b.to_vec()).ok().or_else(|| convert(b, code?)).unwrap_or_else(|| String::from_utf8_lossy(b).into_owned()));
+        // Those are in order.
+        let flat = self.paths.map(Paths::list);
+        let (ordered, all) = (flat.is_some(), self.files.len());
+        let list: Vec<_> = flat.unwrap_or_else(|| list.into_iter().collect());
         let mut v: Vec<Entry> = list.into_iter().map(|(n, i)| { let name = name(&n); entry(name, i.mode, i.size.unwrap_or(if i.is_dir() { 0 } else { UNSIZED }), i.time, by == SortBy::Type) }).collect();
         // Putting hundreds of thousands in order takes seconds, and only the first are shown.
-        let more = v.len().saturating_sub(most);
-        if more > 0 { v.select_nth_unstable_by(most, list::order(by, descending)); v.truncate(most); }
-        list::sort(&mut v, by, descending);
+        let more = if ordered { all.saturating_sub(v.len()) } else { v.len().saturating_sub(most) };
+        if more > 0 && !ordered { v.select_nth_unstable_by(most, list::order(by, descending)); v.truncate(most); }
+        if !ordered { list::sort(&mut v, by, descending); }
         let sum = self.files.values().try_fold(0u64, |a, s| Some(a.saturating_add((*s)?)));
         let mut out = vec![];
         for n in [cut as u64, self.files.len() as u64, sum.unwrap_or(UNSIZED), more as u64] { out.extend(n.to_ne_bytes()); }
@@ -148,7 +202,7 @@ fn entry(name: String, mode: u32, size: u64, time: Option<i64>, sort: bool) -> E
     let (is_dir, is_link) = (mode & 0o170000 == DIR, mode & 0o170000 == 0o120000);
     // Every link may be run, which says nothing about what it leads to.
     let mode = if is_link { 0o120644 } else { mode };
-    let mime = if is_dir { "inode/directory" } else if sort { crate::mime::of_name(&name) } else { "" };
+    let mime = if is_dir { "inode/directory" } else if sort { crate::mime::of_name(name.rsplit('/').next().unwrap_or_default()) } else { "" };
     Entry { path: PathBuf::new(), is_dir, is_link, size, modified: time.filter(|t| *t > 0).and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t as u64))), mode, mime, name }
 }
 impl Folder {
@@ -418,5 +472,33 @@ mod tests {
         use Package::*;
         for (n, p) in [("a.deb", Some(Deb)), ("A.DEB", Some(Deb)), ("a.rpm", Some(Rpm)), ("a-1:2-3-any.pkg.tar.zst", Some(Arch)), ("a.pkg.tar.xz", Some(Arch)), ("a.pkg.tar", Some(Arch)), ("a.tar.zst", None), ("pkg.tar.zst", None), ("a.pkg.zip", None), ("deb", None), ("a.deb.zip", None), ("a.src.rpm", None)] { assert_eq!(package(n), p, "{n}"); }
         for m in PACKAGES { assert!(!is_packed(m.0) && !can_extract(m.0)); }
+    }
+
+    #[test]
+    fn the_paths_of_a_package_are_in_order() {
+        const F: u32 = 0o100755;
+        let list = |v: &[&[u8]], most, mode| { let mut f = Found::package(most); for n in v { assert!(f.add(n, mode, Some(1), None)); } let l = Folder::unpack(&f.pack(SortBy::Size, true, most, false), Path::new("/a"), most).unwrap(); (l.entries.iter().map(|e| e.name.clone()).collect::<Vec<_>>(), l.more, l.pack.unwrap().files) };
+        let v: [&[u8]; 13] = [b"./opt/x/lib/a", b"opt/x/bin/run", b"opt/bin", b"usr/lib/b10", b"usr/lib/b9", b"usr/share/applications/z.desktop", b"usr/share/applications/mimeinfo.cache", b"etc/x.conf", b"/usr/bin/../bin/b", b"usr/bin/A", b"sbin/c", b"usr/binary/d", b"usr/lib/b9"];
+        let want = ["/opt/x/bin/run", "/sbin/c", "/usr/bin/A", "/usr/bin/bin/b", "/usr/share/applications/z.desktop", "/etc/x.conf", "/opt/bin", "/opt/x/lib/a", "/usr/binary/d", "/usr/lib/b9", "/usr/lib/b10", "/usr/share/applications/mimeinfo.cache"];
+        let (got, more, files) = list(&v, 99, F);
+        assert_eq!((got, more, files), (want.map(str::to_owned).to_vec(), 0, 12));
+        // Whatever order they come in, and with room for only a few, it's the first ones.
+        for turn in 0..v.len() { let mut v = v; v.rotate_left(turn); let (g, more, _) = list(&v, 5, F); assert_eq!((g, more), (want[..5].iter().map(|s| s.to_string()).collect(), 7)); }
+        // What can't be seen in a name shows, and what isn't UTF-8 is guessed as elsewhere.
+        assert_eq!(list(&[b"usr/share/a\n\xe2\x80\xaeb"], 9, F).0, ["/usr/share/a\u{fffd}\u{fffd}b"]);
+        // Only folders, and then a file.
+        let d: [&[u8]; 4] = [b"var", b"var/lib", b"var/lib/x", b"var/log"];
+        assert_eq!(list(&d, 9, 0o040755), (vec!["/var/lib/x".into(), "/var/log".into()], 0, 0));
+        let mut f = Found::package(9);
+        for (n, m) in [(&b"usr"[..], 0o040755), (b"usr/a", F), (b"usr/b", 0o040755)] { f.add(n, m, None, None); }
+        assert_eq!(Folder::unpack(&f.pack(SortBy::Name, false, 9, true), Path::new("/a"), 9).unwrap().entries.iter().map(|e| (e.name.as_str(), e.is_dir)).collect::<Vec<_>>(), [("/usr/a", false)]);
+        // Very long ones, and more than anybody would keep.
+        assert!(list(&[&b"abc/".repeat(1 << 18)], 9, F).0[0].len() <= FAR);
+        let mut f = Found::package(9);
+        for i in (0..200_000u32).rev() { f.add(format!("usr/share/d{}/{i}", i % 100).as_bytes(), F, Some(1), None); }
+        f.add(b"usr/bin/last", F, Some(1), None);
+        assert!(f.kept == 0 && f.paths.as_ref().unwrap().files.len() == 9);
+        let l = Folder::unpack(&f.pack(SortBy::Name, false, 9, false), Path::new("/a"), 9).unwrap();
+        assert_eq!((l.entries[0].name.as_str(), l.entries[1].name.as_str(), l.more), ("/usr/bin/last", "/usr/share/d0/0", 199_992));
     }
 }

@@ -188,7 +188,7 @@ impl App {
     pub fn look_in(&mut self, at: Spot, p: &mut Painter, want: Option<Entry>, wide: f32, px: [u32; 2]) {
         let Some(e) = want else { return self.look_away(at) };
         let (now, k) = (Instant::now(), self.scale.get());
-        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime) || archive::is_package(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
+        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
         let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }
@@ -339,6 +339,9 @@ pub fn sums(p: &Pack) -> Option<String> { (!p.cut).then(|| format!("{} 个文件
 /// How large something in a list is, if it says so.
 pub fn size_of(e: &Entry) -> String { if e.is_dir || e.size == UNSIZED { String::new() } else { human_size(e.size) } }
 
+/// Where to shorten a name in a list. Only what a package has comes with its path.
+pub fn shorten(name: &str) -> Cut { if name.starts_with('/') { Cut::Path } else { Cut::Middle } }
+
 /// A row of text. A heading is in the interface's own font, as the other one has no bold.
 pub fn written(l: &Look, t: &Text, (a, b): (u32, u32), line: f32) -> El {
     let head = t.heads.binary_search_by(|h| if h.1 <= a { std::cmp::Ordering::Less } else if h.0 > a { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Equal }).is_ok();
@@ -430,7 +433,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
             let (line, edge) = if columns { (columns::ROW, columns::EDGE) } else { (28.0, EDGE) };
             rows(key, at, high, f.entries.len() + rest.is_some() as usize, line, edge, |i| match f.entries.get(i) {
                 Some(e) if columns => columns::line(l, format!("under-{i}"), (!pack).then_some(Act::Under(i)), row_picture(s, e, ask), e.name.clone(), !s.usable(e), pack.then(|| size_of(e)), s.lit_beside(&e.path)),
-                Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, ask)).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)).children(pack.then(|| l.s(size_of(e)))),
+                Some(e) => row().h(28.0).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, ask)).child(l.t(e.name.clone()).grow(1.0).cut(shorten(&e.name))).children(pack.then(|| l.s(size_of(e)))),
                 None => quiet(i, line, rest.clone().unwrap_or_default()),
             })
         }

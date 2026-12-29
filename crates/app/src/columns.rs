@@ -14,7 +14,7 @@ use bowu_core::list::{self, Entry};
 use bowu_core::peek::Folder;
 use bowu_core::{human_size, remote::is_remote};
 use bowu_ui::edit::TextEdit;
-use bowu_ui::el::{Cut, col, el, row, text};
+use bowu_ui::el::{col, el, row, text};
 use bowu_ui::keys::Key;
 use bowu_ui::window::Window;
 
@@ -594,7 +594,7 @@ pub struct Lit { pub cursor: bool, /** Whether the cursor alone makes it the one
 pub fn line(l: &Look, key: String, act: Option<Act>, pic: El, name: String, dim: bool, side: Option<String>, lit: Lit) -> El {
     let fill = if lit.drop || lit.cursor && !lit.loose { l.selected } else if lit.mark { a(l.accent, 0.13) } else if lit.way { a(l.text, 0.11) } else { [0; 4] };
     let mut e = row().key(key.clone()).grow(1.0).h_full().pl(10.0).pr(10.0).gap(9.0).center_y().radius(8.0).fill(fill)
-        .child(pic).child(text(name.clone(), l.size, if dim { l.dim } else if lit.mark { l.mark } else { l.text }).grow(1.0).cut(Cut::Middle)).children(side.map(|t| l.s(t)));
+        .child(pic).child(text(name.clone(), l.size, if dim { l.dim } else if lit.mark { l.mark } else { l.text }).grow(1.0).cut(preview::shorten(&name))).children(side.map(|t| l.s(t)));
     if lit.cursor { e = e.child(el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).radius(8.0).ring(a(l.accent, 0.55), 1.0)); }
     if lit.mark { e = e.child(el().pin(Some(0.0), Some(5.0), None, Some(5.0)).w(3.0).radius(1.5).fill(l.accent)); }
     if fill[3] == 0 { e = e.hover(l.hover); }

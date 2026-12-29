@@ -505,7 +505,7 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
             None => quiet(*line, "已截断".into()),
         })),
         (Show::Folder, Some(Content::Folder(d))) => ground(rows(f.key.clone(), at, h, d.entries.len() + rest(d).is_some() as usize, ROW, EDGE, |i| match d.entries.get(i) {
-            Some(e) => row().h(ROW).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, if d.pack.is_some() { Turn::Never } else { Turn::Later })).child(l.t(e.name.clone()).grow(1.0).cut(Cut::Middle)).child(l.s(size_of(e))),
+            Some(e) => row().h(ROW).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, if d.pack.is_some() { Turn::Never } else { Turn::Later })).child(l.t(e.name.clone()).grow(1.0).cut(crate::preview::shorten(&e.name))).child(l.s(size_of(e))),
             None => quiet(ROW, rest(d).unwrap_or_default()),
         })),
         (Show::Pages(v), _) => {
