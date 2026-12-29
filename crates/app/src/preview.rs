@@ -152,7 +152,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     if e.size > 0 {
         if let Some(h) = &q.had && (e.modified, e.size) == (old.modified, old.size) { return one(match h.clone() { Had::List(f) => Loaded::Folder(f), Had::Text(t) => Loaded::Text(t) }); }
         if !far && let Some(k) = office_kind(e.mime) { match office::look(&e, k, stop)? { Ok(t) => return one(Loaded::Text(t)), Err(End::Locked) => return one(Loaded::Note("已加密")), Err(End::Missing) => {} Err(_) => return one(Loaded::Note("无法读取")) } }
-        if !far && archive::is_archive(e.mime) {
+        if !far && (archive::is_archive(e.mime) || archive::is_package(e.mime)) {
             match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => return one(Loaded::Folder(f)), Seen::Locked => return one(Loaded::Note("已加密")), Seen::Failed => return one(Loaded::Note("无法读取")), Seen::Missing => {} }
         }
         // What would play has to be read from end to end. Not all that's called ".ts" is a film, nor is a playlist.
@@ -188,7 +188,7 @@ impl App {
     pub fn look_in(&mut self, at: Spot, p: &mut Painter, want: Option<Entry>, wide: f32, px: [u32; 2]) {
         let Some(e) = want else { return self.look_away(at) };
         let (now, k) = (Instant::now(), self.scale.get());
-        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
+        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime) || archive::is_package(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
         let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }

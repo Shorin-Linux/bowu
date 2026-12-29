@@ -22,6 +22,19 @@ const PACKS: [&str; 8] = ["application/zip", "application/x-7z-compressed", "app
 /// Can be unpacked, but is usually opened as what it is.
 const ALSO: [&str; 6] = ["application/vnd.efi.iso", "application/x-iso9660-image", "application/x-cd-image", "application/java-archive", "application/vnd.comicbook+zip", "application/vnd.comicbook-rar"];
 
+/// What an installer takes. Only what it would install is listed, and opening one stays the installer's.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Package { Deb, Rpm, Arch }
+const PACKAGES: [(&str, Package); 5] = [("application/vnd.debian.binary-package", Package::Deb), ("application/x-deb", Package::Deb), ("application/x-rpm", Package::Rpm), ("application/x-redhat-package-manager", Package::Rpm), ("application/x-alpm-package", Package::Arch)];
+/// What an Arch package says about itself, beside what's in it. Every one has the first.
+pub const ABOUT: [&[u8]; 5] = [b".PKGINFO", b".BUILDINFO", b".MTREE", b".INSTALL", b".CHANGELOG"];
+pub fn is_package(mime: &str) -> bool { PACKAGES.iter().any(|p| p.0 == mime) }
+/// Not every system knows Arch's by type. There they're only tar files.
+pub fn package(name: &str) -> Option<Package> {
+    let mime = crate::mime::of_name(name);
+    PACKAGES.iter().find(|p| p.0 == mime).map(|p| p.1).or_else(|| (is_tar(mime) && stem(name).to_ascii_lowercase().ends_with(".pkg")).then_some(Package::Arch))
+}
+
 pub fn seven() -> Option<PathBuf> { ["7z", "7zz", "7za"].iter().find_map(|n| crate::find_program(n)) }
 fn bsdtar() -> Option<PathBuf> { crate::find_program("bsdtar") }
 
@@ -398,5 +411,12 @@ mod tests {
         let (made, e) = extract(&d.join("坏.zip"), false, None, &p);
         assert!(made.is_empty() && matches!(e, Some(Failed::Other(_))));
         assert!(!fs::read_dir(d).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".bowu")));
+    }
+
+    #[test]
+    fn packages_arent_archives() {
+        use Package::*;
+        for (n, p) in [("a.deb", Some(Deb)), ("A.DEB", Some(Deb)), ("a.rpm", Some(Rpm)), ("a-1:2-3-any.pkg.tar.zst", Some(Arch)), ("a.pkg.tar.xz", Some(Arch)), ("a.pkg.tar", Some(Arch)), ("a.tar.zst", None), ("pkg.tar.zst", None), ("a.pkg.zip", None), ("deb", None), ("a.deb.zip", None), ("a.src.rpm", None)] { assert_eq!(package(n), p, "{n}"); }
+        for m in PACKAGES { assert!(!is_packed(m.0) && !can_extract(m.0)); }
     }
 }
