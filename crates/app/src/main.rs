@@ -35,6 +35,10 @@ fn main() {
         Some("--choose") => request = Some(request::Request::read(&std::io::read_to_string(std::io::stdin()).unwrap_or_default())),
         _ => {}
     }
+    // Pictures get pages of their own, which go back to the system with them. Left to itself malloc soon puts them on the
+    // heaps of the threads that read them, and there up to twice the largest one stays behind.
+    // SAFETY: only sets numbers, before there are other threads.
+    unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20); libc::mallopt(libc::M_TRIM_THRESHOLD, 2 << 20); }
     let places = if request.is_some() { vec![] } else { match cli::run() { Ok(v) => v, Err(code) => std::process::exit(code) } };
     let theme = bowu_core::theme::load();
     bowu_ui::design::set_motion(bowu_core::theme::motion());
