@@ -732,7 +732,7 @@ impl Program for App {
         tree.paint(p, k, if self.menu.is_some() { "" } else { &self.ui.hot }, matches!(self.ui.held, Held::On(_)));
         w.set_ime(tree.find(&|e| e.field.as_ref().is_some_and(|f| f.focused && !f.secret)).and_then(|e| e.field.as_ref()).map(|f| f.caret));
         (self.ui.tree, self.ui.drawn, self.ui.beside) = (tree, self.arranged, self.beside_dirs());
-        for t in [self.preview.next(), self.over.next(), self.ui.side[2].next(), self.ui.bar.next(), self.above.next(), self.ui.side[0].next(), self.ui.side[1].next()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
+        for t in [self.preview.next(), self.over.next(), self.ui.side[2].next(), self.ui.bar.next(), self.above.next(), self.ui.side[0].next(), self.ui.side[1].next(), self.previews.until()].into_iter().flatten() { w.wake_after(t.saturating_duration_since(Instant::now())); }
         if let Some(t) = self.settle.get() { w.wake_after(t.saturating_duration_since(Instant::now())); }
         self.grant_wishes();
         // A menu's icons are used without a frame of the window.

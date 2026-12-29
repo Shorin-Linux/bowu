@@ -16,9 +16,9 @@ use crate::preview::{Content, Spot};
 /// As many bytes as are kept in all. That's three pictures as large as a window on a screen of 2560x1440, and next to it
 /// nothing else counts.
 const LIMIT: usize = 32 << 20;
-/// Unused for this long, it goes the next time the window comes to rest.
+/// Unused for this long, it goes.
 const LONG: Duration = Duration::from_secs(300);
-/// A list that time ran out for may get longer with more luck.
+/// A list or text that time ran out for may get longer with more luck.
 const CUT: Duration = Duration::from_secs(60);
 /// Changed this shortly before it was read, a file may change again without its times telling.
 const FRESH: Duration = Duration::from_secs(2);
@@ -54,6 +54,8 @@ impl One {
         self.path == e.path && match &self.content {
             Content::Folder(l) => (!archive::is_packed(e.mime) || self.made_for.order == f.order) && (l.pack.as_ref().is_none_or(|p| !p.cut) || self.made.elapsed() < CUT),
             Content::Picture(..) => For { order: f.order, ..self.made_for } == *f,
+            // It doesn't say whether that's for its length or for the time.
+            Content::Text { text, .. } => !text.more || self.made.elapsed() < CUT,
             _ => true,
         }
     }
@@ -88,7 +90,9 @@ impl Kept {
         let now = Instant::now();
         self.v.push(One { id: self.next, path: e.path.clone(), stamp, made_for, content, bytes, made: now, used: now });
     }
-    /// Once the window comes to rest. When the large preview isn't `open`, only the last of its pictures stays, as they're the big ones.
+    /// When all of it will have gone unused for too long. None if there's nothing.
+    pub fn until(&self) -> Option<Instant> { self.v.last().map(|k| k.used + LONG) }
+    /// Once the window comes to rest, and then once more when it's time. When the large preview isn't `open`, only the last of its pictures stays, as they're the big ones.
     pub fn rest(&mut self, open: bool) {
         let large = |k: &One| k.made_for.at == Spot::Over && matches!(k.content, Content::Picture(..));
         let last = self.v.iter().rfind(|k| large(k)).map(|k| k.id);
@@ -182,7 +186,24 @@ mod tests {
         assert_eq!(k.v.len(), 1);
         k.v[0].used -= LONG;
         k.rest(true);
-        assert_eq!(k.v.len(), 0);
+        assert_eq!((k.v.len(), k.until()), (0, None));
+        // It's time once for all of them: when the one used last is due, which needn't be the one made last.
+        for e in &v[..3] { put(&mut k, e, FOR, picture(4)); }
+        for (i, k) in k.v.iter_mut().enumerate() { k.used -= LONG / (i as u32 + 2); }
+        let id = k.v[0].id;
+        k.take(id);
+        assert_eq!(k.until(), Some(k.v.iter().map(|k| k.used).max().unwrap() + LONG));
+        for k in &mut k.v { k.used -= LONG; }
+        assert!(k.until().unwrap() <= Instant::now());
+        k.rest(true);
+        assert_eq!(k.until(), None);
+        // A document that was cut is only good for a while too.
+        for more in [false, true] {
+            put(&mut k, &doc, FOR, Content::Text { text: Text { text: "x".into(), more, ..Text::default() }, rows: vec![], of: [0; 2], line: 0.0 });
+            assert!(k.find(&doc, &FOR).is_some());
+            k.v[0].made -= CUT;
+            assert_eq!(k.find(&doc, &FOR).is_some(), !more);
+        }
         // Of the large ones only the last stays when that preview is closed, and it really lets go of the others.
         let mut k = Kept::default();
         let c = picture(4);

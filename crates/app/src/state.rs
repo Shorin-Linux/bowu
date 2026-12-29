@@ -1901,6 +1901,16 @@ impl App {
         if let Some(t) = self.settle.get() { if t > now { tx.wake_after(t - now); } else { self.settle.set(None); any = true; } }
         for t in [self.preview.next(), self.over.next(), self.above.next()].into_iter().flatten() { if t > now { tx.wake_after(t - now); } else { any = true; } }
         self.hide_quick(tx.is_hidden());
+        match self.previews.until() {
+            Some(t) if t > now => tx.wake_after(t - now),
+            Some(_) => {
+                self.previews.rest(self.large.is_some());
+                bowu_core::memory::release();
+                // SAFETY: only returns unused memory.
+                unsafe { libc::malloc_trim(0); }
+            }
+            None => {}
+        }
         let [a, b, c] = &mut self.ui.side;
         for b in [&mut self.ui.bar, a, b, c] { if b.due(now) { any = true; } else if let Some(t) = b.next() { tx.wake_after(t - now); } }
         if let Some((_, until)) = self.said { if until > now { tx.wake_after(until - now); } else { self.said = None; any = true; } }
