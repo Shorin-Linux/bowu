@@ -140,12 +140,16 @@ impl Found {
     /// Adds what the package's front tells of beside what's been found, for as long as `until`. True if that's everything.
     pub fn fill(&mut self, until: Instant) -> bool {
         let front = std::mem::take(&mut self.front);
-        let mut all = |v: &mut dyn Iterator<Item = front::One>| v.enumerate().all(|(i, (path, mode, size, time))| self.put(&path, Item { mode, size, time }, false) && (i % 256 != 0 || Instant::now() < until));
+        let mut missed = false;
+        let mut all = |v: &mut dyn Iterator<Item = Option<front::One>>| v.enumerate().all(|(i, o)| {
+            missed |= o.is_none();
+            o.is_none_or(|(path, mode, size, time)| self.put(&path, Item { mode, size, time }, false)) && (i % 256 != 0 || Instant::now() < until)
+        });
         match front {
             Front::None => false,
             // Links aren't in it.
-            Front::Sums(b) => { all(&mut front::sums(&b)); false }
-            Front::Header(b, n) => front::header(&b, n).is_some_and(|mut v| all(&mut v)),
+            Front::Sums(b) => { all(&mut front::sums(&b).map(Some)); false }
+            Front::Header(b, n) => front::header(&b, n).is_some_and(|mut v| all(&mut v)) && !missed,
         }
     }
     /// With `over` it replaces what was at the same path.

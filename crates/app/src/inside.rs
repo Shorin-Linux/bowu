@@ -107,7 +107,15 @@ pub fn serve() {
         send(&mut f, how)
     });
     let how = if lib { by_library(file, &found).unwrap_or(End::Missing) } else { by_seven(file, &found).unwrap_or(End::Failed) };
-    send(&mut found.lock().unwrap(), how)
+    let mut f = found.lock().unwrap();
+    let how = mend(&mut f, how);
+    send(&mut f, how)
+}
+/// When a package is damaged, what it said at its front still tells what should be in it.
+fn mend(f: &mut Found, how: End) -> End {
+    if !matches!(how, End::Cut | End::Failed) || matches!(f.front, Front::None) { return how; }
+    f.fill(Instant::now() + FILL);
+    if f.is_empty() { how } else { End::Cut }
 }
 
 fn by_library(file: &Path, found: &Mutex<Found>) -> Option<End> {
@@ -384,6 +392,19 @@ mod tests {
             let mut found = found.into_inner().unwrap();
             assert!(matches!(&found.front, Front::Sums(b) if b.ends_with(b"  usr/bin/other\n")) && !found.fill(Instant::now() + LIMIT));
             assert_eq!(Folder::unpack(&found.pack(SortBy::Name, false, 9, true), &f, 9).unwrap().entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["/usr/bin/a", "/usr/bin/b", "/usr/bin/other", "/etc/名字", "/usr/.PKGINFO"]);
+        }
+        // Damaged, or not all there, it still shows what should be in it, but never as the whole.
+        let b = std::fs::read(d.join("s.deb")).unwrap();
+        let mut broken = b.clone();
+        let at = b.windows(8).position(|w| w == b"data.tar").unwrap() + 60;
+        broken[at + 20..].fill(0x55);
+        for b in [&b[..at - 60], &b[..at + 40], &broken] {
+            std::fs::write(d.join("half.deb"), b).unwrap();
+            let found = Mutex::default();
+            let how = by_library(&d.join("half.deb"), &found).unwrap();
+            let mut found = found.into_inner().unwrap();
+            assert_eq!(mend(&mut found, how), End::Cut);
+            assert!(Folder::unpack(&found.pack(SortBy::Name, false, 9, true), &d, 9).unwrap().entries.iter().any(|e| e.name == "/usr/bin/other"));
         }
         assert_eq!(look("t.deb", &deb(&[("debian-binary", b"2.0\n"), ("control.tar.xz", b"words"), ("data.tar.gz", &tar(&["--gzip"], &["./usr", "./etc"]))])), all);
         let (whole, zip) = (tar(&["--gzip"], &["usr"]), tar(&["--format=zip"], &["usr"]));
