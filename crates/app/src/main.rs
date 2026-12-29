@@ -2,6 +2,7 @@ mod bus;
 mod choose;
 mod cli;
 mod columns;
+mod config;
 mod input;
 mod inside;
 mod keys;
@@ -36,6 +37,7 @@ fn main() {
     let places = if request.is_some() { vec![] } else { match cli::run() { Ok(v) => v, Err(code) => std::process::exit(code) } };
     let theme = bowu_core::theme::load();
     bowu_ui::design::set_motion(bowu_core::theme::motion());
+    config::load();
     let family = theme.font.clone();
     let choose = request.map(choose::Choose::new);
     // X11 windows can't be told apart from here.

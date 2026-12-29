@@ -1942,7 +1942,7 @@ impl App {
                 t.rest = t.asked.map(|a| Instant::now() + a.elapsed() * 9);
             }
             Msg::Changed(wd) => {
-                if self.own_watch == Some(wd) { self.places = places::places(&self.special); }
+                if self.own_watch == Some(wd) { crate::config::load(); self.places = places::places(&self.special); }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
