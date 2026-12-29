@@ -1,9 +1,9 @@
 //! What the user sets by hand, in a file that's only ever read here. What the window remembers is in `prefs`.
 
 use std::cell::RefCell;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use bowu_ui::design::{self, Design};
 
@@ -48,7 +48,7 @@ fn read(s: &str, d: &mut Design) -> Vec<(usize, String)> {
 /// What's in it, and what's wrong with it as a whole. Nothing is if there's none.
 fn text(p: &Path) -> (String, Option<String>) {
     // Something that isn't a file could keep the window waiting.
-    let f = match std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(p) { Ok(f) => f, Err(e) => return (String::new(), (e.kind() != std::io::ErrorKind::NotFound).then(|| e.to_string())) };
+    let f = match std::fs::File::options().read(true).custom_flags(libc::O_NONBLOCK).open(p) { Ok(f) => f, Err(e) => return (String::new(), (e.kind() != ErrorKind::NotFound).then(|| e.to_string())) };
     if !f.metadata().is_ok_and(|m| m.is_file()) { return (String::new(), Some("不是文件".into())); }
     let mut v = vec![];
     if let Err(e) = f.take(MOST + 1).read_to_end(&mut v) { return (String::new(), Some(e.to_string())); }
@@ -58,10 +58,20 @@ fn text(p: &Path) -> (String, Option<String>) {
     (String::from_utf8_lossy(&v).into_owned(), long.then(|| "超过 64 KiB，后面的内容已忽略".into()))
 }
 
-/// Where it really is, if it's only a link. Changes there aren't heard of in its own folder.
-pub fn elsewhere() -> Option<std::path::PathBuf> {
-    let p = bowu_core::config_dir().join(FILE);
-    p.is_symlink().then(|| p.canonicalize().ok()?.parent().map(Path::to_owned))?
+/// The folders it leads to, if it's only a link. Changes there aren't heard of in its own.
+pub fn elsewhere() -> Vec<PathBuf> { along(bowu_core::config_dir().join(FILE)) }
+fn along(mut p: PathBuf) -> Vec<PathBuf> {
+    let mut v = vec![];
+    // No system follows more links than that.
+    for _ in 0..40 {
+        let Ok(to) = p.read_link() else { break };
+        p = p.parent().unwrap_or(&p).join(to);
+        // What isn't there yet comes to the nearest folder that is. Any other trouble may be a dead server's, which isn't asked twice.
+        for d in p.ancestors().skip(1) {
+            match d.metadata() { Ok(m) if m.is_dir() => { v.push(d.to_owned()); break; } Ok(_) => {} Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {} Err(_) => return v }
+        }
+    }
+    v
 }
 
 /// Draws as the file says from now on. It's fine to ask again whenever it may have changed.
@@ -116,6 +126,24 @@ mod tests {
             for v in [low, high] { assert_eq!(try_(&v.to_string()), (vec![v / per; n], 0), "{k} {v}"); }
             for v in ["NaN", "nan", "inf", "-inf", "infinity", "1e99", "-1e99", "-0.001", "1000.1", "0x1", "1,5", "½"] { assert_eq!(try_(v), (at(&mut Design::default()).to_vec(), 1), "{k} {v}"); }
         }
+    }
+    #[test]
+    fn links_are_followed_to_where_they_lead() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("bowu-links-{}", std::process::id()));
+        for d in ["a", "b", "c"] { std::fs::create_dir_all(dir.join(d)).unwrap(); }
+        let look = |n: &str| along(dir.join(n)).iter().map(|d| d.canonicalize().unwrap().strip_prefix(dir.canonicalize().unwrap()).unwrap().display().to_string()).collect::<Vec<_>>();
+        std::fs::write(dir.join("c/f"), "").unwrap();
+        symlink("../b/f", dir.join("a/f")).unwrap();
+        // It isn't there yet, and then it's a link itself.
+        assert_eq!(look("a/f"), ["b"]);
+        symlink(dir.join("c/f"), dir.join("b/f")).unwrap();
+        assert_eq!((look("a/f"), look("c/f"), look("c/none")), (vec!["b".into(), "c".into()], vec![], vec![]));
+        symlink(dir.join("c/no/where/f"), dir.join("a/g")).unwrap();
+        assert_eq!(look("a/g"), ["c"]);
+        symlink("h", dir.join("a/h")).unwrap();
+        assert_eq!(look("a/h").len(), 40);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn whatever_is_in_its_place_is_survived() {

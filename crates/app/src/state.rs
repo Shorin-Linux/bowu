@@ -395,7 +395,7 @@ pub struct App {
     /// Our own settings, where another window may put the places in another order.
     own_watch: Option<i32>,
     /// Where the file for the look really is, if it's only a link.
-    look_watch: Option<i32>,
+    look_watch: Vec<i32>,
 }
 
 type ThumbJob = (PathBuf, Option<std::time::SystemTime>, &'static str);
@@ -491,7 +491,7 @@ impl App {
         let config = bowu_core::config_dir();
         std::fs::create_dir_all(config.join("bowu")).ok();
         let own_watch = watcher.add(&config.join("bowu"));
-        let look_watch = crate::config::elsewhere().and_then(|d| watcher.add(&d));
+        let look_watch = crate::config::elsewhere().iter().filter_map(|d| watcher.add(d)).collect();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         decoders[0].prepare();
@@ -655,7 +655,7 @@ impl App {
 
     /// Two tabs on the same folder share one watch, and so may the preview.
     pub fn unwatch(&self, wd: Option<i32>) {
-        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.own_watch != Some(wd) && self.look_watch != Some(wd) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
+        if let Some(wd) = wd && !self.tabs.iter().any(|t| t.watch == Some(wd)) && !self.theme_watch.contains(&Some(wd)) && self.own_watch != Some(wd) && !self.look_watch.contains(&wd) && self.preview.watch != Some(wd) && self.over.watch != Some(wd) && self.above.watch != Some(wd) { self.watcher.remove(wd); }
     }
 
     pub fn go(&mut self, loc: Loc) {
@@ -1949,7 +1949,7 @@ impl App {
             Msg::Changed(wd) => {
                 if self.own_watch == Some(wd) { self.places = places::places(&self.special); }
                 // Some programs move a file away before they write the new one.
-                if [self.own_watch, self.look_watch].contains(&Some(wd)) { self.spawn(|| { std::thread::sleep(Duration::from_millis(100)); Some(Msg::Design) }); }
+                if self.own_watch == Some(wd) || self.look_watch.contains(&wd) { self.spawn(|| { std::thread::sleep(Duration::from_millis(100)); Some(Msg::Design) }); }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
@@ -1977,10 +1977,10 @@ impl App {
             Msg::Counts(v) => self.counted(v),
             Msg::Interface => self.reload_theme(),
             Msg::Design => {
+                // Before it's read, so nothing happens in between.
+                let now = crate::config::elsewhere().iter().filter_map(|d| self.watcher.add(d)).collect();
+                for wd in std::mem::replace(&mut self.look_watch, now) { self.unwatch(Some(wd)); }
                 crate::config::load();
-                let wd = crate::config::elsewhere().and_then(|d| self.watcher.add(&d));
-                let old = std::mem::replace(&mut self.look_watch, wd);
-                self.unwatch(old);
             }
             Msg::Devices(d) => self.devices = d,
             Msg::Mounts(p, s) => (self.phones, self.shares) = (p, s),
