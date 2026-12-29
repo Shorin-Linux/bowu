@@ -252,7 +252,7 @@ pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
 const STILL: [&str; 9] = ["image/jpeg", "image/png", "image/webp", "image/heif", "image/heic", "image/avif", "image/jxl", "image/bmp", "image/tiff"];
 
 /// Name, model and factor for "super resolution".
-pub const SCALES: [(&str, &str, u32); 4] = [("照片 2 倍", "realesrgan-x4plus", 2), ("照片 4 倍", "realesrgan-x4plus", 4), ("插画 2 倍", "realesrgan-x4plus-anime", 2), ("插画 4 倍", "realesrgan-x4plus-anime", 4)];
+pub const SCALES: [(&str, &str, u32); 4] = [("插画 2 倍", "realesrgan-x4plus-anime", 2), ("插画 4 倍", "realesrgan-x4plus-anime", 4), ("照片 2 倍", "realesrgan-x4plus", 2), ("照片 4 倍", "realesrgan-x4plus", 4)];
 
 /// The most pixels a picture may have, about what a camera makes. That's minutes and 4 GB of memory, and not much more fits the 2 GB the backend can count.
 const MOST: u64 = 27_000_000;
