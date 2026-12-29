@@ -246,7 +246,7 @@ impl App {
         self.spawn(move || {
             // Even this waits for ever on a drive that's gone.
             if watch { send(Msg::Watched { wd: watcher.add(&q.entry.path), path: q.entry.path.clone(), by: if at == Spot::Side { Watcher::Side } else { Watcher::Over } }); }
-            let (was, now) = (Stamp::of(&q.entry.path), SystemTime::now());
+            let (was, now) = (Stamp::for_entry(&q.entry), SystemTime::now());
             let (e, l) = load(&q)?;
             // Changed meanwhile, it may be of neither state.
             let was = was.filter(|s| s.settled(now) && Stamp::of(&e.path).as_ref() == Some(s));

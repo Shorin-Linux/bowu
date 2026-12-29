@@ -7,7 +7,9 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bowu_core::archive;
 use bowu_core::list::{Entry, SortBy};
+use bowu_core::mime::is_a;
 use bowu_core::office::kind as office_kind;
+use bowu_core::remote::is_remote;
 
 use crate::preview::{Content, Spot};
 
@@ -25,6 +27,12 @@ const FRESH: Duration = Duration::from_secs(2);
 #[derive(Clone, PartialEq, Debug)]
 pub struct Stamp { file: (u64, u64), size: u64, written: (i64, i64), changed: (i64, i64) }
 impl Stamp {
+    /// What nothing is kept of isn't asked for one, as each is a trip over the network where the file is far away.
+    pub fn for_entry(e: &Entry) -> Option<Self> {
+        let image = e.mime.starts_with("image/");
+        let worth = !e.is_dir && (image || !is_remote(&e.path) && (office_kind(e.mime).is_some() || !is_a(e.mime, "text/plain")));
+        worth.then(|| Self::of(&e.path)).flatten()
+    }
     /// None where one file doesn't say it all. Not to be called where waiting matters.
     pub fn of(p: &Path) -> Option<Self> {
         let m = p.metadata().ok().filter(|_| archive::volumes(p).len() == 1)?;
@@ -80,7 +88,13 @@ impl Kept {
         let now = Instant::now();
         self.v.push(One { id: self.next, path: e.path.clone(), stamp, made_for, content, bytes, made: now, used: now });
     }
-    pub fn rest(&mut self) { self.v.retain(|k| k.used.elapsed() < LONG); self.v.shrink_to_fit(); }
+    /// Once the window comes to rest. When the large preview isn't `open`, only the last of its pictures stays, as they're the big ones.
+    pub fn rest(&mut self, open: bool) {
+        let large = |k: &One| k.made_for.at == Spot::Over && matches!(k.content, Content::Picture(..));
+        let last = self.v.iter().rfind(|k| large(k)).map(|k| k.id);
+        self.v.retain(|k| k.used.elapsed() < LONG && (open || !large(k) || Some(k.id) == last));
+        self.v.shrink_to_fit();
+    }
 }
 
 /// The same once more, for what can be kept. Pictures are shared.
@@ -164,11 +178,25 @@ mod tests {
         assert_eq!(k.v.len(), 3);
         put(&mut k, &zip, FOR, picture(LIMIT));
         assert_eq!(k.v.len(), 1);
-        k.rest();
+        k.rest(true);
         assert_eq!(k.v.len(), 1);
         k.v[0].used -= LONG;
-        k.rest();
+        k.rest(true);
         assert_eq!(k.v.len(), 0);
+        // Of the large ones only the last stays when that preview is closed, and it really lets go of the others.
+        let mut k = Kept::default();
+        let c = picture(4);
+        let Content::Picture(p, ..) = &c else { panic!() };
+        for e in &v[..3] { put(&mut k, e, FOR, picture(4)); k.put(e, Stamp::of(&e.path), OVER, &c); }
+        put(&mut k, &doc, OVER, text("x"));
+        k.rest(true);
+        assert_eq!((k.v.len(), Rc::strong_count(p)), (7, 4));
+        k.rest(false);
+        assert_eq!((k.v.len(), Rc::strong_count(p)), (5, 2));
+        assert!(k.find(&v[2], &OVER).is_some() && k.find(&v[1], &OVER).is_none() && k.find(&v[1], &FOR).is_some() && k.find(&doc, &OVER).is_some());
+        // Only what may be kept is asked for.
+        std::fs::create_dir_all(d.join("dir")).unwrap();
+        assert_eq!([&zip, &deb, &doc, &png, &txt, &Entry::read(d.join("dir")).unwrap()].map(|e| Stamp::for_entry(e).is_some()), [true, true, true, true, false, false]);
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -183,7 +211,7 @@ mod tests {
         assert!(!was.settled(SystemTime::now()) && was.settled(SystemTime::now() + FRESH * 2));
         let mut s = App::new(bowu_core::theme::load(), Waker::idle(), None, vec![d.clone().into()]);
         // Whether the old one is on screen, once the file has been looked at.
-        let mut look = |at: Spot| {
+        let look = |s: &mut App, at: Spot| {
             s.previews = Kept::default();
             s.previews.put(&e, Some(was.clone()), FOR, &text("old"));
             s.spot(at).shown = None;
@@ -194,18 +222,28 @@ mod tests {
             assert_eq!(old, s.previews.find(&e, &FOR).is_some());
             old
         };
-        assert!(look(Spot::Side) && look(Spot::Over));
+        assert!(look(&mut s, Spot::Side) && look(&mut s, Spot::Over));
+        // Gone between being found and being fetched, it's made anew, once.
+        s.previews = Kept::default();
+        s.spot(Spot::Side).shown = None;
+        s.previews.put(&e, Some(was.clone()), FOR, &text("old"));
+        s.start_look(Spot::Side, e.clone(), [9, 9]);
+        s.previews = Kept::default();
+        s.await_over(Duration::from_secs(20), |s| s.preview.next().is_some());
+        s.start_look(Spot::Side, e.clone(), [9, 9]);
+        s.await_over(Duration::from_secs(20), |s| s.preview.shown.is_some());
+        assert!(s.preview.shown.is_some() && s.preview.next().is_none());
         // As long as before, and even with its time set back.
         std::fs::write(&p, "54321").unwrap();
         assert!(std::process::Command::new("touch").arg("-d").arg(format!("@{}.{:09}", was.written.0, was.written.1)).arg(&p).status().unwrap().success());
         let now = Entry::read(p.clone()).unwrap();
         assert_eq!((now.modified, now.size), (e.modified, e.size));
-        assert!(!look(Spot::Side));
+        assert!(!look(&mut s, Spot::Side));
         // Another in its place, and none.
         std::fs::rename(&p, d.join("b.docx")).unwrap();
-        assert!(!look(Spot::Side));
+        assert!(!look(&mut s, Spot::Side));
         std::fs::write(&p, "12345").unwrap();
-        assert!(!look(Spot::Over));
+        assert!(!look(&mut s, Spot::Over));
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
