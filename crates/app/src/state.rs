@@ -2095,6 +2095,7 @@ impl App {
             self.new_icons = true;
         }
         self.theme = t;
+        bowu_ui::design::set_motion(theme::motion());
     }
 }
 
