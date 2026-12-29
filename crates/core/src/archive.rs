@@ -9,8 +9,9 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering::Relaxed;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
+use crate::front::{self, Front};
 use crate::list::{self, Entry, SortBy};
 use crate::ops::{self, Progress};
 use crate::peek::{Folder, Pack};
@@ -76,7 +77,7 @@ pub fn volumes(p: &Path) -> Vec<PathBuf> {
 /// What's been found in an archive so far. Only what's at its top is kept, or in the one folder that's there, and of
 /// everything else how large it is.
 #[derive(Default)]
-pub struct Found { top: HashMap<Vec<u8>, Item>, under: HashMap<Vec<u8>, Item>, /** By a hash of the path, as one that comes again replaces the first. */ files: HashMap<u64, Option<u64>>, /** Names that aren't UTF-8, which show what they are. */ odd: Vec<u8>, kept: usize, /** One compressed file, not a list. */ pub single: bool, /** For a package, what's put where. */ paths: Option<Paths> }
+pub struct Found { top: HashMap<Vec<u8>, Item>, under: HashMap<Vec<u8>, Item>, /** By a hash of the path, as one that comes again replaces the first. */ files: HashMap<u64, Option<u64>>, /** Names that aren't UTF-8, which show what they are. */ odd: Vec<u8>, kept: usize, /** One compressed file, not a list. */ pub single: bool, /** For a package, what's put where. */ paths: Option<Paths>, /** And what it says about that itself. */ pub front: Front }
 /// The first files by their whole paths, and the folders for as long as there are only those.
 #[derive(Default)]
 struct Paths { most: usize, files: BTreeMap<Way, Item>, dirs: BTreeMap<Way, Item> }
@@ -135,12 +136,24 @@ impl Found {
     pub fn package(most: usize) -> Self { Found { paths: Some(Paths { most, ..Paths::default() }), ..Self::default() } }
     pub fn is_empty(&self) -> bool { self.top.is_empty() && self.paths.as_ref().is_none_or(|p| p.files.is_empty() && p.dirs.is_empty()) }
     /// False once there's too much of it.
-    pub fn add(&mut self, path: &[u8], mode: u32, size: Option<u64>, time: Option<i64>) -> bool {
+    pub fn add(&mut self, path: &[u8], mode: u32, size: Option<u64>, time: Option<i64>) -> bool { self.put(path, Item { mode, size, time }, true) }
+    /// Adds what the package's front tells of beside what's been found, for as long as `until`. True if that's everything.
+    pub fn fill(&mut self, until: Instant) -> bool {
+        let front = std::mem::take(&mut self.front);
+        let mut all = |v: &mut dyn Iterator<Item = front::One>| v.enumerate().all(|(i, (path, mode, size, time))| self.put(&path, Item { mode, size, time }, false) && (i % 256 != 0 || Instant::now() < until));
+        match front {
+            Front::None => false,
+            // Links aren't in it.
+            Front::Sums(b) => { all(&mut front::sums(&b)); false }
+            Front::Header(b, n) => front::header(&b, n).is_some_and(|mut v| all(&mut v)),
+        }
+    }
+    /// With `over` it replaces what was at the same path.
+    fn put(&mut self, path: &[u8], item: Item, over: bool) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
         // Nothing leads out of it, as when it's unpacked.
         let mut parts = path.split(|b| *b == b'/').filter(|p| !p.is_empty() && *p != b"." && *p != b"..").map(|p| &p[..p.len().min(LONG)]);
         let Some(first) = parts.next() else { return true };
-        let item = Item { mode, size, time };
         // It may never be mentioned itself.
         let way = Item { mode: DIR | 0o755, size: None, time: None };
         let mut h = DefaultHasher::new();
@@ -149,8 +162,10 @@ impl Found {
         if let Some(p) = &mut self.paths {
             let mut whole = [b"/", first].concat();
             for p in parts { p.hash(&mut h); if whole.len() + p.len() < FAR { whole.push(b'/'); whole.extend(p); } }
+            let h = h.finish();
+            if !over && self.files.contains_key(&h) { return true; }
             p.add(whole, item);
-            if !item.is_dir() { self.files.insert(h.finish(), size); }
+            if !item.is_dir() { self.files.insert(h, item.size); }
             return self.files.len() < FILES;
         }
         let second = parts.next();
@@ -162,7 +177,7 @@ impl Found {
             if self.top.len() == 1 { self.kept += put(&mut self.under, second, if deep { way } else { item }); }
         }
         if self.top.len() > 1 && !self.under.is_empty() { self.under = HashMap::new(); }
-        if !item.is_dir() { self.files.insert(h.finish(), size); }
+        if !item.is_dir() { self.files.insert(h.finish(), item.size); }
         self.kept < NAMES && self.files.len() < FILES
     }
     /// Sorted, and no more than `most` of it, as `Folder::unpack` takes it.
@@ -500,5 +515,34 @@ mod tests {
         assert!(f.kept == 0 && f.paths.as_ref().unwrap().files.len() == 9);
         let l = Folder::unpack(&f.pack(SortBy::Name, false, 9, false), Path::new("/a"), 9).unwrap();
         assert_eq!((l.entries[0].name.as_str(), l.entries[1].name.as_str(), l.more), ("/usr/bin/last", "/usr/share/d0/0", 199_992));
+    }
+
+    #[test]
+    fn what_a_package_says_fills_the_gaps() {
+        let h = "0123456789abcdef0123456789abcdef";
+        let look = |f: Found, most| { let l = Folder::unpack(&f.pack(SortBy::Name, false, most, true), Path::new("/a"), most).unwrap(); (l.entries.iter().map(|e| format!("{} {}", e.name, if e.size == UNSIZED { "?".into() } else { e.size.to_string() })).collect::<Vec<_>>().join(", "), l.pack.unwrap().files) };
+        let later = || Instant::now() + Duration::from_secs(60);
+        let with = |lines: &str| { let mut f = Found::package(9); f.add(b"./opt/x", 0o100755, Some(5), None); f.front = Front::Sums(lines.as_bytes().to_vec()); f };
+        // What was read stays, and the rest has no size.
+        let mut f = with(&format!("{h}  opt/x\n{h}  usr/bin/x\n{h}  /etc/y\n{h}  usr/bin/x\n"));
+        assert!(!f.fill(later()));
+        assert_eq!(look(f, 9), ("/usr/bin/x ?, /etc/y ?, /opt/x 5".into(), 3));
+        // Nothing leads out, or shows as something else.
+        let mut f = with(&format!("{h}  ../../usr/bin/./a\n{h}  ..\n{h}  etc/\u{202e}b\u{7}\n{h}  {}\n", "l".repeat(9000)));
+        f.fill(later());
+        let v = look(f, 9);
+        assert!(v.0.starts_with("/usr/bin/a ?, /etc/\u{fffd}b\u{fffd} ?, /lll") && v.0.len() < 400 && v.1 == 4, "{v:?}");
+        // However many there are, it ends.
+        let mut f = with(&(0..300_000).map(|i| format!("{h}  usr/share/{i}\n")).collect::<String>());
+        let at = Instant::now();
+        f.fill(at + Duration::from_millis(50));
+        assert!(at.elapsed() < Duration::from_secs(1));
+        assert_eq!(look(f, 9).0.split(", ").count(), 9);
+        // With nothing said it's as it was.
+        let mut f = with("");
+        assert!(!f.fill(later()) && look(f, 9) == ("/opt/x 5".into(), 1));
+        let mut f = Found::package(9);
+        f.front = Front::Header(vec![0; 40], 2);
+        assert!(!f.fill(later()) && f.is_empty());
     }
 }

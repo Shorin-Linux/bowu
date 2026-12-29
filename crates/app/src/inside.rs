@@ -4,7 +4,7 @@
 //! doesn't know. Both get so much time, and then what's been found until then has to do.
 
 use std::ffi::{CStr, CString, OsStr, c_char, c_int, c_void};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bowu_core::archive::{self, ABOUT, Found, Package};
+use bowu_core::front::{self, Front};
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::peek::Folder;
 use bowu_core::process;
@@ -26,6 +27,10 @@ use crate::shut::{Needs, shut_in};
 pub const LIMIT: Duration = Duration::from_millis(1500);
 /// For starting, and for sorting what was found.
 const MORE: Duration = Duration::from_millis(1500);
+/// Of the time for reading, for what a deb says about itself.
+const ABOUT_IT: Duration = Duration::from_millis(300);
+/// Of the time after that, for adding what a package said.
+const FILL: Duration = Duration::from_millis(500);
 /// The most memory it may take. What xz and zstd want at most unless someone insists is far below.
 const MEMORY: u64 = 1 << 30;
 const ORDERS: [SortBy; 4] = [SortBy::Name, SortBy::Size, SortBy::Type, SortBy::Modified];
@@ -98,7 +103,7 @@ pub fn serve() {
         std::thread::sleep(ms);
         let mut f = f.lock().unwrap();
         // The one file in it is all there is, whatever its size.
-        let how = if f.single { End::Whole } else { End::Cut };
+        let how = if f.single || f.fill(Instant::now() + FILL) { End::Whole } else { End::Cut };
         send(&mut f, how)
     });
     let how = if lib { by_library(file, &found).unwrap_or(End::Missing) } else { by_seven(file, &found).unwrap_or(End::Failed) };
@@ -124,11 +129,28 @@ unsafe extern "C" fn more(_: P, i: *mut c_void, to: *mut *const c_void) -> isize
     unsafe { let i = &mut *i.cast::<Inner>(); *to = i.buf.as_ptr().cast(); (i.data)(i.from, i.buf.as_mut_ptr().cast(), i.buf.len()).max(-1) }
 }
 
+/// An rpm's header. It comes after a lead of a fixed length and the signatures, which are kept in the same way.
+fn header(file: &Path) -> Option<Front> {
+    let mut f = std::fs::File::open(file).ok()?;
+    let start = |f: &mut std::fs::File| { let mut b = [0; 16]; f.read_exact(&mut b).ok()?; let n = |i: usize| u32::from_be_bytes(b[i..i + 4].try_into().unwrap()) as usize; (b[..4] == [0x8e, 0xad, 0xe8, 1]).then_some((n(8), n(8) * 16 + n(12))) };
+    f.seek(std::io::SeekFrom::Start(96)).ok()?;
+    let (_, long) = start(&mut f)?;
+    f.seek_relative(long.next_multiple_of(8) as i64).ok()?;
+    let (n, long) = start(&mut f)?;
+    let mut b = vec![0; Some(long).filter(|l| *l <= front::MOST)?];
+    f.read_exact(&mut b).ok()?;
+    Some(Front::Header(b, n))
+}
+
 fn read(file: &Path, found: &Mutex<Found>, package: Option<Package>, zip: &CStr) -> Option<End> {
     let l = Lib::open(c"libarchive.so.13")?;
     let single = archive::is_single(bowu_core::mime::of_name(&file.file_name()?.to_string_lossy()));
     // Any archive passes for the inside of one of these.
-    if package == Some(Package::Rpm) { let mut b = [0; 4]; if std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut b)).is_err() || b != [0xed, 0xab, 0xee, 0xdb] { return Some(End::Failed); } }
+    if package == Some(Package::Rpm) {
+        let mut b = [0; 4];
+        if std::fs::File::open(file).and_then(|mut f| f.read_exact(&mut b)).is_err() || b != [0xed, 0xab, 0xee, 0xdb] { return Some(End::Failed); }
+        if let Some(f) = header(file) { found.lock().unwrap().front = f; }
+    }
     let parts: Vec<CString> = archive::volumes(file).iter().filter_map(|p| CString::new(p.as_os_str().as_bytes()).ok()).collect();
     let paths: Vec<*const c_char> = parts.iter().map(|p| p.as_ptr()).chain([null()]).collect();
     // SAFETY: the types are those in archive.h and archive_entry.h. An entry and its name are used only until the next one is asked for.
@@ -157,20 +179,44 @@ fn read(file: &Path, found: &Mutex<Found>, package: Option<Package>, zip: &CStr)
         // It isn't one it knows. Asking anything about it now would crash.
         if call!(l, c"archive_read_open_filenames", (P, *const *const c_char, usize) -> c_int, a, paths.as_ptr(), 1 << 16) != 0 { return Some(End::Cut); }
         if package == Some(Package::Deb) {
-            // What's to be installed is an archive in it.
+            type Data = unsafe extern "C" fn(P, *mut c_void, usize) -> isize;
+            type More = unsafe extern "C" fn(P, *mut c_void, *mut *const c_void) -> isize;
+            let data = l.get::<Data>(c"archive_read_data")?;
+            // The tar file that comes next in it.
+            let inner = |from: P| {
+                let i = Box::leak(Box::new(Inner { from, data, buf: vec![0; 1 << 16] }));
+                let a = call!(l, c"archive_read_new", () -> P,);
+                if a.is_null() { return None; }
+                filters(a);
+                with(a, c"archive_read_support_format_tar");
+                Some((call!(l, c"archive_read_open", (P, *mut c_void, *const c_void, More, *const c_void) -> c_int, a, (&raw mut *i).cast(), null(), more, null()) == 0).then_some(a))
+            };
+            // What it says about itself comes first, and what's to be installed after that.
+            let sums = |a: P| -> Option<Vec<u8>> {
+                let (until, mut room, mut e) = (Instant::now() + ABOUT_IT, front::MOST as i64, null_mut());
+                while Instant::now() < until && matches!(next(a, &mut e), 0 | -20) {
+                    // Everything before it has to be unpacked too.
+                    room = room.checked_sub(size(e).max(0)).filter(|r| *r >= 0)?;
+                    let n = name(e);
+                    if n.is_null() || !matches!(CStr::from_ptr(n).to_bytes(), b"md5sums" | b"./md5sums") { continue; }
+                    let (mut b, mut at) = (vec![0; size(e).max(0) as usize], 0);
+                    while at < b.len() && Instant::now() < until { match data(a, b[at..].as_mut_ptr().cast(), (b.len() - at).min(1 << 16)) { n @ 1.. => at += n as usize, _ => break } }
+                    b.truncate(at);
+                    return Some(b);
+                }
+                None
+            };
+            let is = |n: &[u8], what: &[u8]| n.strip_prefix(what).is_some_and(|r| r.is_empty() || r[0] == b'.');
             loop {
                 let mut e = null_mut();
                 if next(a, &mut e) != 0 { return Some(End::Failed); }
                 let n = name(e);
-                if !n.is_null() && CStr::from_ptr(n).to_bytes().strip_prefix(b"data.tar").is_some_and(|r| r.is_empty() || r[0] == b'.') { break; }
+                let n = if n.is_null() { b"" } else { CStr::from_ptr(n).to_bytes() };
+                if is(n, b"data.tar") { break; }
+                if is(n, b"control.tar") && matches!(found.lock().unwrap().front, Front::None) && let Some(b) = inner(a)?.and_then(sums) { found.lock().unwrap().front = Front::Sums(b); }
             }
-            let i = Box::leak(Box::new(Inner { from: a, data: l.get(c"archive_read_data")?, buf: vec![0; 1 << 16] }));
-            a = call!(l, c"archive_read_new", () -> P,);
-            if a.is_null() { return None; }
-            filters(a);
-            with(a, c"archive_read_support_format_tar");
-            type More = unsafe extern "C" fn(P, *mut c_void, *mut *const c_void) -> isize;
-            if call!(l, c"archive_read_open", (P, *mut c_void, *const c_void, More, *const c_void) -> c_int, a, (&raw mut *i).cast(), null(), more, null()) != 0 { return Some(End::Cut); }
+            let Some(i) = inner(a)? else { return Some(End::Cut) };
+            a = i;
         }
         let mut known = package != Some(Package::Arch);
         // What an Arch package says about itself comes first in it. Without that it's a tar file like any other.
@@ -327,6 +373,19 @@ mod tests {
             assert_eq!(look("a.pkg.tar.zst", &tar(&how, &[".MTREE", "./.PKGINFO", ".INSTALL", "usr", "etc"])), all, "{n}");
             assert_eq!(look("a.rpm", &rpm(&tar(&[&how[..], &["--format=newc"]].concat(), &["./usr", "./etc"]))), all, "{n}");
         }
+        // What it says about itself is only kept for when there's no time for the rest.
+        std::fs::write(d.join("md5sums"), format!("{}  usr/bin/other\n", "0".repeat(32))).unwrap();
+        for n in ["md5sums", "./md5sums"] {
+            let f = d.join("s.deb");
+            std::fs::write(&f, deb(&[("debian-binary", b"2.0\n"), ("control.tar.xz", &tar(&["--xz"], &[".PKGINFO", n])), ("data.tar.gz", &tar(&["--gzip"], &["./usr", "./etc"]))])).unwrap();
+            assert_eq!(look("s.deb", &std::fs::read(&f).unwrap()), all);
+            let found = Mutex::default();
+            by_library(&f, &found).unwrap();
+            let mut found = found.into_inner().unwrap();
+            assert!(matches!(&found.front, Front::Sums(b) if b.ends_with(b"  usr/bin/other\n")) && !found.fill(Instant::now() + LIMIT));
+            assert_eq!(Folder::unpack(&found.pack(SortBy::Name, false, 9, true), &f, 9).unwrap().entries.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["/usr/bin/a", "/usr/bin/b", "/usr/bin/other", "/etc/名字", "/usr/.PKGINFO"]);
+        }
+        assert_eq!(look("t.deb", &deb(&[("debian-binary", b"2.0\n"), ("control.tar.xz", b"words"), ("data.tar.gz", &tar(&["--gzip"], &["./usr", "./etc"]))])), all);
         let (whole, zip) = (tar(&["--gzip"], &["usr"]), tar(&["--format=zip"], &["usr"]));
         // Cut off anywhere there's less, or nothing, and no more than that.
         for (n, b) in [("c.deb", deb(&[("debian-binary", b"2.0\n"), ("data.tar.gz", &whole)])), ("c.rpm", rpm(&tar(&["--gzip", "--format=newc"], &["usr"]))), ("c.pkg.tar.gz", tar(&["--gzip"], &[".PKGINFO", "usr"]))] {
