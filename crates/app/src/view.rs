@@ -86,7 +86,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     match at { Some(at) => b.update(at, on), None => b.off() }
     let s = &*s;
     let main = row().w_full().grow(1.0).child(sidebar(s, &l)).child(col().grow(1.0).h_full().child(tabs(s, &l)).child(row().w_full().grow(1.0).child(files(s, &l).grow(1.0).h_full()).children(pane(s, &l))).child(match &s.choose { Some(c) => footer(s, &l, c, w), None => status(s, &l, w - SIDE) }));
-    let mut root = col().w_full().h_full().fill(l.chrome).child(toolbar(s, &l, w)).child(main);
+    let mut root = col().w_full().h_full().fill(l.chrome).child(top(s, &l, w)).child(main);
     root = root.children(s.ui.sort().map(|d| lifted(s, &l, d)));
     let f = &s.ui.fades;
     root = root.children(f.jobs.old());
@@ -115,13 +115,23 @@ pub fn shows_search(s: &App, w: f32) -> bool { s.tab().search.is_some() && !(is_
 /// What the sign for the search takes at the end of the path.
 const SIGN: f32 = 42.0;
 /// How wide the path and the search are together: what the buttons leave.
-fn middle(s: &App, w: f32) -> f32 { let n = if s.choose.is_some() { 8.0 } else { 6.0 }; w - 16.0 - 34.0 * n - 8.0 - 2.0 * (n + 2.0) }
+fn middle(s: &App, w: f32) -> f32 { let n = match (s.choose.is_some(), is_cramped(s, w)) { (true, false) => 8.0, (true, true) => 5.0, (false, false) => 6.0, (false, true) => 4.0 }; w - 16.0 - 34.0 * n - 8.0 - 2.0 * (n + 2.0) }
+
+/// How much of the window's width is left beside its own buttons, where it has any.
+pub fn room(s: &App, w: f32) -> f32 { let (a, b) = s.ui.frame.as_ref().map_or((0.0, 0.0), |b| b.wide()); w - a - b }
+/// With those in a narrow window there isn't even room for all of ours.
+fn is_cramped(s: &App, w: f32) -> bool { s.ui.frame.is_some() && w < if s.choose.is_some() { 480.0 } else { 440.0 } }
+/// The toolbar, with the window's buttons beside it if we have to draw them.
+fn top(s: &App, l: &Look, w: f32) -> El {
+    let bar = toolbar(s, l, room(s, w));
+    match &s.ui.frame { Some(b) => b.around(bar, l.text, l.hover, Act::Window), None => bar }
+}
 
 fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
     // Without room for both, only the path or the search is there.
-    let tight = is_tight(s, w);
+    let (tight, cramped) = (is_tight(s, w), is_cramped(s, w));
     let (part, there) = (s.ui.find.now(), shows_search(s, w));
     let search = if there { t.search.as_ref() } else { Some(&s.ui.said).filter(|_| part > 0.0) };
     // At the end of the path, or of the search while that's there.
@@ -141,9 +151,9 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let mut bar = row().h(54.0).w_full().px(8.0).gap(2.0).center_y()
         .child(button(s, l, "menu", "view-more-symbolic", tr("Menu", "菜单"), true, Act::MainMenu))
         .child(button(s, l, "back", "go-previous-symbolic", tr("Back", "后退"), !t.back.is_empty(), Act::Back))
-        .child(button(s, l, "forward", "go-next-symbolic", tr("Forward", "前进"), !t.forward.is_empty(), Act::Forward))
+        .children((!cramped).then(|| button(s, l, "forward", "go-next-symbolic", tr("Forward", "前进"), !t.forward.is_empty(), Act::Forward)))
         .child(button(s, l, "up", "go-up-symbolic", tr("Parent folder", "上一级"), up, Act::Up))
-        .child(button(s, l, "home", "go-home-symbolic", tr("Home", "主文件夹"), true, Act::Home))
+        .children((!cramped).then(|| button(s, l, "home", "go-home-symbolic", tr("Home", "主文件夹"), true, Act::Home)))
         .child(el().w(4.0));
     bar = if let Some(q) = search {
         // It comes out of the end of the path, and the sign stays where it is.
@@ -153,7 +163,7 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
         bar.child(row().grow(1.0).center_y().children((!tight || part < 1.0).then_some(path)).child(el().w(gap)).child(e))
     } else { bar.child(path) };
     bar = bar.child(el().w(4.0));
-    if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), tr("View", "视图"), true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", tr("New folder", "新建文件夹"), s.dir().is_some(), Act::NewDir)); }
+    if s.choose.is_some() { bar = bar.children((!cramped).then(|| button(s, l, "view", menu::view_icon(s.prefs.view), tr("View", "视图"), true, Act::View))).child(button(s, l, "new-dir", "folder-new-symbolic", tr("New folder", "新建文件夹"), s.dir().is_some(), Act::NewDir)); }
     // Greyed out where it can't be, but still lit if it comes back later.
     let can = s.prefs.view != View::Columns && s.ui.roomy;
     let e = row().key("preview-side").label(tr("Preview", "预览")).size(34.0, 34.0).center().radius(10.0).fill(if s.prefs.preview { l.on } else { NONE })
@@ -1062,6 +1072,37 @@ mod tests {
         // The path can still be typed in a narrow window.
         s.path.focused = true;
         assert_eq!([has(&mut s, 900.0), has(&mut s, 480.0)], [[1, 1, 1], [1, 0, 1]]);
+    }
+
+    #[test]
+    fn the_windows_own_buttons_take_from_the_path() {
+        let (mut s, _) = crate::state::tests::app("own-buttons", "a");
+        let (l, mut p) = (look(&s), Painter::new("sans-serif"));
+        let mut see = |s: &App, w: f32| {
+            let mut t = top(s, &l, w);
+            t.layout(&mut p, 1.0, [0.0, 0.0, w, 54.0]);
+            let at = ["menu", "Path", "find", "preview-side", "bar-minimize", "bar-close"].map(|k| t.find(&|e| e.key == k).map_or([0.0; 4], |e| e.rect));
+            let grip = [(4.0, 5.0), (w - 4.0, 50.0), (at[1][0] + 5.0, 27.0), (at[0][0] + 5.0, 27.0), (at[3][0] + 5.0, 27.0), (at[1][0] - 20.0, 27.0)].map(|(x, y)| t.grip_at(x, y));
+            (at, grip)
+        };
+        use qingqi::el::Grip::*;
+        // Without any there's nothing to hold either.
+        assert_eq!(see(&s, 900.0).1, [No; 6]);
+        let all = |s: &str| qingqi::bar::Bar::like(s);
+        for chooses in [false, true] {
+            if chooses { s.choose = Some(crate::choose::Choose::new(crate::request::Request::default())); }
+            for (layout, w) in [("close,minimize:", 1000.0), (":minimize,maximize,close", 1000.0), (":minimize,maximize,close", 480.0), (":minimize,maximize,close", 552.0), (":minimize,maximize,close", 553.0)] {
+                s.ui.frame = Some(all(layout));
+                for open in [false, true] {
+                    s.tab_mut().search = open.then(TextEdit::default);
+                    s.ui.find.put(open as u8 as f32);
+                    let ([menu, path, find, side, min, close], grip) = see(&s, w);
+                    let right = if layout.starts_with(':') { min[0] } else { w };
+                    assert!(menu[0] >= 8.0 && (find[2], side[2], min[2], close[2]) == (28.0, 34.0, 32.0, 32.0) && find[0] + 28.0 < side[0] && side[0] + 34.0 <= right - 8.0, "{layout} {w} {open}: {find:?} {side:?} {min:?}");
+                    if !open { assert!(path[2] > 60.0, "{path:?}"); assert_eq!(grip[..5], [Free, Free, No, No, No]); }
+                }
+            }
+        }
     }
 
     #[test]

@@ -7,10 +7,11 @@ use std::time::{Duration, Instant};
 
 use bowu_core::actions;
 use qingqi::apps;
+use qingqi::bar::Control;
 use bowu_core::list::SortBy;
 use bowu_core::ops::Conflict;
 use bowu_core::places::{self, Place, Target};
-use qingqi::el::{El, el};
+use qingqi::el::{El, Grip, el};
 use qingqi::edit::TextEdit;
 use qingqi::font::Fonts;
 use qingqi::keys::Key;
@@ -29,7 +30,7 @@ use crate::view::{self, Grid};
 #[derive(Clone)]
 pub enum Act {
     /** Swallows the press. */ Nothing,
-    MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(Place), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
+    /** One of the window's own buttons. */ Window(Control), MainMenu, Back, Forward, Up, Home, Find, Side, Place(Place), Eject(Place), Tab(usize), CloseTab(usize), Jobs, CancelJob(u64),
     /** The folder's own ground beside its files. */ Around, Area, File(usize), /** In the folder above, and in the one at the right. */ Above(usize), Under(usize), Bar(Strip), Sort(SortBy), Item(bool, usize),
     OpenUrl(&'static str),
     Ok, Cancel, Pick(Conflict), Format(usize), Action(Option<usize>), MoveAction(usize, usize), RemoveAction(usize), Type(usize), App(usize), Default, Mode(u32, usize), Exec, Field(Field),
@@ -66,7 +67,7 @@ struct Presses { on: Option<(Front, PathBuf)>, /** The second press in a row, on
 impl Presses { fn then(self, front: Front, on: PathBuf, clicks: u32) -> Self { let on = Some((front, on)); Presses { twice: clicks == 2 && self.on == on, on } } }
 
 pub struct Ui {
-    pub fades: Fades,
+    pub fades: Fades, /** The window's own buttons, where we have to draw them. */ pub frame: Option<qingqi::bar::Bar>,
     pub tree: El<Act>, /** The open menus, each on the one before, with their popup's number and where it is. */ pub menus: Vec<(u64, [f32; 4], El<Act>)>, /** The keys have moved the light in a menu, and the pointer hasn't since it was there. */ keyed: Option<(f32, f32)>, pointer: (f32, f32), pub hot: String, held: Held, presses: Presses, /** The key that's held down has opened or closed something, and does no more until it's pressed again. */ spent: bool, at: Option<(f32, f32)>, /** Where the left button went down. */ pressed: (f32, f32), /** How far places are from where they belong, and how fast they get there. */ pub slides: HashMap<places::Id, (f32, f32)>, slid: Option<Instant>,
     /// How far the files are scrolled, in points, and where the wheel wants them.
     pub scroll: f32, target: Option<f32>, speed: f32, moved: Option<Instant>, tick: Option<Instant>,
@@ -101,7 +102,7 @@ pub struct Ui {
 }
 /// How long the search takes to come and to go.
 const FIND: f32 = 0.18;
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, asked: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), frame: None, tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, asked: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -205,6 +206,7 @@ impl App {
         match a {
             Act::Shut => self.large = None, Act::Pause => self.pause(), Act::Sound => self.sound(), Act::Look | Act::Seek | Act::Volume => {}
             Act::Nothing | Act::Around | Act::Area | Act::Side | Act::File(_) | Act::Bar(_) | Act::Field(_) => {}
+            Act::Window(c) => w.control(c),
             Act::MainMenu => { let v = menu::main(self); self.menu_by("menu", Side::Below, v); }
             Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(qingqi::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
@@ -323,6 +325,9 @@ impl App {
         if free && b == Button::Forward { return self.forward(); }
         // Beside an open menu. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
+        // Where there's nothing on the toolbar it moves the window.
+        let on = if self.ui.menu_at(x, y).is_some() { Grip::No } else { self.ui.tree.grip_at(x, y) };
+        if w.grip(on, b, x, y, clicks) { return; }
         let Some((key, name, a)) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.label.clone(), e.action.clone().unwrap())) else { return };
         // The files have changed since the last frame, and this row may be another one's by now.
         if matches!(a, Act::File(_)) && self.ui.drawn != self.arranged { return w.redraw(); }
@@ -590,7 +595,7 @@ impl App {
 
     /// The search comes and goes. That of another tab is there at once. True as long as it moves.
     fn unfold(&mut self, wide: f32) -> bool {
-        let (id, on) = (self.tab().id, view::shows_search(self, wide));
+        let (id, on) = (self.tab().id, view::shows_search(self, view::room(self, wide)));
         if on && let Some(e) = self.tab().search.as_ref().map(TextEdit::still) { self.ui.said = e; }
         let to = on as u8 as f32;
         if std::mem::replace(&mut self.ui.find_of, id) == id { self.ui.find.go(to); } else { self.ui.find.put(to); }
@@ -668,6 +673,7 @@ fn reach(e: &El<Act>, key: &str) -> Option<f32> {
 fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
 
 impl Program for App {
+    fn bars(&self) -> bool { true }
     fn event(&mut self, e: Event, w: &mut Window) {
         if !matches!(e, Event::Motion(..) | Event::Scroll { .. } | Event::DragOver(..)) { self.ui.status = None; }
         match e {
@@ -719,6 +725,7 @@ impl Program for App {
 
     fn draw(&mut self, p: &mut Painter, w: &mut Window, size: (f32, f32), k: f32) {
         self.scale.set(k);
+        self.ui.frame = w.bar();
         self.frame += 1;
         self.held = w.is_held();
         if self.ui.family != self.theme.font { if !self.ui.family.is_empty() { p.fonts = Fonts::new(&self.theme.font); p.forget(); } self.ui.family = self.theme.font.clone(); }
