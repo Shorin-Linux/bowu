@@ -746,7 +746,12 @@ fn dialog(s: &App, l: &Look, p: &mut Painter, d: &Dialog, room: f32, high: f32) 
             }));
             (count!(paths.len(), "Rename {} item{}", "Rename {} items{}", "重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, tr("Find (empty for the whole name, extension kept)", "查找（留空为整个名称，扩展名不变）")), field(with, 1, tr("Replace with", "替换为")), para(tr("{n}: number\n{name}: original name, only if Find is empty", "{n}：序号\n{name}：原名称，仅查找留空时可用").into()), v], ok(tr("Rename", "重命名")))
         }
-        Dialog::Delete(v) => (match one(v) { Some(p) => trf!("Delete “{p}” permanently?", "永久删除“{p}”？"), None => trf!("Delete the {} selected items permanently?", "永久删除选中的 {} 项？", v.len()) }, elsewhere(v, red).into_iter().chain([para(tr("Deleted items can't be restored", "删除后无法恢复").into())]).collect(), vec![cancel(), danger(tr("Delete permanently", "永久删除"))]),
+        Dialog::Delete(v) => (match one(v) { Some(p) => trf!("Delete “{p}” permanently?", "永久删除“{p}”？"), None => trf!("Delete the {} selected items permanently?", "永久删除选中的 {} 项？", v.len()) }, {
+            let mut b = elsewhere(v, red);
+            // Where the list may not fit, what matters most stays in sight.
+            b.insert(if high < 480.0 { 0 } else { b.len() }, para(tr("Deleted items can't be restored", "删除后无法恢复").into()));
+            b
+        }, vec![cancel(), danger(tr("Delete permanently", "永久删除"))]),
         Dialog::Trash(v) => (match one(v) { Some(p) => trf!("Move “{p}” to Trash?", "把“{p}”移到回收站？"), None => trf!("Move the {} selected items to Trash?", "把选中的 {} 项移到回收站？", v.len()) }, elsewhere(v, l.text), ok(tr("Move to Trash", "移到回收站"))),
         Dialog::Quit => {
             let mut v: Vec<El> = s.at_work().take(5).map(|j| row().w_full().gap(12.0).child(text(named(j), l.size, a(l.text, 0.8)).grow(1.0).cut(Cut::Middle)).child(text(says(j, 2), l.size, a(l.text, 0.8)))).collect();
@@ -792,7 +797,7 @@ fn dialog(s: &App, l: &Look, p: &mut Painter, d: &Dialog, room: f32, high: f32) 
             if !error.is_empty() { v.push(text(*error, l.size, red)); }
             (if at.is_some() { tr("Edit action", "编辑动作") } else { tr("Add action", "添加动作") }.into(), v, ok(tr("Save", "保存")))
         }
-        Dialog::EmptyTrash => (tr("Empty Trash?", "清空回收站？").into(), vec![para(if s.tab().loc == Loc::Trash { count!(s.trash_count(), "{} item, it can't be restored", "{} items, they can't be restored", "{} 项，删除后无法恢复", s.trash_count()) } else { tr("Deleted items can't be restored", "删除后无法恢复").into() })], vec![cancel(), danger(tr("Empty", "清空"))]),
+        Dialog::EmptyTrash => (tr("Empty Trash?", "清空回收站？").into(), vec![para(if s.tab().loc == Loc::Trash { count!(s.trash_count(), "{} item. Deleted items can't be restored", "{} items. Deleted items can't be restored", "{} 项，删除后无法恢复", s.trash_count()) } else { tr("Deleted items can't be restored", "删除后无法恢复").into() })], vec![cancel(), danger(tr("Empty", "清空"))]),
         Dialog::Conflict { sources, dir, names, .. } => {
             // Named only when it isn't the one on screen.
             let away = (s.dir().as_ref() != Some(dir)).then(|| Loc::Dir(dir.clone()).title());

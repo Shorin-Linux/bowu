@@ -1028,11 +1028,11 @@ impl App {
         let (device, mounts) = match (drive.clone().filter(|_| out), &p.eject, &p.target) { (Some(d), ..) => (d.device, d.mounts), (None, Some(d), Target::Dir(m)) if !out => (d.clone(), vec![m.clone()]), _ => return };
         // Pressed twice, or it's a part of what's going already.
         if self.leaving.iter().any(|l| l.0 == device || l.1.iter().any(|m| mounts.contains(m))) { return; }
-        let fail = if out { tr("Couldn't remove", "移除失败") } else { tr("Couldn't unmount", "卸载失败") };
+        let fail = if out { tr("Couldn't eject", "移除失败") } else { tr("Couldn't unmount", "卸载失败") };
         if self.jobs.iter().flat_map(|j| &j.on).any(|p| mounts.iter().any(|m| p.starts_with(m) || m.starts_with(p))) { return self.fail(fail, trf!("“{}” is in use", "“{}”正在使用", p.label)); }
         self.leave_drive(&mounts);
         self.leaving.push((device.clone(), mounts));
-        let (id, progress) = self.job(if out { tr("Removing", "正在移除") } else { tr("Unmounting", "正在卸载") });
+        let (id, progress) = self.job(if out { tr("Ejecting", "正在移除") } else { tr("Unmounting", "正在卸载") });
         let job = self.jobs.last_mut().unwrap();
         (job.what, job.stops) = (p.label.clone(), !device.contains("://"));
         let (label, going) = (p.label.clone(), drives::Going::new());

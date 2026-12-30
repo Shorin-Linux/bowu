@@ -78,7 +78,7 @@ pub struct Ui {
     pub scrolls: HashMap<String, f32>,
     pub grid: Grid, /** What the grid was worked out for. */ pub grid_of: (u64, u64, [u32; 3], usize, View),
     /// The arrangement the rows on screen are from.
-    /** Which field had the keys in the last frame. */ keys_in: Option<Field>, drawn: u64,
+    /** Which field had the keys in the last frame. */ keys_in: Option<Field>, /** Which dialog the last frame had. */ asked: Option<std::mem::Discriminant<crate::state::Dialog>>, drawn: u64,
     /// The folders beside the files in the last frame.
     beside: [Option<PathBuf>; 2],
     pub area: [f32; 4],
@@ -101,7 +101,7 @@ pub struct Ui {
 }
 /// How long the search takes to come and to go.
 const FIND: f32 = 0.18;
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, asked: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -728,6 +728,9 @@ impl Program for App {
         let (pw, ph) = (size.0 / k, size.1 / k);
         self.bare.get_mut().clear();
         if self.unfold(pw) { w.redraw(); }
+        // One dialog right after another starts at its top.
+        let asked = self.dialog.as_ref().map(std::mem::discriminant);
+        if std::mem::replace(&mut self.ui.asked, asked) != asked { self.ui.scrolls.remove(view::BODY); }
         let mut tree = view::view(self, p, pw, ph);
         // The icons of what just opened would otherwise pop up in it a moment later.
         let f = &self.ui.fades;

@@ -358,7 +358,7 @@ fn aside(from: &Path, target: &Path, d: &Disk) -> io::Result<Option<TrashItem>> 
     if from.canonicalize()?.starts_with(target.canonicalize().unwrap_or_else(|_| target.to_owned())) {
         return Err(io::Error::other(tr("The folder to replace contains the files being copied or moved", "要替换的文件夹里包含正在操作的文件")));
     }
-    crate::trash::delete(target, d.progress()).map(Some).map_err(|e| io::Error::other(trf!("The old file couldn't be moved to Trash, nothing was replaced: {e}", "旧文件无法移到回收站，未替换：{e}")))
+    crate::trash::delete(target, d.progress()).map(Some).map_err(|e| io::Error::other(trf!("The old file couldn't be moved to Trash, so it wasn't replaced: {e}", "旧文件无法移到回收站，未替换：{e}")))
 }
 
 /// Brings one thing. If it was copied, there's a list of what was, and nothing says yet that it's on the disk.
