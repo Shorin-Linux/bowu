@@ -3,12 +3,12 @@
 use std::path::PathBuf;
 
 use bowu_core::actions::{self, Tool};
-use bowu_core::apps::{self, App as Program};
+use qingqi::apps::{self, App as Program};
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::ops::Kind;
 use bowu_core::places::{self, Place, Target};
 use bowu_core::{archive, custom};
-use bowu_ui::{edit::TextEdit, window::{Side, Window as Tx}};
+use qingqi::{edit::TextEdit, window::{Side, Window as Tx}};
 
 use crate::columns;
 use crate::prefs::View;
@@ -295,7 +295,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Custom(a) => {
             let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
-            let dir = s.place_for().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(bowu_core::home);
+            let dir = s.place_for().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(qingqi::home);
             let r = a.run(&v, &dir);
             s.report(r);
         }

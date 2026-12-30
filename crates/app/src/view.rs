@@ -8,12 +8,12 @@ use bowu_core::list::{Entry, SortBy};
 use bowu_core::mime::describe;
 use bowu_core::ops::Conflict;
 use bowu_core::places::{Place, Target};
-use bowu_core::theme::Rgba;
+use qingqi::theme::Rgba;
 use bowu_core::{archive, custom};
-use bowu_ui::edit::TextEdit;
-use bowu_ui::el::{Color, Cut, col, el, field, fit, picture, row, text};
-use bowu_ui::font::Style;
-use bowu_ui::paint::{Painter, Pixels};
+use qingqi::edit::TextEdit;
+use qingqi::el::{Color, Cut, col, el, field, fit, picture, row, text};
+use qingqi::font::Style;
+use qingqi::paint::{Painter, Pixels};
 
 use crate::columns;
 use crate::input::{Act, Field, Sort, Strip};
@@ -24,7 +24,7 @@ use crate::choose::Choose;
 use crate::request::{Filter, Rule};
 use crate::state::{App, Dialog, Job, Loc, REPO, Turn, answers};
 
-pub type El = bowu_ui::el::El<Act>;
+pub type El = qingqi::el::El<Act>;
 
 const SIDE: f32 = 188.0;
 pub const PAD: f32 = 8.0;
@@ -203,13 +203,13 @@ fn status_text(s: &App) -> String {
     if let Some(n) = s.said() { p.push(n.to_owned()); }
     if let [e] = &sel[..] {
         p.push(format!("“{}”", e.name));
-        if !e.is_dir { p.push(bowu_core::human_size(size)); }
-        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", bowu_core::human_size(b)))); }
+        if !e.is_dir { p.push(qingqi::human_size(size)); }
+        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", qingqi::human_size(b)))); }
         p.push(describe(e.mime).into());
     } else if sel.is_empty() { p.extend(counts(s)); } else {
         p.push(format!("已选 {} 项", sel.len()));
-        if !dirs { p.push(bowu_core::human_size(size)); }
-        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| bowu_core::human_size(b + size))); }
+        if !dirs { p.push(qingqi::human_size(size)); }
+        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| qingqi::human_size(b + size))); }
     }
     p.join("  |  ")
 }
@@ -219,7 +219,7 @@ pub fn counts(s: &App) -> Vec<String> {
     if t.shown.is_empty() { return if t.loading { vec!["正在读取…".into()] } else { vec![] }; }
     let dirs = s.shown().filter(|e| e.is_dir).count();
     let files = t.shown.len() - dirs;
-    [(dirs, format!("{dirs} 个文件夹")), (files, format!("{files} 个文件：{}", bowu_core::human_size(s.shown().filter(|e| !e.is_dir).map(|e| e.size).sum())))].into_iter().filter(|c| c.0 > 0).map(|c| c.1).collect()
+    [(dirs, format!("{dirs} 个文件夹")), (files, format!("{files} 个文件：{}", qingqi::human_size(s.shown().filter(|e| !e.is_dir).map(|e| e.size).sum())))].into_iter().filter(|c| c.0 > 0).map(|c| c.1).collect()
 }
 
 // Choosing for another program
@@ -264,7 +264,7 @@ fn picked_text(s: &App, c: &Choose) -> String {
     if c.saves() { return String::new(); }
     if let Some(n) = news(s) { return n; }
     let t = s.tab();
-    let one = |e: &Entry| if e.is_dir { e.name.clone() } else { format!("{}  |  {}", e.name, bowu_core::human_size(e.size)) };
+    let one = |e: &Entry| if e.is_dir { e.name.clone() } else { format!("{}  |  {}", e.name, qingqi::human_size(e.size)) };
     if t.visual.is_some() { return format!("可视  |  已选 {} 项", t.selected.len()); }
     // The cursor may do as the choice there, and then it's named.
     if s.columns() && t.selected.is_empty() && let [e] = &s.chosen()[..] { return one(e); }
@@ -351,7 +351,7 @@ fn says(j: &Job, less: usize) -> String {
     v.join("  |  ")
 }
 fn speed(n: u64) -> String {
-    let s = bowu_core::human_size(n);
+    let s = qingqi::human_size(n);
     // Two digits are enough to follow.
     match s.split_once('.') { Some((a, b)) if a.len() > 1 => format!("{a}{}/s", &b[1..]), _ => format!("{s}/s") }
 }
@@ -471,7 +471,7 @@ fn many_text(s: &App) -> String {
     for e in s.shown().filter(|e| t.selected.contains(&e.path)) { if e.is_dir { dirs = true; far |= bowu_core::remote::is_remote(&e.path); } else { size += e.size; } }
     // Counting over the network would take ages.
     if far { return String::new(); }
-    match if dirs { s.folder_size() } else { Some((0, 0)) } { Some((b, _)) => format!("共 {}", bowu_core::human_size(b + size)), None => "正在计算大小…".into() }
+    match if dirs { s.folder_size() } else { Some((0, 0)) } { Some((b, _)) => format!("共 {}", qingqi::human_size(b + size)), None => "正在计算大小…".into() }
 }
 
 fn pane(s: &App, l: &Look) -> Option<El> {
@@ -604,7 +604,7 @@ fn header(s: &App, l: &Look) -> El {
     r
 }
 
-pub fn when(e: &Entry) -> String { e.modified.map(|t| bowu_core::local(t, " ", false)).unwrap_or_default() }
+pub fn when(e: &Entry) -> String { e.modified.map(|t| qingqi::local(t, " ", false)).unwrap_or_default() }
 
 fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let on = s.tab().selected.contains(&f.path) || s.drop_on.as_ref() == Some(&f.path);
@@ -615,7 +615,7 @@ fn list_row(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let mut e = row().key(format!("file-{i}")).label(f.name.clone()).h(LIST_ROW).pl(10.0).pr(8.0).center_y().fill(if on { l.selected } else { NONE }).on_press(Act::File(i))
         .child(row_picture(s, f, Turn::Now))
         .child(row().grow(1.0).px(8.0).child(text(name, l.size, if s.usable(f) { l.text } else { l.dim }).grow(1.0).cut(Cut::Middle)))
-        .child(small(if f.is_dir { String::new() } else { bowu_core::human_size(f.size) }, 100.0));
+        .child(small(if f.is_dir { String::new() } else { qingqi::human_size(f.size) }, 100.0));
     if kind { e = e.child(small(describe(f.mime).into(), 170.0)); }
     if time { e = e.child(small(when(f), 150.0)); }
     if on { e } else { e.hover(l.hover) }
@@ -791,14 +791,14 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         }
         Dialog::Properties { entries, size, free, of, trash, .. } => {
             let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
-            let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", bowu_core::human_size(b)) } else { format!("{}（{b} 字节）", bowu_core::human_size(b)) });
+            let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", qingqi::human_size(b)) } else { format!("{}（{b} 字节）", qingqi::human_size(b)) });
             let mut v = vec![];
             if let [e] = &entries[..] {
                 v.push(row().w_full().center_x().child(file_picture(s, e, 64.0, false, Turn::Now)));
                 v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
                 if e.is_link { v.push(line("链接到", of.1.clone())); }
                 v.push(line("大小", total));
-                if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(bowu_core::human_size).collect::<Vec<_>>().join(" / ")))); }
+                if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(qingqi::human_size).collect::<Vec<_>>().join(" / ")))); }
                 v.extend([line("修改时间", when(e)), line("所有者", of.0.clone()), line("权限", mode(e.mode))]);
                 if !trash {
                     v.push(el().h(1.0).w_full().fill(l.rule(0.6)));
@@ -935,7 +935,7 @@ mod tests {
     fn the_keys_go_round_in_a_menu() {
         let item = |on| Item::Do { label: String::new(), icon: String::new(), hint: "", cmd: menu::Cmd::Rename, on };
         let sub = Item::Sub { label: String::new(), icon: String::new(), items: vec![item(false), item(true)] };
-        let mut m = Menu::new([0.0; 4], bowu_ui::window::Side::Below, vec![item(false), item(true), Item::Line, item(false), sub]);
+        let mut m = Menu::new([0.0; 4], qingqi::window::Side::Below, vec![item(false), item(true), Item::Line, item(false), sub]);
         assert_eq!([(None, 1), (Some(1), 1), (Some(4), 1), (Some(1), -1), (None, -1)].map(|(from, by)| m.next(true, from, by)), [Some(1), Some(4), Some(1), Some(4), Some(4)]);
         assert_eq!(m.next(false, None, 1), None);
         // A greyed out one does nothing, whatever pressed it.
@@ -980,7 +980,7 @@ mod tests {
             let mut at = |n: &str| { s.go(Loc::Dir(d.join(n))); crate::state::tests::wait(&mut s); says(&s) };
             std::fs::create_dir(d.join("empty")).unwrap();
             assert_eq!(at("empty"), "");
-            let size = bowu_core::human_size(["a", "b"].map(|n| d.join("full").join(n).metadata().unwrap().len()).iter().sum());
+            let size = qingqi::human_size(["a", "b"].map(|n| d.join("full").join(n).metadata().unwrap().len()).iter().sum());
             assert_eq!(at("full"), format!("1 个文件夹  |  2 个文件：{size}{}", if view == View::Columns { "  |  1/3" } else { "" }));
         }
     }

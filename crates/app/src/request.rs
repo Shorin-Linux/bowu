@@ -35,7 +35,7 @@ struct Out(String);
 impl Out {
     fn line(&mut self, word: &str, fields: &[&[u8]]) {
         self.0.push_str(word);
-        for f in fields { self.0.push(' '); self.0.push_str(&bowu_core::escape(f)); }
+        for f in fields { self.0.push(' '); self.0.push_str(&qingqi::escape(f)); }
         self.0.push('\n');
     }
 }

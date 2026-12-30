@@ -12,11 +12,12 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bowu_core::list::{self, Entry};
 use bowu_core::peek::Folder;
-use bowu_core::{human_size, remote::is_remote};
-use bowu_ui::edit::TextEdit;
-use bowu_ui::el::{col, el, row, text};
-use bowu_ui::keys::Key;
-use bowu_ui::window::Window;
+use bowu_core::remote::is_remote;
+use qingqi::human_size;
+use qingqi::edit::TextEdit;
+use qingqi::el::{col, el, row, text};
+use qingqi::keys::Key;
+use qingqi::window::Window;
 
 use crate::input::{Act, Strip};
 use crate::menu::{Cmd, run};

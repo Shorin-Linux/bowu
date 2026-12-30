@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bowu_core::peek;
-use bowu_ui::paint::{Apart, Bytes, Pixels};
+use qingqi::paint::{Apart, Bytes, Pixels};
 
 use crate::pictures::{Drawn, Timed, answer, cut, hex, reply};
 use crate::player::{self, SAID, SLOT, SLOTS};

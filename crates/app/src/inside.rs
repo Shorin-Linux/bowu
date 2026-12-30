@@ -17,11 +17,11 @@ use bowu_core::archive::{self, ABOUT, Found, Package};
 use bowu_core::front::{self, Front};
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::peek::Folder;
-use bowu_core::process;
+use qingqi::process;
 
 use crate::pictures::{Drawn, Lib, P, Timed, call, confine, give, reply};
 use crate::preview::MOST;
-use crate::shut::{Needs, shut_in};
+use qingqi::shut::{Needs, shut_in};
 
 /// As long as it may read. Some have to be unpacked from end to end to find out.
 pub const LIMIT: Duration = Duration::from_millis(1500);
@@ -357,7 +357,7 @@ mod tests {
 
     #[test]
     fn packages_show_what_they_install() {
-        if Lib::open(c"libarchive.so.13").is_none() || bowu_core::find_program("bsdtar").is_none() { return; }
+        if Lib::open(c"libarchive.so.13").is_none() || qingqi::find_program("bsdtar").is_none() { return; }
         let d = std::env::temp_dir().join(format!("bowu-packages-{}", std::process::id()));
         for n in ["usr/bin", "etc", "empty"] { std::fs::create_dir_all(d.join(n)).unwrap(); }
         for (n, b) in [("usr/bin/a", "hello"), ("usr/.PKGINFO", "mine"), ("etc/名字", "x"), (".PKGINFO", "pkgname = a"), (".MTREE", "?"), (".INSTALL", "post_install() { :; }")] { std::fs::write(d.join(n), b).unwrap(); }

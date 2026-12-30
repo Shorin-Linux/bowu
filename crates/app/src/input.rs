@@ -6,16 +6,16 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use bowu_core::actions;
-use bowu_core::apps;
+use qingqi::apps;
 use bowu_core::list::SortBy;
 use bowu_core::ops::Conflict;
 use bowu_core::places::{self, Place, Target};
-use bowu_ui::el::{El, el};
-use bowu_ui::edit::TextEdit;
-use bowu_ui::font::Fonts;
-use bowu_ui::keys::Key;
-use bowu_ui::paint::Painter;
-use bowu_ui::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
+use qingqi::el::{El, el};
+use qingqi::edit::TextEdit;
+use qingqi::font::Fonts;
+use qingqi::keys::Key;
+use qingqi::paint::Painter;
+use qingqi::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
 
 use crate::fade::{Bar, Fade};
 use crate::keys;
@@ -201,7 +201,7 @@ impl App {
             Act::Shut => self.large = None, Act::Pause => self.pause(), Act::Sound => self.sound(), Act::Look | Act::Seek | Act::Volume => {}
             Act::Nothing | Act::Around | Act::Area | Act::Side | Act::File(_) | Act::Bar(_) | Act::Field(_) => {}
             Act::MainMenu => { let v = menu::main(self); self.menu_by("menu", Side::Below, v); }
-            Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(bowu_core::home())),
+            Act::Back => self.back(), Act::Forward => self.forward(), Act::Up => self.up(), Act::Home => self.go(Loc::Dir(qingqi::home())),
             Act::Find => if self.tab().search.is_some() { keys::stop_search(self) } else { self.focus(None); keys::start_search(self) },
             Act::Place(p) => self.open_place(&p.target, Goes::Here),
             Act::Eject(p) => self.eject(&p, false),
@@ -442,7 +442,7 @@ impl App {
                 if !self.tab().loc.real() || self.choose.is_some() { return; }
                 if !self.tab().selected.contains(&p) { self.click(&p, false, false); }
                 let mut v = self.chosen_paths();
-                let uris: String = v.iter().map(|p| bowu_core::to_uri(p) + "\r\n").collect();
+                let uris: String = v.iter().map(|p| qingqi::to_uri(p) + "\r\n").collect();
                 let text = v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
                 // The one under the pointer is on top.
                 if let Some(n) = v.iter().position(|q| *q == p) { v.swap(0, n); }
@@ -674,7 +674,7 @@ impl Program for App {
             Event::Data(id, d) => if let Some(t) = self.pasted(id, d) && let Some(f) = self.focused() { if let Some(e) = self.edit(f) { e.insert(t.trim_end_matches('\n')); } self.typed_in(f); },
             Event::DragLeave => self.drop_on = None,
             Event::Dropped { uris, .. } => {
-                let v: Vec<PathBuf> = uris.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect();
+                let v: Vec<PathBuf> = uris.lines().filter_map(|l| qingqi::from_uri(l.trim())).collect();
                 // It goes to what was lit last.
                 if let Some(d) = self.drop_on.take() && !v.is_empty() && !v.contains(&d) { self.dropped(&v, d, w); }
             }
@@ -778,7 +778,7 @@ impl Program for App {
         r
     }
 
-    fn idle(&mut self) { self.previews.rest(self.large.is_some()); if self.menu.is_none() { self.trim_pictures(0); } bowu_core::memory::release(); }
+    fn idle(&mut self) { self.previews.rest(self.large.is_some()); if self.menu.is_none() { self.trim_pictures(0); } qingqi::memory::release(); }
 }
 
 #[cfg(test)]

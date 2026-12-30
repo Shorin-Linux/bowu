@@ -17,11 +17,10 @@ use rustix::io::Errno;
 
 use crate::disk::{Disk, Made};
 
+/// How far a transfer is. What every job has comes first.
 #[derive(Default)]
 pub struct Progress {
-    pub done: AtomicU64,
-    pub total: AtomicU64,
-    pub cancel: AtomicBool,
+    job: crate::process::Progress,
     /// It's too late to cancel.
     pub settled: AtomicBool,
     /// `total` is for several transfers.
@@ -32,6 +31,7 @@ pub struct Progress {
     /// Nothing tells how much is really written.
     pub blind: AtomicBool,
 }
+impl std::ops::Deref for Progress { type Target = crate::process::Progress; fn deref(&self) -> &Self::Target { &self.job } }
 
 impl Progress {
     pub(crate) fn check(&self) -> io::Result<()> {
@@ -731,7 +731,7 @@ mod tests {
         let p = Progress::default();
         let rep = transfer(Kind::Move, &[d.clone()], &b.path().join("in"), Conflict::KeepBoth, &p);
         assert_eq!((rep.errors.len(), rep.made.len(), d.exists(), names(&b.path().join("in/d")).len()), (0, 1, false, 150));
-        assert_eq!((p.done.into_inner(), p.total.into_inner()), (150 * 30000, 150 * 30000));
+        assert_eq!((p.done.load(Relaxed), p.total.load(Relaxed)), (150 * 30000, 150 * 30000));
     }
 
     #[test]

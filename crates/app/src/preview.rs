@@ -16,16 +16,17 @@ use bowu_core::mime::{describe, is_a};
 use bowu_core::office::{End, kind as office_kind};
 use bowu_core::peek::{self, Folder, Pack, Text};
 use bowu_core::archive::{self, UNSIZED};
-use bowu_core::{human_size, remote::is_remote, thumbs};
-use bowu_ui::el::{Cut, col, el, picture, row, text};
-use bowu_ui::font::Style;
-use bowu_ui::paint::{Painter, Pixels};
+use bowu_core::{remote::is_remote, thumbs};
+use qingqi::human_size;
+use qingqi::el::{Cut, col, el, picture, row, text};
+use qingqi::font::Style;
+use qingqi::paint::{Painter, Pixels};
 
 use crate::columns;
 use crate::input::Act;
 use crate::kept::{For, Stamp};
 use crate::inside::{self, Seen};
-use crate::pictures::{Got, Pictures, Want};
+use crate::pictures::{self, Got, Pictures, Want};
 use crate::live::{self, Sort};
 use crate::office;
 use crate::state::{App, Loc, Msg, Turn, Watcher};
@@ -96,7 +97,7 @@ impl Preview {
 #[derive(Clone)]
 struct Eyes(Arc<Mutex<(Pictures, Receiver<Got>)>>);
 impl Eyes {
-    fn new() -> Self { Self::with(|done| Pictures::new(done)) }
+    fn new() -> Self { Self::with(|done| pictures::new(done)) }
     fn with(make: impl FnOnce(Box<dyn Fn(Got) + Send>) -> Pictures) -> Self { let (tx, rx) = channel(); Eyes(Arc::new(Mutex::new((make(Box::new(move |g| { tx.send(g).ok(); })), rx)))) }
     /// None if it can't be read, or nobody wants it any more.
     fn see(&self, file: &Path, room: [u32; 2], stop: &Arc<AtomicBool>) -> Option<Got> {
@@ -302,7 +303,7 @@ impl Preview {
         let st = |size: f32, mono| Style { size: (size * k * 64.0) as i32, bold: !mono, mono };
         if s.of != of {
             s.of = of;
-            let lines = bowu_ui::el::fit(p, &s.entry.name, st(l.size, false), (w - EDGE * 2.0) * k, Cut::Wrap(3)).len();
+            let lines = qingqi::el::fit(p, &s.entry.name, st(l.size, false), (w - EDGE * 2.0) * k, Cut::Wrap(3)).len();
             s.foot = 1.0 + 10.0 + lines as f32 * name_line(&l) + 6.0 + facts(s).len() as f32 * fact_line(&l) + 10.0;
         }
         if let Content::Text { text, rows, of: had, line } = &mut s.content && *had != of {
@@ -487,7 +488,7 @@ mod tests {
         // Answers "quick" with one pixel, and never answers anything else.
         let helper = || { let mut c = std::process::Command::new("sh"); c.args(["-c", r#"while read -r a b c hex; do case $hex in 717569636b) printf '\1\0\0\0\1\0\0\0\4\0\0\0\0\0\0\0\0\0\0\0abcd';; *) exec sleep 100;; esac; done"#]); c };
         let (limit, flag) = (Duration::from_millis(900), Arc::<AtomicBool>::default);
-        let eyes = Eyes::with(|done| Pictures::with(helper, limit, done));
+        let eyes = Eyes::with(|done| Pictures::with(helper, move |_| limit, done));
         let see = |file: &str, stop: &Arc<AtomicBool>| { let t = Instant::now(); (eyes.see(Path::new(file), [1, 1], stop).map(|g| g.data), t.elapsed()) };
         assert_eq!(see("quick", &flag()).0.unwrap(), b"abcd");
         // Too slow, though still wanted.

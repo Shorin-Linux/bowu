@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use bowu_core::list::Entry;
 use bowu_core::ops;
-use bowu_ui::edit::TextEdit;
-use bowu_ui::window::Side;
+use qingqi::edit::TextEdit;
+use qingqi::window::Side;
 
 use crate::menu::{Cmd, Item, Menu};
 use crate::request::{Answer, Kind, Request};
@@ -143,7 +143,7 @@ impl App {
 
     fn save_as(&mut self, name: &str) {
         let Some(dir) = self.dir() else { return };
-        let to = match name.strip_prefix('~') { Some(r) if r.is_empty() || r.starts_with('/') => bowu_core::home().join(r.trim_start_matches('/')), _ => dir.join(name) };
+        let to = match name.strip_prefix('~') { Some(r) if r.is_empty() || r.starts_with('/') => qingqi::home().join(r.trim_start_matches('/')), _ => dir.join(name) };
         // A folder's name leads into it.
         if to.is_dir() { return self.go(Loc::Dir(to)); }
         let (Some(d), Some(_), false) = (to.parent().map(Path::to_owned), to.file_name(), name.ends_with('/')) else { return };
@@ -156,8 +156,8 @@ impl App {
     pub fn settle(&mut self, files: Vec<PathBuf>, at: &Path) {
         if files.is_empty() { return; }
         let Some(c) = &mut self.choose else { return };
-        c.answer = Some(Answer::Chosen { uris: files.iter().map(|p| bowu_core::to_uri(p)).collect(), filter: c.request.filter, choices: c.request.choices.iter().map(|c| (c.id.clone(), c.value.clone())).collect() });
-        let at = bowu_core::to_uri(at);
+        c.answer = Some(Answer::Chosen { uris: files.iter().map(|p| qingqi::to_uri(p)).collect(), filter: c.request.filter, choices: c.request.choices.iter().map(|c| (c.id.clone(), c.value.clone())).collect() });
+        let at = qingqi::to_uri(at);
         if self.prefs.folder != at { self.prefs.folder = at; self.prefs.save(); }
     }
     pub fn leave(&mut self) { if let Some(c) = &mut self.choose { c.answer = Some(Answer::Cancelled); } }

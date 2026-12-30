@@ -1,10 +1,15 @@
 [workspace]
 resolver = "3"
-members = ["crates/core", "crates/ui", "crates/app"]
+members = ["crates/core", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+
+# The toolkit. Both lines name the same place and commit.
+[workspace.dependencies]
+qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "fe9d61e2478fdc64972be91bf51054afcbf44315" }
+qingqi-core = { git = "https://github.com/Shorin-Linux/qingqi", rev = "fe9d61e2478fdc64972be91bf51054afcbf44315" }
 
 [profile.release]
 opt-level = "z"
@@ -14,5 +19,5 @@ strip = "symbols"
 panic = "abort"
 
 # Drawing without the GPU goes over every pixel, where size costs several times the work.
-[profile.release.package.bowu-ui]
+[profile.release.package.qingqi]
 opt-level = 3

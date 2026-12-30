@@ -1,4 +1,3 @@
-mod bus;
 mod choose;
 mod cli;
 mod columns;
@@ -17,13 +16,13 @@ mod prefs;
 mod preview;
 mod quick;
 mod request;
-mod shut;
 mod state;
 mod view;
 
-use bowu_ui::fade;
+use qingqi::fade;
 
 fn main() {
+    qingqi::set_name("bowu");
     let mut request = None;
     match std::env::args_os().nth(1).as_deref().and_then(|a| a.to_str()) {
         Some("--pictures") => return pictures::serve(),
@@ -40,15 +39,15 @@ fn main() {
     // SAFETY: only sets numbers, before there are other threads.
     unsafe { libc::mallopt(libc::M_MMAP_THRESHOLD, 1 << 20); libc::mallopt(libc::M_TRIM_THRESHOLD, 2 << 20); }
     let places = if request.is_some() { vec![] } else { match cli::run() { Ok(v) => v, Err(code) => std::process::exit(code) } };
-    let theme = bowu_core::theme::load();
-    bowu_ui::design::set_motion(bowu_core::theme::motion());
+    let theme = qingqi::theme::load();
+    qingqi::design::set_motion(qingqi::theme::motion());
     config::load();
     let family = theme.font.clone();
     let choose = request.map(choose::Choose::new);
     // X11 windows can't be told apart from here.
     let parent = choose.as_ref().and_then(|c| c.request.parent.strip_prefix("wayland:")).filter(|p| !p.is_empty()).map(str::to_owned);
     let (id, title, size) = match &choose { Some(c) => ("bowu-chooser", c.title(), (980, 680)), None => ("bowu", "bowu".into(), (1000, 740)) };
-    let r = bowu_ui::window::run(id, &title, parent.as_deref(), size, (480, 320), &family, |w| { cli::listen(w.waker(), choose.is_some()); state::App::new(theme, w.waker(), choose, places) });
+    let r = qingqi::window::run(id, &title, parent.as_deref(), size, (480, 320), &family, |w| { cli::listen(w.waker(), choose.is_some()); state::App::new(theme, w.waker(), choose, places) });
     // The window may have gone without asking.
     state::end_jobs();
     bowu_core::drives::finish();

@@ -5,6 +5,6 @@ edition.workspace = true
 
 [dependencies]
 bowu-core = { path = "../core" }
-bowu-ui = { path = "../ui" }
 libc = "0.2"
 md5 = "0.8.1"
+qingqi.workspace = true

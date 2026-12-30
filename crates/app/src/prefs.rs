@@ -15,8 +15,8 @@ impl View {
 pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, /** How loud, from 1 to 100. */ pub volume: u8, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String, /** The corners of menus. */ pub menu_radius: f32 }
 
 impl Prefs {
-    fn file() -> std::path::PathBuf { bowu_core::config_dir().join("bowu/config") }
-    fn chooser_file() -> std::path::PathBuf { bowu_core::config_dir().join("bowu/chooser") }
+    fn file() -> std::path::PathBuf { qingqi::config_dir().join("bowu/config") }
+    fn chooser_file() -> std::path::PathBuf { qingqi::config_dir().join("bowu/chooser") }
 
     /// The chooser starts out like the window, but with icons.
     pub fn load_chooser() -> Self {
@@ -53,13 +53,13 @@ impl Prefs {
 
     pub fn load() -> Self {
         let mut p = Self::fresh();
-        let thunar = std::fs::read_to_string(bowu_core::config_dir().join("xfce4/xfconf/xfce-perchannel-xml/thunar.xml"));
+        let thunar = std::fs::read_to_string(qingqi::config_dir().join("xfce4/xfconf/xfce-perchannel-xml/thunar.xml"));
         let own = std::fs::read_to_string(Self::file());
         // Until something is hidden or shown here, the sidebar has what Thunar's has.
         if own.as_ref().is_ok_and(|s| s.lines().any(|l| l.starts_with("hide"))) {}
         else if let Some(a) = thunar.as_ref().ok().and_then(|s| s.split_once("\"hidden-bookmarks\"")?.1.split("</property>").next()) {
             p.hide = a.split("value=\"").skip(1).filter_map(|v| v.split('"').next()).map(str::to_owned).collect();
-        } else { p.hide = vec!["computer:///".into(), "recent:///".into(), bowu_core::to_uri(&bowu_core::home())]; }
+        } else { p.hide = vec!["computer:///".into(), "recent:///".into(), qingqi::to_uri(&qingqi::home())]; }
         if let Ok(s) = own {
             p.read(&s);
         } else if let Ok(s) = thunar {

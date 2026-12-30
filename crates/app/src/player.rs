@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use bowu_core::peek;
 
 use crate::pictures::{Drawn, Lib, P, bytes, call, confine, give, surface, unhex};
-use crate::shut::{Needs, shut_in};
+use qingqi::shut::{Needs, shut_in};
 
 /// The frames there's room for: one on screen, one that's next and one being drawn.
 pub const SLOTS: usize = 3;

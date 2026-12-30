@@ -1,4 +1,4 @@
-use bowu_ui::{edit::TextEdit, keys::Key, window::Window as Tx};
+use qingqi::{edit::TextEdit, keys::Key, window::Window as Tx};
 
 use crate::menu::{Cmd, run};
 use crate::prefs::View;
@@ -58,7 +58,7 @@ pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
         Key::Left if m.alt => s.back(),
         Key::Right if m.alt => s.forward(),
         Key::Up if m.alt => s.up(),
-        Key::Home if m.alt => s.go(Loc::Dir(bowu_core::home())),
+        Key::Home if m.alt => s.go(Loc::Dir(qingqi::home())),
         // It may be held since it closed a dialog.
         Key::Enter if tx.is_repeat() => {}
         Key::Enter if m.alt => run(s, Cmd::Properties, tx),

@@ -124,8 +124,8 @@ mod tests {
     use super::*;
     use std::rc::Rc;
     use bowu_core::peek::{Folder, Pack, Text};
-    use bowu_ui::paint::Pixels;
-    use bowu_ui::window::Waker;
+    use qingqi::paint::Pixels;
+    use qingqi::window::Waker;
     use crate::state::App;
 
     fn picture(bytes: usize) -> Content { Content::Picture(Rc::new(Pixels { id: 1, w: 1, h: 1, mask: false, data: vec![0; bytes].into(), apart: None }), (1, 1), false) }
@@ -230,7 +230,7 @@ mod tests {
         let e = Entry::read(p.clone()).unwrap();
         let was = Stamp::of(&p).unwrap();
         assert!(!was.settled(SystemTime::now()) && was.settled(SystemTime::now() + FRESH * 2));
-        let mut s = App::new(bowu_core::theme::load(), Waker::idle(), None, vec![d.clone().into()]);
+        let mut s = App::new(qingqi::theme::load(), Waker::idle(), None, vec![d.clone().into()]);
         // Whether the old one is on screen, once the file has been looked at.
         let look = |s: &mut App, at: Spot| {
             s.previews = Kept::default();

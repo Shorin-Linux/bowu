@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use crate::apps::terminal;
 use crate::find_program;
 use crate::list::Entry;
 use crate::ops::{self, Progress, Report};
@@ -45,11 +46,6 @@ pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
 
 // Terminal
 
-fn terminal() -> Option<PathBuf> {
-    let own = std::env::var("TERMINAL").ok().filter(|t| !t.is_empty());
-    // xdg-terminal-exec follows the terminal chosen for the desktop.
-    std::iter::once("xdg-terminal-exec").chain(own.as_deref()).chain(["kitty", "foot", "ghostty", "alacritty", "wezterm", "konsole", "gnome-terminal", "xfce4-terminal", "xterm"]).find_map(find_program)
-}
 pub fn open_terminal(dir: &Path) -> Result<(), String> {
     let t = terminal().ok_or("没有找到终端程序")?;
     let mut c = Command::new(&t);

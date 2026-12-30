@@ -16,7 +16,7 @@ use bowu_core::peek::Text;
 
 use crate::inside::{LIMIT, begin, run};
 use crate::pictures::{Lib, P, call, give};
-use crate::shut::{Needs, shut_in};
+use qingqi::shut::{Needs, shut_in};
 
 const KINDS: [Kind; 4] = [Kind::Words, Kind::Sheets, Kind::Slides, Kind::Open];
 const ENDS: [End; 4] = [End::Read, End::Locked, End::Failed, End::Missing];

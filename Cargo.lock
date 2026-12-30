@@ -19,9 +19,9 @@ name = "bowu"
 version = "0.1.0"
 dependencies = [
  "bowu-core",
- "bowu-ui",
  "libc",
  "md5",
+ "qingqi",
 ]
 
 [[package]]
@@ -30,20 +30,9 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "percent-encoding",
+ "qingqi-core",
  "rustix",
  "tempfile",
-]
-
-[[package]]
-name = "bowu-ui"
-version = "0.1.0"
-dependencies = [
- "ash",
- "bowu-core",
- "libc",
- "wayland-backend",
- "wayland-client",
- "wayland-protocols",
 ]
 
 [[package]]
@@ -175,6 +164,29 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "34611df00ec4384840ce3db3961b9140195898b223594a99760834a95c39a2b0"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "qingqi"
+version = "0.1.0"
+source = "git+https://github.com/Shorin-Linux/qingqi?rev=fe9d61e2478fdc64972be91bf51054afcbf44315#fe9d61e2478fdc64972be91bf51054afcbf44315"
+dependencies = [
+ "ash",
+ "libc",
+ "qingqi-core",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
+]
+
+[[package]]
+name = "qingqi-core"
+version = "0.1.0"
+source = "git+https://github.com/Shorin-Linux/qingqi?rev=fe9d61e2478fdc64972be91bf51054afcbf44315#fe9d61e2478fdc64972be91bf51054afcbf44315"
+dependencies = [
+ "libc",
+ "percent-encoding",
+ "rustix",
 ]
 
 [[package]]

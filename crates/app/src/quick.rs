@@ -10,11 +10,11 @@ use std::time::{Duration, Instant, SystemTime};
 
 use bowu_core::list::Entry;
 use bowu_core::mime::describe;
-use bowu_core::human_size;
-use bowu_ui::el::{Cut, col, el, picture, row, text};
-use bowu_ui::font::Style;
-use bowu_ui::keys::{Key, Mods};
-use bowu_ui::paint::{Painter, Pixels};
+use qingqi::human_size;
+use qingqi::el::{Cut, col, el, picture, row, text};
+use qingqi::font::Style;
+use qingqi::keys::{Key, Mods};
+use qingqi::paint::{Painter, Pixels};
 
 use crate::input::{Act, Strip};
 use crate::live::{Film, Moves, PAGES, Pages, Said, Sort};

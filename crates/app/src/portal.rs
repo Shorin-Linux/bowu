@@ -8,7 +8,7 @@ use std::os::fd::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::bus::{Bus, Msg, Took, Watch};
+use qingqi::bus::{Bus, Msg, Took, Watch};
 use crate::request::{Answer, Choice, Filter, Kind, Request, Rule, path};
 
 const NAME: &std::ffi::CStr = c"org.freedesktop.impl.portal.desktop.bowu";
@@ -89,7 +89,7 @@ impl Service {
 fn start(r: &Request) -> std::io::Result<Child> {
     // Not by its path: an update may have put another version there.
     let mut c = Command::new("/proc/self/exe");
-    bowu_core::process::die_with_us(&mut c);
+    qingqi::process::die_with_us(&mut c);
     let mut child = c.arg("--choose").stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     // It reads all of this before anything else.
     if let Err(e) = child.stdin.take().unwrap().write_all(r.write().as_bytes()) { child.kill().ok(); child.wait().ok(); return Err(e); }

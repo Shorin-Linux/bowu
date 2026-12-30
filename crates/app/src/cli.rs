@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use bowu_ui::window::Waker;
+use qingqi::window::Waker;
 
 /// Packages give the exact one.
 pub const VERSION: &str = match option_env!("BOWU_VERSION") { Some(v) => v, None => env!("CARGO_PKG_VERSION") };

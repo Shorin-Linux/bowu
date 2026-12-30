@@ -5,7 +5,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use bowu_ui::design::{self, Design};
+use qingqi::design::{self, Design};
 
 /// In the folder for settings.
 const FILE: &str = "bowu/design.conf";
@@ -60,7 +60,7 @@ fn text(p: &Path) -> (String, Option<String>) {
 }
 
 /// The folders it leads to, if it's only a link. Changes there aren't heard of in its own.
-pub fn elsewhere() -> Vec<PathBuf> { along(bowu_core::config_dir().join(FILE)) }
+pub fn elsewhere() -> Vec<PathBuf> { along(qingqi::config_dir().join(FILE)) }
 fn along(mut p: PathBuf) -> Vec<PathBuf> {
     let mut v = vec![];
     // No system follows more links than that.
@@ -78,7 +78,7 @@ fn along(mut p: PathBuf) -> Vec<PathBuf> {
 /// Draws as the file says from now on. It's fine to ask again whenever it may have changed.
 pub fn load() {
     thread_local! { static LAST: RefCell<Option<(String, Option<String>)>> = const { RefCell::new(None) }; }
-    let p = bowu_core::config_dir().join(FILE);
+    let p = qingqi::config_dir().join(FILE);
     let now = text(&p);
     if LAST.with_borrow(|l| l.as_ref() == Some(&now)) { return; }
     let mut d = Design::default();
@@ -94,8 +94,8 @@ pub fn load() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Nothing in it is as it is by default.
-    const ODD: Design = Design { smoothing: 0.9, open: 0.9, open_from: 0.6, open_ease: [0.9, 0.1, 0.9, 0.1], ink: 0.9, ink_from: 0.9, close: 0.9, close_to: 0.6, ground: 0.6 };
+    /// Nothing that can be set is as it is by default.
+    fn odd() -> Design { Design { smoothing: 0.9, open: 0.9, open_from: 0.6, open_ease: [0.9, 0.1, 0.9, 0.1], ink: 0.9, ink_from: 0.9, close: 0.9, close_to: 0.6, ground: 0.6, ..Default::default() } }
     fn of(s: &str) -> (Design, Vec<usize>) { let mut d = Design::default(); let w = read(s, &mut d); (d, w.into_iter().map(|w| w.0).collect()) }
 
     #[test]
@@ -105,7 +105,7 @@ mod tests {
         assert_eq!(of(s), (Design::default(), vec![]));
         let on: Vec<_> = s.lines().filter_map(|l| l.strip_prefix('#')).filter(|l| !l.starts_with(' ')).collect();
         assert_eq!(on.iter().map(|l| l.split(" = ").next().unwrap()).collect::<Vec<_>>(), KEYS.map(|k| k.0));
-        let mut d = ODD;
+        let mut d = odd();
         assert_eq!((read(&on.join("\n"), &mut d), d), (vec![], Design::default()));
         // The ranges it names are the real ones.
         for (k, low, high, ..) in KEYS { let up = s.split_once(&format!("#{k} = ")).unwrap().0.rsplit("\n\n").next().unwrap(); assert!(up.contains(&format!("{low} 到 {high}")), "{k}"); }
@@ -123,7 +123,7 @@ mod tests {
     fn only_numbers_in_range_count() {
         for (k, low, high, per, at) in KEYS {
             let n = at(&mut Design::default()).len();
-            let try_ = |v: &str| { let mut d = ODD; let w = read(&format!("{k} = {}", vec![v; n].join(" ")), &mut d); (at(&mut d).to_vec(), w.len()) };
+            let try_ = |v: &str| { let mut d = odd(); let w = read(&format!("{k} = {}", vec![v; n].join(" ")), &mut d); (at(&mut d).to_vec(), w.len()) };
             for v in [low, high] { assert_eq!(try_(&v.to_string()), (vec![v / per; n], 0), "{k} {v}"); }
             for v in ["NaN", "nan", "inf", "-inf", "infinity", "1e99", "-1e99", "-0.001", "1000.1", "0x1", "1,5", "½"] { assert_eq!(try_(v), (at(&mut Design::default()).to_vec(), 1), "{k} {v}"); }
         }

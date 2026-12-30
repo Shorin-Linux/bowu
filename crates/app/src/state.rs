@@ -7,17 +7,18 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use bowu_core::apps::{self, App as Program};
+use qingqi::apps::{self, App as Program};
 use bowu_core::list::{self, Entry, SortBy};
 use bowu_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
 use bowu_core::places::{self, Place, Target};
-use bowu_core::theme::{self, Theme};
+use qingqi::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
-use bowu_core::{archive, custom, drives, thumbs, watch};
-use bowu_ui::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
+use bowu_core::{archive, custom, drives, thumbs};
+use qingqi::watch;
+use qingqi::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
-use crate::pictures::{fit, Got, Pictures, Want};
+use crate::pictures::{self, fit, Got, Pictures, Want};
 
 use crate::choose::Choose;
 use crate::columns::{self, Above, Counts, Visual};
@@ -348,7 +349,7 @@ pub struct App {
     unsaid: std::collections::VecDeque<Msg>,
     pub ui: crate::input::Ui,
     pub reads: Vec<(u64, Read)>,
-    icons: bowu_core::icons::Icons,
+    icons: qingqi::icons::Icons,
     /// Icons, previews and those beside the files are decoded apart, so a big photo holds up neither icons nor the folder on screen.
     decoders: [Pictures; 3],
     pics: RefCell<HashMap<(PathBuf, u32, bool), Rc<Pic>>>,
@@ -469,11 +470,11 @@ fn place(a: &std::ffi::OsStr) -> Given {
     if let Some(s) = a.to_str() && let Some((scheme, rest)) = s.split_once(':') && scheme.starts_with(|c: char| c.is_ascii_alphabetic()) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) && (rest.starts_with("//") || !there()) {
         if known(s, "trash:") {
             // What's in a folder there can't be shown, but the folder can.
-            let first = bowu_core::from_uri(&format!("file:///{}", rest.trim_start_matches('/'))).and_then(|p| p.components().nth(1).filter(|c| matches!(c, std::path::Component::Normal(_))).map(|c| bowu_core::data_dir().join("Trash/files").join(c)));
+            let first = qingqi::from_uri(&format!("file:///{}", rest.trim_start_matches('/'))).and_then(|p| p.components().nth(1).filter(|c| matches!(c, std::path::Component::Normal(_))).map(|c| qingqi::data_dir().join("Trash/files").join(c)));
             return Given::Place(Loc::Trash, first.filter(|p| p.symlink_metadata().is_ok()).into_iter().collect());
         }
         if known(s, "recent:") { return Given::Place(Loc::Recent, vec![]); }
-        if let Some(p) = bowu_core::from_uri(s) { dir = p; }
+        if let Some(p) = qingqi::from_uri(s) { dir = p; }
         else if rest.starts_with("//") || known(s, "network:") || known(s, "computer:") { return Given::Address(remote::lower(s)); }
     }
     // Without the slashes at the end.
@@ -490,23 +491,23 @@ impl App {
         let (tx, rx) = channel();
         let (w, t) = (waker.clone(), tx.clone());
         let watcher = watch::Watcher::new(move |wd| { t.send(Msg::Changed(wd)).ok(); w.wake(); });
-        let config = bowu_core::config_dir();
+        let config = qingqi::config_dir();
         std::fs::create_dir_all(config.join("bowu")).ok();
         let own_watch = watcher.add(&config.join("bowu"));
         let look_watch = crate::config::elsewhere().iter().filter_map(|d| watcher.add(d)).collect();
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
-        let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); Pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
+        let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         decoders[0].prepare();
         let special = places::special_dirs();
         let mut s = App {
-            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: bowu_core::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
+            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: qingqi::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
             best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, look_watch, previews: Default::default(),
         };
         if let Some(c) = &s.choose {
-            let dir = c.request.folder.clone().into_iter().chain(bowu_core::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(bowu_core::home);
+            let dir = c.request.folder.clone().into_iter().chain(qingqi::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(qingqi::home);
             s.open_tab(Loc::Dir(dir));
             return s;
         }
@@ -516,7 +517,7 @@ impl App {
         let front = matches!(v.first(), Some(Given::Address(_)));
         let first = v.iter().position(|g| matches!(g, Given::Place(..))).map(|i| v.remove(i));
         let alone = first.is_none();
-        let (loc, reveal) = match first { Some(Given::Place(l, r)) => (l, r), _ => (Loc::Dir(bowu_core::home()), vec![]) };
+        let (loc, reveal) = match first { Some(Given::Place(l, r)) => (l, r), _ => (Loc::Dir(qingqi::home()), vec![]) };
         s.open_tab(loc);
         // A small folder has been read by now.
         s.reveal_now(reveal);
@@ -540,7 +541,7 @@ impl App {
             let (on, u) = l.strip_prefix('*').map_or((false, l), |u| (true, u));
             let a = remote::address(u);
             told |= a.password.is_some();
-            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match bowu_core::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") && a.sound => Loc::Net(a.uri), _ => continue } };
+            let loc = if u == "trash:///" { Loc::Trash } else if u == "recent:///" { Loc::Recent } else { match qingqi::from_uri(u) { Some(p) if remote::is_remote(&p) || p.is_dir() => Loc::Dir(p), None if u.contains("://") && a.sound => Loc::Net(a.uri), _ => continue } };
             if on { front = self.tabs.len(); }
             let t = self.new_tab(loc);
             self.tabs.push(t);
@@ -553,7 +554,7 @@ impl App {
 
     pub fn save_tabs(&self) {
         if self.choose.is_some() { return; }
-        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => bowu_core::to_uri(p), l => l.text() })).collect();
+        let s: String = self.tabs.iter().enumerate().map(|(i, t)| format!("{}{}\n", if i == self.cur { "*" } else { "" }, match &t.loc { Loc::Dir(p) => qingqi::to_uri(p), l => l.text() })).collect();
         use std::{io::Write, os::unix::fs::{OpenOptionsExt, PermissionsExt}};
         // Where someone has been is nobody else's business.
         let private = || { let mut f = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(tabs_file())?; f.set_permissions(std::fs::Permissions::from_mode(0o600))?; f.write_all(s.as_bytes()) };
@@ -698,7 +699,7 @@ impl App {
             if self.thumbs.borrow().len() > 5000 { self.thumbs.borrow_mut().clear(); }
             let old = self.tab_mut().watch.take();
             self.unwatch(old);
-            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) | Loc::Recent => None, Loc::Trash => self.watcher.add(&bowu_core::data_dir().join("Trash/files")) };
+            let wd = match &self.tab().loc { Loc::Dir(p) if !remote::is_remote(p) => self.watcher.add(p), Loc::Dir(_) | Loc::Net(_) | Loc::Recent => None, Loc::Trash => self.watcher.add(&qingqi::data_dir().join("Trash/files")) };
             let t = self.tab_mut();
             t.watch = wd;
             (t.entries, t.shown, t.search, t.error) = (vec![], vec![], None, None);
@@ -1041,7 +1042,7 @@ impl App {
     fn leave_drive(&mut self, mounts: &[PathBuf]) {
         let on = |p: &Path| mounts.iter().any(|m| p.starts_with(m));
         for i in 0..self.tabs.len() {
-            if matches!(&self.tabs[i].loc, Loc::Dir(p) if on(p)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(bowu_core::home())); self.switch(cur); }
+            if matches!(&self.tabs[i].loc, Loc::Dir(p) if on(p)) { let cur = self.cur; self.cur = i; self.go(Loc::Dir(qingqi::home())); self.switch(cur); }
             let t = &mut self.tabs[i];
             t.selected.retain(|p| !on(p));
             t.away.retain(|e| !on(&e.path));
@@ -1060,8 +1061,8 @@ impl App {
         let s = remote::lower(self.path.text.trim());
         if s.starts_with("trash:") && self.choose.is_none() { self.go(Loc::Trash); return; }
         if s.starts_with("recent:") { self.go(Loc::Recent); return; }
-        let p = bowu_core::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
-            Some(r) if r.is_empty() || r.starts_with('/') => bowu_core::home().join(r.trim_start_matches('/')),
+        let p = qingqi::from_uri(&s).unwrap_or_else(|| match s.strip_prefix('~') {
+            Some(r) if r.is_empty() || r.starts_with('/') => qingqi::home().join(r.trim_start_matches('/')),
             _ => PathBuf::from(&s),
         });
         if s.contains("://") && !s.starts_with("file:") { self.path = TextEdit::new(&remote::address(&s).uri); self.open_place(&Target::Remote(s), Goes::Here); }
@@ -1076,7 +1077,7 @@ impl App {
     pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
         let v = self.chosen_paths();
         if v.is_empty() || !self.tab().loc.real() { return; }
-        let uris: Vec<String> = v.iter().map(|p| bowu_core::to_uri(p)).collect();
+        let uris: Vec<String> = v.iter().map(|p| qingqi::to_uri(p)).collect();
         let text: Vec<String> = v.iter().map(|p| p.display().to_string()).collect();
         let mut f = vec![("x-special/gnome-copied-files".to_owned(), format!("{}\n{}", if cut { "cut" } else { "copy" }, uris.join("\n")).into_bytes()), ("text/uri-list".to_owned(), format!("{}\r\n", uris.join("\r\n")).into_bytes())];
         f.extend(["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"].map(|m| (m.to_owned(), text.join("\n").into_bytes())));
@@ -1108,7 +1109,7 @@ impl App {
             Read::Text => return Some(text(data)),
             Read::Image(dir, ending) => {
                 let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "无法读取剪贴板里的图片"); return None };
-                let name = format!("图片_{}.{ending}", bowu_core::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
+                let name = format!("图片_{}.{ending}", qingqi::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
                 let (id, p) = self.job_for("正在粘贴", &[dir.join(&name)]);
                 self.jobs.last_mut().unwrap().on.push(dir.clone());
                 self.spawn(move || {
@@ -1121,7 +1122,7 @@ impl App {
         }
         None
     }
-    fn link_uris(&mut self, s: &str, dir: PathBuf) { self.transfer(Kind::Link, s.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect(), dir); }
+    fn link_uris(&mut self, s: &str, dir: PathBuf) { self.transfer(Kind::Link, s.lines().filter_map(|l| qingqi::from_uri(l.trim())).collect(), dir); }
 
     /// Saves a copied picture as a file.
     pub fn paste_image(&mut self, dir: PathBuf, tx: &mut Tx) {
@@ -1152,7 +1153,7 @@ impl App {
 
     fn paste_uris(&mut self, s: &str, dir: PathBuf) {
         let kind = if s.lines().next() == Some("cut") { Kind::Move } else { Kind::Copy };
-        let v: Vec<PathBuf> = s.lines().filter_map(|l| bowu_core::from_uri(l.trim())).collect();
+        let v: Vec<PathBuf> = s.lines().filter_map(|l| qingqi::from_uri(l.trim())).collect();
         if kind == Kind::Move { self.cut.clear(); }
         self.transfer(kind, v, dir);
     }
@@ -1635,7 +1636,7 @@ impl App {
         }
         let folder = match &entries[..] { [e] if e.is_dir && !trash => Some(e.path.clone()), _ => None };
         let free = folder.is_some().then_some(None);
-        if let Some(p) = folder { let st = stop.clone(); self.spawn(move || Some(Msg::Free(bowu_core::free_space(&p), st))); }
+        if let Some(p) = folder { let st = stop.clone(); self.spawn(move || Some(Msg::Free(qingqi::free_space(&p), st))); }
         self.dialog = Some(Dialog::Properties { entries, size: None, free, of: Default::default(), trash, stop });
     }
 
@@ -1905,7 +1906,7 @@ impl App {
             Some(t) if t > now => tx.wake_after(t - now),
             Some(_) => {
                 self.previews.rest(self.large.is_some());
-                bowu_core::memory::release();
+                qingqi::memory::release();
                 // SAFETY: only returns unused memory.
                 unsafe { libc::malloc_trim(0); }
             }
@@ -2114,13 +2115,13 @@ impl App {
         let t = theme::load();
         // Symbolic icons are coloured as they're drawn, so new colours alone need no new pictures.
         if t.icon_theme != self.theme.icon_theme {
-            self.icons = bowu_core::icons::Icons::new(&t.icon_theme);
+            self.icons = qingqi::icons::Icons::new(&t.icon_theme);
             self.pics.borrow_mut().retain(|_, p| !p.icon);
             self.quick.borrow_mut().clear();
             self.new_icons = true;
         }
         self.theme = t;
-        bowu_ui::design::set_motion(theme::motion());
+        qingqi::design::set_motion(theme::motion());
     }
 }
 
@@ -2182,10 +2183,10 @@ pub fn batch_names(paths: &[PathBuf], find: &str, with: &str) -> Vec<String> {
     }).collect()
 }
 
-fn tabs_file() -> PathBuf { bowu_core::config_dir().join("bowu/tabs") }
+fn tabs_file() -> PathBuf { qingqi::config_dir().join("bowu/tabs") }
 
 /// What a file's preview is called, by the thumbnail standard.
-pub fn thumb_name(p: &Path) -> String { format!("{:x}.png", md5::compute(bowu_core::to_uri(p))) }
+pub fn thumb_name(p: &Path) -> String { format!("{:x}.png", md5::compute(qingqi::to_uri(p))) }
 
 /// A preview file, or the picture itself when it's small or nothing can make one.
 fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, mime: &str) -> Option<PathBuf> {
@@ -2540,7 +2541,7 @@ pub mod tests {
         std::fs::create_dir(&odd).unwrap();
         s.open_tab(Loc::Dir(odd.clone()));
         std::fs::create_dir_all(tabs_file().parent().unwrap()).unwrap();
-        let old = format!("{}\n*SMB://bob:s3cret@h/\nsmb://h/\u{1}\n", bowu_core::to_uri(&d));
+        let old = format!("{}\n*SMB://bob:s3cret@h/\nsmb://h/\u{1}\n", qingqi::to_uri(&d));
         std::fs::write(tabs_file(), old).unwrap();
         std::fs::set_permissions(tabs_file(), std::fs::Permissions::from_mode(0o644)).unwrap();
         let kept = || (std::fs::read_to_string(tabs_file()).unwrap(), tabs_file().metadata().unwrap().permissions().mode() & 0o777);
@@ -2548,7 +2549,7 @@ pub mod tests {
         assert!(s.restore_tabs());
         assert_eq!(s.tabs.iter().map(|t| t.loc.clone()).collect::<Vec<_>>(), [Loc::Dir(d.clone()), Loc::Net("smb://bob@h/".into())]);
         // The old file loses it at once.
-        assert_eq!(kept(), (format!("{}\n*smb://bob@h/\n", bowu_core::to_uri(&d)), 0o600));
+        assert_eq!(kept(), (format!("{}\n*smb://bob@h/\n", qingqi::to_uri(&d)), 0o600));
         s.tabs.truncate(1);
         s.cur = 0;
         s.open_tab(Loc::Dir(odd.clone()));
@@ -2591,10 +2592,10 @@ pub mod tests {
         let place = |a: &str| place(a.as_ref());
         let dir = |p: &Path| Given::Place(Loc::Dir(p.into()), vec![]);
         let file = |p: PathBuf| Given::Place(Loc::Dir(p.parent().unwrap().into()), vec![p]);
-        let (at, uri) = (|n: &str| format!("{}/{n}", d.display()), |n: &str| format!("{}/{n}", bowu_core::to_uri(&d)));
+        let (at, uri) = (|n: &str| format!("{}/{n}", d.display()), |n: &str| format!("{}/{n}", qingqi::to_uri(&d)));
         assert_eq!([place(&at("sub")), place(&at("sub//")), place(&uri("sub/")), place(&uri("sub").replace("file://", "file://localhost")), place(&uri("sub").replace("file://", "file:"))], [(); 5].map(|()| dir(&d.join("sub"))));
         assert_eq!([place(&at("一.txt")), place(&uri("%E4%B8%80.txt")), place(&uri("一.txt"))], [(); 3].map(|()| file(d.join("一.txt"))));
-        assert_eq!(place(&bowu_core::to_uri(&odd)), dir(&odd));
+        assert_eq!(place(&qingqi::to_uri(&odd)), dir(&odd));
         // Only addresses have escapes, and a broken one stays as it is.
         assert_eq!((place(&at("a%20b")), place(&uri("a%2520b"))), (file(d.join("a%20b")), file(d.join("a%20b"))));
         assert_eq!((place(&uri("a%20b")), place(&uri("%zz%4"))), (dir(&d.join("a b")), dir(&d.join("%zz%4"))));
@@ -2605,7 +2606,7 @@ pub mod tests {
         let here = std::env::current_dir().unwrap();
         assert_eq!((place("network:x/y:z"), place("src/a:b")), (Given::Address("network:x/y:z".into()), dir(&here.join("src/a:b"))));
         assert_eq!((place("trash:///"), place("trash:"), place("trash:///gone/x"), place("recent:///")), (Given::Place(Loc::Trash, vec![]), Given::Place(Loc::Trash, vec![]), Given::Place(Loc::Trash, vec![]), Given::Place(Loc::Recent, vec![])));
-        let old = bowu_core::data_dir().join("Trash/files/an old");
+        let old = qingqi::data_dir().join("Trash/files/an old");
         put(&old.join("x"));
         assert_eq!(place("trash:///an%20old/x"), Given::Place(Loc::Trash, vec![old.clone()]));
         assert_eq!(place("trash:///../../x"), Given::Place(Loc::Trash, vec![]));
@@ -2632,7 +2633,7 @@ pub mod tests {
         for (n, to) in [("1", Goes::Behind), ("2", Goes::Tab)] { s.handle(Msg::Opened(0, String::new(), Ok(net(n)), to)); }
         assert_eq!((locs(&s), s.cur), (vec![a, net("2"), b, net("1")], 1));
         let mut s = open(vec![u.into()]);
-        assert_eq!(locs(&s), [Loc::Dir(bowu_core::home())]);
+        assert_eq!(locs(&s), [Loc::Dir(qingqi::home())]);
         s.handle(Msg::Opened(0, String::new(), Ok(net("1")), Goes::Here));
         assert_eq!(locs(&s), [net("1")]);
     }
@@ -2656,7 +2657,7 @@ pub mod tests {
         // Where it is, on either side, nothing is written.
         let (trash, at) = id(&s, "回收站");
         for to in [at, at + 1] { s.move_place(&trash, to); }
-        assert!(!bowu_core::config_dir().join("bowu/places").exists());
+        assert!(!qingqi::config_dir().join("bowu/places").exists());
         // To the end: home, trash, m1 and m3 are to be seen.
         s.move_place(&trash, at + 3);
         assert_eq!(says(s.places.clone()), "计算机 最近访问 m1 m2 m3 回收站");
@@ -2668,7 +2669,7 @@ pub mod tests {
         s.move_place(&m3, i + 1);
         assert!(matches!(s.dialog, Some(Dialog::Message(..))) && says(s.places.clone()) == "计算机 m3 最近访问 m1 m2 回收站");
         std::fs::remove_file(&f).unwrap();
-        std::fs::remove_file(bowu_core::config_dir().join("bowu/places")).unwrap();
+        std::fs::remove_file(qingqi::config_dir().join("bowu/places")).unwrap();
     }
     #[test]
     fn menus_of_places() {
@@ -2704,7 +2705,7 @@ pub mod tests {
         // Pressed twice, and one part of it as well.
         for out in [true, true, false] { s.eject(&p, out); }
         assert_eq!((s.jobs.len(), s.leaving.len()), (1, 1));
-        assert_eq!(s.tabs.iter().map(|t| t.loc.clone()).collect::<Vec<_>>(), [Loc::Dir(bowu_core::home()), Loc::Dir(d.join("home")), Loc::Dir(bowu_core::home())]);
+        assert_eq!(s.tabs.iter().map(|t| t.loc.clone()).collect::<Vec<_>>(), [Loc::Dir(qingqi::home()), Loc::Dir(d.join("home")), Loc::Dir(qingqi::home())]);
         assert!(s.is_leaving(&d.join("stick/in/x")) && !s.is_leaving(&d.join("home")));
         // There's no such drive. What's typed in meanwhile stays.
         s.dialog = Some(Dialog::NewDir(TextEdit::new("x")));
@@ -3194,7 +3195,7 @@ pub mod tests {
 
     #[test]
     fn large_preview() {
-        use bowu_ui::keys::Mods;
+        use qingqi::keys::Mods;
         let (mut s, d) = app("large", "a b c d");
         let name = |s: &App| s.large.as_ref().map(|q| q.entry.name.clone());
         let key = |s: &mut App, k: Key| s.quick_key(&k, Mods::default(), false);
