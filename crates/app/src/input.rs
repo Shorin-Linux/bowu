@@ -236,7 +236,8 @@ impl App {
             Act::Type(i) => if let Some(Dialog::EditAction { action, .. }) = &mut self.dialog { action.types[i] = !action.types[i]; },
             Act::Default => if let Some(Dialog::OpenWith { default, .. }) = &mut self.dialog { *default = !*default; },
             Act::App(i) => if let Some(Dialog::OpenWith { paths, mime, default, .. }) = self.dialog.take() && let Some(a) = self.apps.get(i).cloned() {
-                self.launch(move |f| f.open_with(&a, &paths).and_then(|()| if default { apps::set_default(&a, mime) } else { Ok(()) }));
+                if default { let r = apps::set_default(&a, mime); self.check(qingqi::lang::tr("Couldn't set the default", "设置默认程序失败"), r); }
+                self.launch(move |f| f.open_with(&a, &paths));
             },
             Act::Mode(shift, i) => { let dir = matches!(&self.dialog, Some(Dialog::Properties { entries, .. }) if entries[0].is_dir); self.set_mode(|m| actions::access(m, shift, i, dir)); }
             // Whoever may read it may then run it.

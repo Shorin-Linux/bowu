@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use qingqi::lang::{Tr, about, tr};
-use qingqi::apps::{self, App as Program, Focus};
+use qingqi::apps::{self, App as Program, Busy, Focus, Started};
 use bowu_core::list::{self, Entry, SortBy};
 use bowu_core::orders::{Order, Orders};
 use bowu_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
@@ -965,13 +965,13 @@ impl App {
     /// Has the default program for its type open each file.
     fn hand_over(&mut self, files: Vec<ToOpen>) {
         if files.is_empty() { return; }
-        let (apps, focus, send) = (self.apps.clone(), self.focus.clone(), self.sender());
-        std::thread::spawn(move || opening::open(files, &apps, &focus, |r| send(match r { Ok((p, mime)) => Msg::Choose(mime, vec![p]), Err(e) => Msg::Error(tr("Couldn't open file", "打不开文件").into(), e) })));
+        let (apps, focus, send, busy) = (self.apps.clone(), self.focus.clone(), self.sender(), Busy::new());
+        std::thread::spawn(move || opening::open(files, &apps, &focus, busy, |r| send(match r { Ok((p, mime)) => Msg::Choose(mime, vec![p]), Err(e) => Msg::Error(tr("Couldn't open file", "打不开文件").into(), e) })));
     }
     /// Starts something, whose window may come to the front as `Focus` allows. Asking for that takes a moment.
-    pub fn launch(&self, f: impl FnOnce(&Focus) -> Result<(), String> + Send + 'static) {
-        let focus = self.focus.clone();
-        self.spawn(move || f(&focus).err().map(|e| Msg::Error(tr("Couldn't start", "启动失败").into(), e)));
+    pub fn launch(&self, f: impl FnOnce(&Focus) -> Result<Started, String> + Send + 'static) {
+        let (focus, busy) = (self.focus.clone(), Busy::new());
+        self.spawn(move || { let r = f(&focus); drop(busy); r.and_then(Started::outcome) }.err().map(|e| Msg::Error(tr("Couldn't start", "启动失败").into(), e)));
     }
     /// Asks which program opens files of a type. Several of a kind are asked about once, and other kinds after that.
     fn choose_app(&mut self, mime: &'static str, files: Vec<PathBuf>) {

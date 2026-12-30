@@ -3,8 +3,9 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
 
-use crate::apps::{self, App, Focus};
+use crate::apps::{self, App, Busy, Focus, Started};
 use crate::mime::{UNKNOWN, is_a, named, of_name};
 use crate::{archive, remote::out};
 
@@ -23,14 +24,14 @@ pub struct ToOpen { pub path: PathBuf, pub link: bool, pub mime: &'static str }
 
 /// What does it for a type.
 #[derive(Clone, Debug, PartialEq)]
-enum With { System, Program(App), /** Only the user can say. */ Unknown }
+enum With { System, Default(App), Program(App), /** Only the user can say. */ Unknown }
 
 /// The default program in what `gio mime` says, and all the others, best first.
 fn parse(s: &str) -> (Option<&str>, impl Iterator<Item = &str>) {
     (s.lines().next().filter(|l| l.starts_with("Default ")).and_then(|l| l.rsplit_once(": ")).map(|l| l.1.trim()), s.lines().filter_map(|l| l.strip_prefix('\t')).map(str::trim))
 }
 
-/// The type as the system sees it, which looks inside where the name says nothing.
+/// The type as the system sees it, which looks inside where the name says nothing, or not enough.
 fn inside(p: &Path) -> Result<String, String> {
     let s = out([OsStr::new("info"), "-a".as_ref(), "standard::content-type".as_ref(), p.as_os_str()])?;
     // A name with a line break in it may look like the answer, but comes before it.
@@ -38,47 +39,65 @@ fn inside(p: &Path) -> Result<String, String> {
 }
 
 /// Gives each file to its program, whose window may come to the front as `focus` allows. Where there's none, `say` gets the file and its type for the user to choose one, and what went wrong too.
-/// `apps` may be out of date, or empty. Slow.
-pub fn open(mut files: Vec<ToOpen>, apps: &[App], focus: &Focus, mut say: impl FnMut(Result<(PathBuf, &'static str), String>)) {
+/// `apps` may be out of date, or empty. Slow, but no file waits for another, and `busy` ends once all are on their way.
+pub fn open(mut files: Vec<ToOpen>, apps: &[App], focus: &Focus, busy: Busy, say: impl Fn(Result<(PathBuf, &'static str), String>) + Sync) {
+    const AT_ONCE: usize = 16;
     sort(&mut files);
-    let mut o = Opener { apps, focus, known: HashMap::new() };
-    for f in files { if let Some(r) = o.open(&f).transpose() { say(r); } }
+    let o = Opener { apps, focus, known: Mutex::default(), handled: !apps::for_mime(apps, "x-scheme-handler/file").is_empty() };
+    let (next, say) = (AtomicUsize::new(0), &say);
+    std::thread::scope(|s| {
+        let work = || while let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
+            match o.open(f) {
+                Ok(Given::Away(r)) => { s.spawn(move || if let Err(e) = r.outcome() { say(Err(e)); }); }
+                Ok(Given::Back(p, mime)) => say(Ok((p, mime))),
+                Err(e) => say(Err(e)),
+            }
+        };
+        let all: Vec<_> = (0..files.len().min(AT_ONCE)).map(|_| s.spawn(work)).collect();
+        for t in all { t.join().ok(); }
+        drop(busy);
+    });
 }
-/// What has to be looked into may be slow to answer, and nothing should wait for that.
+/// What has to be looked into may be slow to answer.
 fn sort(files: &mut [ToOpen]) { files.sort_by_key(|f| by_name(&f.path) == UNKNOWN); }
 
-struct Opener<'a> { apps: &'a [App], focus: &'a Focus, known: HashMap<String, With> }
+enum Given { Away(Started), Back(PathBuf, &'static str) }
+type Known = Mutex<HashMap<String, Arc<OnceLock<Result<With, String>>>>>;
+struct Opener<'a> { apps: &'a [App], focus: &'a Focus, known: Known, /** Something takes files of every type, before anything that's for theirs. */ handled: bool }
 
 impl Opener<'_> {
-    fn with(&mut self, mime: &str) -> Result<With, String> {
-        if let Some(w) = self.known.get(mime) { return Ok(w.clone()); }
+    fn with(&self, mime: &str) -> Result<With, String> {
+        let one = self.known.lock().unwrap().entry(mime.to_owned()).or_default().clone();
+        one.get_or_init(|| self.ask(mime)).clone()
+    }
+    fn ask(&self, mime: &str) -> Result<With, String> {
         let said = out(["mime", mime])?;
         let (default, others) = parse(&said);
-        let others: Vec<&str> = match default { Some(d) if d != OWN => vec![d], _ => others.filter(|id| *id != OWN).collect() };
+        let others: Vec<&str> = others.filter(|id| *id != OWN).collect();
         let first = |v: &[App]| others.iter().find_map(|id| v.iter().find(|a| a.id == *id).cloned());
-        let w = match default {
+        Ok(match default {
             Some(OWN) if others.is_empty() => With::Unknown,
+            Some(OWN) => first(self.apps).or_else(|| first(&apps::installed())).map_or(With::Unknown, With::Program),
+            // Only a program that's started over D-Bus has to be known.
+            Some(d) => self.apps.iter().find(|a| a.id == d && a.bus_name().is_some()).cloned().map_or(With::System, With::Default),
             None if archive::is_archive(mime) => With::Unknown,
             None => With::System,
-            Some(d) => first(self.apps).or_else(|| first(&apps::installed())).map_or(if d == OWN { With::Unknown } else { With::System }, With::Program),
-        };
-        self.known.insert(mime.to_owned(), w.clone());
-        Ok(w)
+        })
     }
+    /// Whether one of the programs for it is started over D-Bus. `gio` can't pass on that its window may come to the front.
+    fn over_bus(&self, mime: &str) -> bool { self.apps.iter().any(|a| a.mimes.iter().any(|m| is_a(mime, m)) && a.bus_name().is_some()) }
 
-    /// Whether one of the programs for it is started over D-Bus. `gio` can't pass on that its window may come to the front, so which program it is has to be known then.
-    fn over_bus(&self, mime: &str) -> bool { self.apps.is_empty() || self.apps.iter().any(|a| a.mimes.iter().any(|m| is_a(mime, m)) && a.bus_name().is_some()) }
-
-    fn open(&mut self, f: &ToOpen) -> Result<Option<(PathBuf, &'static str)>, String> {
-        if plain(&f.path, f.link, f.mime) && !self.over_bus(f.mime) { return self.focus.open(std::slice::from_ref(&f.path)).map(|()| None); }
+    fn open(&self, f: &ToOpen) -> Result<Given, String> {
+        if self.handled || plain(&f.path, f.link, f.mime) && !self.over_bus(f.mime) { return self.focus.open(std::slice::from_ref(&f.path)).map(Given::Away); }
         let p = named(&f.path);
-        let name = by_name(&p);
-        let mime = if name == UNKNOWN { inside(&p)? } else { name.to_owned() };
+        // By the system's judgement: many endings stand for several types.
+        let mime = inside(&p)?;
         match if doubtful(&mime) || self.over_bus(&mime) { self.with(&mime)? } else { With::System } {
-            With::System => self.focus.open(&[p]).map(|()| None),
-            With::Program(a) => self.focus.open_with(&a, &[p]).map(|()| None),
+            With::System => self.focus.open(&[p]).map(Given::Away),
+            With::Default(a) => self.focus.open_by_default(&a, &p).map(Given::Away),
+            With::Program(a) => self.focus.open_with(&a, &[p]).map(Given::Away),
             // Types are kept for the whole run, like those from the system's lists.
-            With::Unknown => Ok(Some((p, archive::types().find(|t| *t == mime).unwrap_or_else(|| if name == UNKNOWN { mime.leak() } else { name })))),
+            With::Unknown => { let name = by_name(&p); Ok(Given::Back(p, if name == mime { name } else { archive::types().find(|t| *t == mime).unwrap_or_else(|| mime.leak()) })) }
         }
     }
 }
