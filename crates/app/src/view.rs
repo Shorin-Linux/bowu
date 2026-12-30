@@ -817,7 +817,7 @@ fn dialog(s: &App, l: &Look, p: &mut Painter, d: &Dialog, room: f32, high: f32) 
         Dialog::OpenWith { mime, filter, default, .. } => {
             let q = filter.text.to_lowercase();
             // Half a row at the end shows there's more.
-            let found: Vec<_> = s.apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)).collect();
+            let found: Vec<_> = s.apps.iter().enumerate().filter(|(_, a)| (a.id != crate::state::OWN || *mime == "inode/directory") && (a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q))).collect();
             // Finding icons and measuring names takes a while for all of them, so only rows in sight get theirs.
             let tall = (high - 198.0).clamp(95.0, 323.0);
             let top = s.ui.scrolls.get("apps").copied().unwrap_or(0.0).clamp(0.0, (found.len() as f32 * 38.0 - tall).max(0.0));

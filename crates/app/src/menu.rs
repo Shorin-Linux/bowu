@@ -164,7 +164,7 @@ fn about(s: &App) -> Vec<Item> {
     if one && (s.tab().loc == Loc::Recent || s.tab().search.as_ref().is_some_and(|q| !q.text.is_empty())) { m.push(item(tr("Open containing folder", "打开所在位置"), "folder-symbolic", "", Cmd::ShowIn)); }
     if dirs { m.extend([item(tr("Open in new tab", "在新标签页中打开"), "tab-new-symbolic", "", Cmd::OpenTabs), item(tr("Open in new window", "在新窗口中打开"), "window-new-symbolic", "", Cmd::OpenWindow)]); }
     if v.iter().all(|e| e.mime == first.mime) {
-        let mut w: Vec<Item> = apps::for_mime(&s.apps, first.mime).into_iter().take(12).map(|a| Item::Do { label: a.name.clone(), icon: a.icon.clone(), hint: "", cmd: Cmd::OpenWith(a.clone()), on: true }).collect();
+        let mut w: Vec<Item> = apps::for_mime(&s.apps, first.mime).into_iter().filter(|a| first.is_dir || a.id != crate::state::OWN).take(12).map(|a| Item::Do { label: a.name.clone(), icon: a.icon.clone(), hint: "", cmd: Cmd::OpenWith(a.clone()), on: true }).collect();
         if !w.is_empty() { w.push(Item::Line); }
         w.push(item(tr("Other application…", "其他选项…"), "application-x-executable-symbolic", "", Cmd::OtherApp));
         m.push(Item::Sub { label: tr("Open with", "打开方式").into(), icon: "view-app-grid-symbolic".into(), items: w });

@@ -16,7 +16,7 @@ use bowu_core::places::{self, Place, Target};
 use qingqi::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
-use bowu_core::mime::{UNKNOWN, named, of_name};
+use bowu_core::mime::{UNKNOWN, is_a, named, of_name};
 use bowu_core::{archive, custom, drives};
 use crate::cover;
 use qingqi::watch;
@@ -955,15 +955,25 @@ impl App {
         else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
         else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
         else if self.runs(e) { let r = actions::start(&e.path); self.report(r); }
-        else if archive::is_archive(e.mime) && !self.apps.is_empty() && apps::for_mime(&self.apps, e.mime).is_empty() {
-            let mut filter = TextEdit::new("");
-            filter.focused = true;
-            self.dialog = Some(Dialog::OpenWith { mime: e.mime, paths: vec![e.path.clone()], filter, default: false });
-        }
-        else { self.hand_over(e.path.clone(), e.is_link); }
+        else { self.hand_over(e.path.clone(), e.is_link, e.mime); }
+    }
+    /// Whether the system would hand such a file back to bowu. A type without a program goes to the one for what it's a kind of: a document to the one for zip.
+    fn comes_back(&self, mime: &str) -> bool {
+        let first = |m: &str| apps::for_mime(&self.apps, m).first().map(|a| a.id == OWN);
+        first(mime).unwrap_or_else(|| archive::types().any(|t| is_a(mime, t) && first(t) == Some(true)))
     }
     /// Has the default program for its type open it. That's found by name too, so a link without one is opened as what it leads to.
-    fn hand_over(&mut self, p: PathBuf, link: bool) {
+    fn hand_over(&mut self, p: PathBuf, link: bool, mime: &'static str) {
+        let other = apps::for_mime(&self.apps, mime).into_iter().find(|a| a.id != OWN).cloned();
+        if self.comes_back(mime) && let Some(a) = other { let r = apps::open_with(&a, &[p]); return self.report(r); }
+        if self.comes_back(mime) || archive::is_archive(mime) && !self.apps.is_empty() && other.is_none() {
+            // Several of a kind are asked about once.
+            if let Some(Dialog::OpenWith { mime: m, paths, .. }) = &mut self.dialog { if *m == mime { paths.push(p); } return; }
+            let mut filter = TextEdit::new("");
+            filter.focused = true;
+            self.dialog = Some(Dialog::OpenWith { mime, paths: vec![p], filter, default: false });
+            return;
+        }
         let failed = tr("Couldn't open file", "打不开文件");
         if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !link { return self.check(failed, apps::open(&[p])); }
         // Where it leads may be slow to answer.
@@ -983,7 +993,7 @@ impl App {
         // Each opens in the default app for its own type.
         let (packed, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| !launch && archive::is_archive(f.mime));
         self.extract(packed.into_iter().map(|f| f.path).collect(), false, None);
-        for f in files { self.hand_over(f.path, f.is_link); }
+        for f in files { self.hand_over(f.path, f.is_link, f.mime); }
     }
 
     pub fn open_place(&mut self, t: &Target, to: Goes) {
@@ -1083,7 +1093,7 @@ impl App {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
         } else if p.is_file() && self.choose.is_some() { self.point_at(&[p]); }
-        else if p.is_file() { self.check(tr("Couldn't open file", "打不开文件"), apps::open(&[p])); self.show_path(); }
+        else if p.is_file() { let mime = of_name(&p.file_name().unwrap_or_default().to_string_lossy()); self.hand_over(p, false, mime); self.show_path(); }
         else { self.fail(tr("Location not found", "位置不存在"), s); }
     }
 
@@ -2215,6 +2225,8 @@ pub(crate) fn brief(errors: Vec<String>) -> String {
     s.join("\n")
 }
 
+/// What the system calls bowu among the programs.
+pub const OWN: &str = "bowu.desktop";
 pub const REPO: &str = "https://github.com/Shorin-Linux/bowu";
 
 pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
@@ -3410,6 +3422,26 @@ pub mod tests {
         wait(&mut s);
         (s.band, s.drop_on) = (Some([0.0; 4]), Some("x".into()));
         assert!(s.open_quick() && s.band.is_none() && s.drop_on.is_none());
+    }
+
+    /// bowu is registered for archives, and documents are archives too.
+    #[test]
+    fn no_file_comes_back() {
+        let (mut s, d) = app("back", "a.zip");
+        for n in ["b.docx", "c.docx", "d.txt"] { std::fs::write(d.join(n), "").unwrap(); }
+        let one = |id: &str, m: &[&'static str]| Program { id: id.into(), name: id.into(), icon: String::new(), file: PathBuf::new(), mimes: m.iter().map(|m| m.to_string()).collect() };
+        let (zip, docx) = (of_name("a.zip"), of_name("b.docx"));
+        s.apps = vec![one(OWN, &["inode/directory", zip]), one("x.desktop", &["text/plain"])].into();
+        assert!(s.comes_back(zip) && s.comes_back(docx) && !s.comes_back(of_name("d.txt")));
+        for n in ["b.docx", "c.docx"] { s.hand_over(d.join(n), false, docx); }
+        assert!(matches!(&s.dialog, Some(Dialog::OpenWith { mime, paths, .. }) if *mime == docx && paths.len() == 2));
+        s.dialog = None;
+        s.apps = vec![one(OWN, &[zip]), one("office.desktop", &[docx])].into();
+        assert!(!s.comes_back(docx));
+        // Another program has archives, and the system gives it documents as well.
+        s.apps = vec![one("a.desktop", &[zip]), one(OWN, &[zip])].into();
+        assert!(!s.comes_back(zip) && !s.comes_back(docx));
+        std::fs::remove_dir_all(&d).ok();
     }
 
     #[test]

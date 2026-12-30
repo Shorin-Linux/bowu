@@ -41,10 +41,12 @@ pub fn package(name: &str) -> Option<Package> {
 pub fn seven() -> Option<PathBuf> { ["7z", "7zz", "7za"].iter().find_map(|n| crate::find_program(n)) }
 fn bsdtar() -> Option<PathBuf> { crate::find_program("bsdtar") }
 
+/// All that a double click unpacks. The desktop file names the same.
+pub fn types() -> impl Iterator<Item = &'static str> { PACKS.iter().chain(&TARS).chain(&SINGLE).copied() }
 /// Whether a double click unpacks this type.
 pub fn is_archive(mime: &str) -> bool { is_packed(mime) && available() }
 /// The same, whatever is installed.
-pub fn is_packed(mime: &str) -> bool { is_tar(mime) || is_single(mime) || PACKS.contains(&mime) }
+pub fn is_packed(mime: &str) -> bool { types().any(|t| t == mime) }
 pub fn is_tar(mime: &str) -> bool { TARS.contains(&mime) }
 pub fn is_single(mime: &str) -> bool { SINGLE.contains(&mime) }
 pub fn can_extract(mime: &str) -> bool { is_archive(mime) || ALSO.contains(&mime) && available() }
@@ -451,6 +453,13 @@ mod tests {
         }
     }
 
+    /// Whoever downloads one can have it shown here.
+    #[test]
+    fn the_desktop_file_names_all_archives() {
+        let s = include_str!("../../../data/bowu.desktop");
+        let v: Vec<&str> = s.lines().find_map(|l| l.strip_prefix("MimeType=")).unwrap().split_terminator(';').collect();
+        assert_eq!(v, ["inode/directory"].into_iter().chain(types()).collect::<Vec<_>>());
+    }
     #[test]
     fn archives_round_trip() {
         if seven().is_none() || bsdtar().is_none() { return; }
