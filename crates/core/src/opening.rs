@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
 
 use crate::apps::{self, App, Busy, Focus, Started};
-use crate::mime::{UNKNOWN, is_a, named, of_name};
-use crate::{archive, remote::out};
+use crate::mime::{Names, UNKNOWN, is_a, named, of_name};
+use crate::{archive, remote::{self, out}};
 
 /// bowu's own desktop file.
 pub const OWN: &str = "bowu.desktop";
@@ -43,7 +43,7 @@ fn inside(p: &Path) -> Result<String, String> {
 pub fn open(mut files: Vec<ToOpen>, apps: &[App], focus: &Focus, busy: Busy, say: impl Fn(Result<(PathBuf, &'static str), String>) + Sync) {
     const AT_ONCE: usize = 16;
     sort(&mut files);
-    let o = Opener { apps, focus, known: Mutex::default(), handled: !apps::for_mime(apps, "x-scheme-handler/file").is_empty() };
+    let o = Opener { apps, focus, known: Mutex::default(), names: OnceLock::new(), handled: !apps::for_mime(apps, "x-scheme-handler/file").is_empty() };
     let (next, say) = (AtomicUsize::new(0), &say);
     std::thread::scope(|s| {
         let work = || while let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
@@ -63,7 +63,7 @@ fn sort(files: &mut [ToOpen]) { files.sort_by_key(|f| by_name(&f.path) == UNKNOW
 
 enum Given { Away(Started), Back(PathBuf, &'static str) }
 type Known = Mutex<HashMap<String, Arc<OnceLock<Result<With, String>>>>>;
-struct Opener<'a> { apps: &'a [App], focus: &'a Focus, known: Known, /** Something takes files of every type, before anything that's for theirs. */ handled: bool }
+struct Opener<'a> { apps: &'a [App], focus: &'a Focus, known: Known, names: OnceLock<Names>, /** Something takes files of every type, before anything that's for theirs. */ handled: bool }
 
 impl Opener<'_> {
     fn with(&self, mime: &str) -> Result<With, String> {
@@ -87,11 +87,18 @@ impl Opener<'_> {
     /// Whether one of the programs for it is started over D-Bus. `gio` can't pass on that its window may come to the front.
     fn over_bus(&self, mime: &str) -> bool { self.apps.iter().any(|a| a.mimes.iter().any(|m| is_a(mime, m)) && a.bus_name().is_some()) }
 
+    /// The type of a file whose name leaves no choice. An empty one is of another, and what's elsewhere is as it's called there.
+    fn only(&self, p: &Path) -> Option<String> {
+        if remote::is_remote(p) || p.starts_with(qingqi_core::home().join(".gvfs")) { return None; }
+        std::fs::metadata(p).ok().filter(|m| m.is_file() && m.len() > 0)?;
+        self.names.get_or_init(Names::read).only(p.file_name()?.to_str()?).map(str::to_owned)
+    }
+
     fn open(&self, f: &ToOpen) -> Result<Given, String> {
         if self.handled || plain(&f.path, f.link, f.mime) && !self.over_bus(f.mime) { return self.focus.open(std::slice::from_ref(&f.path)).map(Given::Away); }
         let p = named(&f.path);
-        // By the system's judgement: many endings stand for several types.
-        let mime = inside(&p)?;
+        // By the system's judgement: many endings stand for several types. Only where one doesn't, it needn't be asked.
+        let mime = match self.only(&p) { Some(m) => m, None => inside(&p)? };
         match if doubtful(&mime) || self.over_bus(&mime) { self.with(&mime)? } else { With::System } {
             With::System => self.focus.open(&[p]).map(Given::Away),
             With::Default(a) => self.focus.open_by_default(&a, &p).map(Given::Away),
