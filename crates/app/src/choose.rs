@@ -83,7 +83,7 @@ impl App {
         let items = if self.choose.is_some() { self.trimmed(items) } else { items };
         if !items.is_empty() { self.menu = Some(Menu::new(at, side, items)); self.ui.unlight(); }
     }
-    fn trimmed(&self, v: Vec<Item>) -> Vec<Item> {
+    pub fn trimmed(&self, v: Vec<Item>) -> Vec<Item> {
         let mut out: Vec<Item> = vec![];
         for i in v {
             match i {

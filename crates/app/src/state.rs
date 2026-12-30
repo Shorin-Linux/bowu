@@ -817,7 +817,7 @@ impl App {
         if new || t.cursor != was || t.row != at && y > -columns::ROW && y < self.ui.area[3] || old.is_empty() { self.want_row = t.cursor_row(); }
     }
 
-    fn arrange_all(&mut self) { for i in 0..self.tabs.len() { self.arrange(i); } }
+    fn arrange_all(&mut self) { for i in 0..self.tabs.len() { self.arrange(i); } crate::menu::tick_order(self); }
 
     /// Has new files selected once they're listed. In columns that moves the cursor, so it's left alone if the user has
     /// moved it `since`: the next key is meant for what they put it on.
@@ -3226,6 +3226,38 @@ pub mod tests {
             assert!(!typed(&s));
             crate::keys::stop_search(&mut s);
             assert_eq!(typed(&s), on);
+        }
+    }
+    #[test]
+    fn the_order_is_ticked_in_the_open_menu() {
+        use crate::menu::{Cmd, Item, main, stays};
+        let (mut s, d) = app("ticks", "a b");
+        fn ticked(s: &App) -> String {
+            let m = s.menu.as_ref().unwrap();
+            m.list(false).iter().filter_map(|i| match i { Item::Do { label, icon, .. } if !icon.is_empty() => Some(label.as_str()), _ => None }).collect::<Vec<_>>().join(" ")
+        }
+        for chooses in [false, true] {
+            if chooses { s.choose = Some(Choose::new(crate::request::Request::default())); }
+            let v = main(&s);
+            s.open_menu(0.0, 0.0, v);
+            let m = s.menu.as_mut().unwrap();
+            m.sub = m.items.iter().position(|i| matches!(i, Item::Sub { label, .. } if label == "排列"));
+            let was = (m.id, m.at, m.sub, m.items.len(), m.list(false).len());
+            assert!(m.list(false).iter().all(|i| match i { Item::Do { cmd, .. } => stays(cmd) == !matches!(cmd, Cmd::Sort(_)), _ => true }));
+            assert_eq!(ticked(&s), "名称");
+            s.keep_order(&d, Some((SortBy::Name, false)));
+            assert_eq!(ticked(&s), "名称 仅应用于此文件夹");
+            s.set_order((SortBy::Name, true));
+            assert_eq!(ticked(&s), "名称 倒序 仅应用于此文件夹");
+            // Another window says otherwise, and then that it follows the general one.
+            for (o, now) in [(Some((SortBy::Size, false)), "大小 仅应用于此文件夹"), (None, "名称")] {
+                Orders::default().set(&d, o).unwrap();
+                s.handle(Msg::Changed(s.own_watch.unwrap()));
+                assert_eq!(ticked(&s), now);
+            }
+            let m = s.menu.as_ref().unwrap();
+            assert_eq!((m.id, m.at, m.sub, m.items.len(), m.list(false).len()), was);
+            s.menu = None;
         }
     }
     #[test]

@@ -83,6 +83,17 @@ fn view_items(s: &App) -> Item {
     Item::Sub { label: "排列".into(), icon: "view-sort-ascending-symbolic".into(), items: v }
 }
 
+/// Whether the menu stays open, since by what to sort may follow.
+pub fn stays(c: &Cmd) -> bool { matches!(c, Cmd::Reverse | Cmd::OwnOrder(_)) }
+/// What the open menu says about the order, after that changed. Nothing in it moves.
+pub fn tick_order(s: &mut App) {
+    if s.menu.is_none() { return; }
+    let new = match view_items(s) { Item::Sub { items, .. } => if s.choose.is_some() { s.trimmed(items) } else { items }, _ => return };
+    for i in s.menu.iter_mut().flat_map(|m| &mut m.items) {
+        if let Item::Sub { items, .. } = i && items.len() == new.len() && items.iter().any(|i| matches!(i, Item::Do { cmd: Cmd::Reverse, .. })) { *items = new; return; }
+    }
+}
+
 pub fn view_icon(v: View) -> &'static str { match v { View::Icons => "view-grid-symbolic", View::List => "view-list-symbolic", View::Columns => "columns-symbolic" } }
 /// The ways to show the files.
 pub fn views(s: &App) -> Vec<Item> {
@@ -230,7 +241,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         s.menu = s.menu.take().filter(|m| m.sub.is_some()).map(|m| Menu { items: v, ..m });
         return;
     }
-    s.menu = None;
+    if !stays(&c) { s.menu = None; }
     match c {
         Cmd::Show(_) => {}
         Cmd::Delete | Cmd::Properties | Cmd::OpenTabs if matches!(s.tab().loc, Loc::Net(_)) => {}
