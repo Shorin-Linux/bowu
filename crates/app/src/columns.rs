@@ -523,7 +523,7 @@ impl App {
 /// A key in this view. False for those that do here what they do everywhere.
 pub fn on_key(s: &mut App, key: &Key, w: &mut Window) -> bool {
     let g = s.chord.take().is_some_and(|t| t.elapsed() < CHORD);
-    let m = w.mods();
+    let m = w.key_mods();
     if m.ctrl || m.alt || m.logo { return false; }
     let held = w.is_repeat();
     let page = ((s.ui.area[3] / ROW) as isize - 2).max(1);

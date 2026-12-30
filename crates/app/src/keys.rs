@@ -29,15 +29,15 @@ pub fn stop_search(s: &mut App) {
 }
 
 pub fn on_key(s: &mut App, key: &Key, tx: &mut Tx) -> bool {
-    if s.dialog.is_some() { return s.dialog_key(key, tx.mods(), tx.is_repeat()); }
+    if s.dialog.is_some() { return s.dialog_key(key, tx.key_mods(), tx.is_repeat()); }
     if s.menu.is_some() {
         s.menu_key(key, tx);
         return true;
     }
-    let quit = matches!(key, Key::Command('q')) && !tx.mods().shift;
-    if s.large.is_some() && !quit { s.quick_key(key, tx.mods(), tx.is_repeat()); return true; }
+    let quit = matches!(key, Key::Command('q')) && !tx.key_mods().shift;
+    if s.large.is_some() && !quit { s.quick_key(key, tx.key_mods(), tx.is_repeat()); return true; }
     if s.columns() && !quit && crate::columns::on_key(s, key, tx) { return true; }
-    let (m, cols) = (tx.mods(), if s.prefs.view.rows() { 1 } else { s.cols.get().max(1) as isize });
+    let (m, cols) = (tx.key_mods(), if s.prefs.view.rows() { 1 } else { s.cols.get().max(1) as isize });
     match key {
         Key::Command(c) => {
             let cmd = match (c, m.shift) {

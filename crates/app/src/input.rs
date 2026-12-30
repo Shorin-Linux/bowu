@@ -150,7 +150,7 @@ impl App {
 
     /// A key in a text field. Those it has no use for go on to the window's shortcuts.
     fn edit_key(&mut self, f: Field, k: &Key, w: &mut Window) -> bool {
-        let m = w.mods();
+        let m = w.key_mods();
         match k {
             Key::Escape => { match f { Field::Path => { let i = self.cur; self.switch(i); self.path.focused = false; } Field::Search => keys::stop_search(self), Field::Find => self.end_find(false), Field::Name => self.leave(), Field::Dialog(_) => self.cancel() } return true; }
             // What it opened may be held against it.
