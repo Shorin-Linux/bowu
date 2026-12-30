@@ -16,7 +16,8 @@ use qingqi::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
 use bowu_core::mime::{UNKNOWN, named, of_name};
-use bowu_core::{archive, custom, drives, thumbs};
+use bowu_core::{archive, custom, drives};
+use crate::cover;
 use qingqi::watch;
 use qingqi::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
 
@@ -1802,7 +1803,7 @@ impl App {
         // Every byte of a remote file comes over the wire.
         let limit = if !e.far { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
-        if !e.mime.starts_with("image/") && !*self.previewed.borrow_mut().entry(e.mime).or_insert_with(|| thumbs::supported(e.mime)) { return None; }
+        if !e.mime.starts_with("image/") && !*self.previewed.borrow_mut().entry(e.mime).or_insert_with(|| cover::supported(e.mime)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
             Some((m, t)) if *m == e.modified || self.busy(e) => {
                 let (Thumb::File(f), px) = (t, (size * self.scale.get()).round() as u32) else { return None };
@@ -2224,7 +2225,7 @@ fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, mime: &str) -> 
     let image = mime.starts_with("image/");
     if image && p.metadata().is_ok_and(|m| m.len() < 200 << 10) { return Some(p.to_owned()); }
     let name = thumb_name(p);
-    thumbs::get(p, mime, modified, &name, false).or_else(|| image.then(|| p.to_owned()))
+    cover::get(p, mime, modified, &name, false, &Arc::default()).or_else(|| image.then(|| p.to_owned()))
 }
 
 #[cfg(test)]

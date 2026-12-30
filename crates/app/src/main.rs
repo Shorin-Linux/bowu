@@ -1,6 +1,7 @@
 mod choose;
 mod cli;
 mod columns;
+mod cover;
 mod input;
 mod inside;
 mod keys;

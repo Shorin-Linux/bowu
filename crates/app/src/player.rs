@@ -56,6 +56,7 @@ pub fn serve() {
     match (a.next().as_deref(), a.next().and_then(|n| n.parse().ok())) {
         (Some("film"), Some(fd)) => { shut_in(Needs::Sound); if film(fd).is_none() { say(LACKS, [0; 3], [0.0; 2]); } }
         (Some("pages"), _) => { know_fonts(); shut_in(Needs::Nothing); pages(); }
+        (Some("cover"), Some(px)) => { if std::env::args_os().nth(4).is_some_and(|a| a == "fonts") { know_fonts(); } shut_in(Needs::Nothing); cover(px as u32); }
         (Some("moves"), _) => { shut_in(Needs::Programs); moves(); }
         _ => {}
     }
@@ -114,26 +115,69 @@ fn pages() -> Option<()> {
         for l in lines {
             let [i, w, h] = numbers(&l)[..] else { return None };
             let draw = || -> Option<Drawn> {
-                let (at, pw, ph) = page(i as c_int)?;
-                let s = call!(c, c"cairo_image_surface_create", (c_int, c_int, c_int) -> P, 1, w as c_int, h as c_int);
-                let cr = call!(c, c"cairo_create", (P) -> P, s);
-                call!(c, c"cairo_set_source_rgb", (P, f64, f64, f64), cr, 1.0, 1.0, 1.0);
-                call!(c, c"cairo_paint", (P), cr);
-                if pw > 0.0 && ph > 0.0 {
-                    call!(c, c"cairo_scale", (P, f64, f64), cr, w as f64 / pw, h as f64 / ph);
-                    call!(p, c"poppler_page_render", (P, P), at, cr);
-                }
-                call!(c, c"cairo_surface_flush", (P), s);
+                let page = page(i as c_int)?;
+                let s = paper(&p, &c, page, [w, h])?;
                 let d = surface(&c, s, w, h);
-                call!(c, c"cairo_destroy", (P), cr);
                 call!(c, c"cairo_surface_destroy", (P), s);
-                call!(g, c"g_object_unref", (P), at);
+                call!(g, c"g_object_unref", (P), page.0);
                 Some((w, h, (0, 0), d?))
             };
             give(&mut out, &draw().unwrap_or_default()).ok()?;
         }
     }
     Some(())
+}
+
+/// A page of this size in points on white paper of that many pixels: a cairo surface without transparency.
+/// # Safety
+/// The page is one of poppler's, and it has to be there still.
+unsafe fn paper(p: &Lib, c: &Lib, (at, pw, ph): (P, f64, f64), [w, h]: [u32; 2]) -> Option<P> {
+    // SAFETY: the types are those in poppler's and cairo's headers.
+    unsafe {
+        let s = call!(c, c"cairo_image_surface_create", (c_int, c_int, c_int) -> P, 1, w as c_int, h as c_int);
+        let cr = call!(c, c"cairo_create", (P) -> P, s);
+        call!(c, c"cairo_set_source_rgb", (P, f64, f64, f64), cr, 1.0, 1.0, 1.0);
+        call!(c, c"cairo_paint", (P), cr);
+        if pw > 0.0 && ph > 0.0 {
+            call!(c, c"cairo_scale", (P, f64, f64), cr, w as f64 / pw, h as f64 / ph);
+            call!(p, c"poppler_page_render", (P, P), at, cr);
+        }
+        call!(c, c"cairo_surface_flush", (P), s);
+        call!(c, c"cairo_destroy", (P), cr);
+        Some(s)
+    }
+}
+
+/// The first page of the document named last, `px` pixels at its longer side, as a PNG. Then this is over.
+fn cover(px: u32) -> Option<()> {
+    let say = |how, d| { give(&mut std::io::stdout(), &(0, how, (0, 0), d)).ok() };
+    let (Some(p), Some(c)) = (Lib::open(c"libpoppler-glib.so.8"), Lib::open(c"libcairo.so.2")) else { return say(NO_LIB, vec![]) };
+    let draw = || -> Option<Vec<u8>> {
+        let f = peek::open(std::path::Path::new(&std::env::args_os().next_back()?)).ok()?;
+        // SAFETY: the types are those in poppler's and cairo's headers. What's made goes with this process.
+        unsafe {
+            let doc = call!(p, c"poppler_document_new_from_fd", (c_int, *const c_char, *mut *mut GError) -> P, f.into_raw_fd(), null(), null_mut());
+            if doc.is_null() || call!(p, c"poppler_document_get_n_pages", (P) -> c_int, doc) <= 0 { return None; }
+            let (at, mut w, mut h) = (call!(p, c"poppler_document_get_page", (P, c_int) -> P, doc, 0), 0.0, 0.0);
+            if at.is_null() { return None; }
+            call!(p, c"poppler_page_get_size", (P, *mut f64, *mut f64), at, &mut w, &mut h);
+            let s = paper(&p, &c, (at, w, h), whole([w, h], px)?)?;
+            extern "C" fn more(to: P, d: *const u8, n: u32) -> c_int {
+                // SAFETY: it's the vector given along, and cairo's own bytes.
+                unsafe { (*to.cast::<Vec<u8>>()).extend_from_slice(std::slice::from_raw_parts(d, n as usize)); }
+                0
+            }
+            let mut out: Vec<u8> = vec![];
+            let ok = call!(c, c"cairo_surface_write_to_png_stream", (P, extern "C" fn(P, *const u8, u32) -> c_int, P) -> c_int, s, more, (&raw mut out).cast());
+            (ok == 0).then_some(out)
+        }
+    };
+    match draw() { Some(d) => say(FINE, d), None => say(BROKEN, vec![]) }
+}
+/// A page's size in pixels when its longer side has `px`. None if it has no size.
+fn whole(size: [f64; 2], px: u32) -> Option<[u32; 2]> {
+    let k = px as f64 / size[0].max(size[1]);
+    (size.iter().all(|v| v.is_finite() && *v > 0.0) && k.is_finite()).then(|| size.map(|v| ((v * k).round() as u32).clamp(1, px)))
 }
 
 // Moving pictures
@@ -410,6 +454,11 @@ impl Input {
 mod tests {
     use super::*;
 
+    #[test]
+    fn covers_have_the_shape_of_the_page() {
+        assert_eq!([[595.0, 842.0], [842.0, 595.0], [2384.0, 3370.0], [14400.0, 3.0], [1.0, 1.0]].map(|s| whole(s, 256)), [Some([181, 256]), Some([256, 181]), Some([181, 256]), Some([256, 1]), Some([256, 256])]);
+        assert_eq!([[0.0, 5.0], [-1.0, 5.0], [f64::NAN, 5.0], [f64::INFINITY, 5.0]].map(|s| whole(s, 256)), [None; 4]);
+    }
     #[test]
     fn one_place_at_a_time() {
         let mut s = Seeks::default();

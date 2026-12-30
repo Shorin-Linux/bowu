@@ -564,13 +564,18 @@ fn faded(s: &App, f: &Entry) -> bool { s.cut.contains(&f.path) || f.hidden() || 
 fn file_picture(s: &App, f: &Entry, size: f32, faded: bool, ask: Turn) -> El {
     let tint = [255, 255, 255, if faded { 128 } else { 255 }];
     let one = |p: Option<Rc<Pixels>>, size: f32| picture(p, size, tint);
-    let pic = one(s.thumb(f, size, ask).or_else(|| s.file_icon(f, size)), size);
+    let thumb = s.thumb(f, size, ask);
+    let edge = thumb.as_ref().and_then(|p| Some(row().size(size, size).center().child(el().size(p.w as f32 / s.scale.get(), p.h as f32 / s.scale.get()).border(paper_edge(&look(s), f)?))));
+    let pic = one(thumb.or_else(|| s.file_icon(f, size)), size).children(edge);
     if !f.is_link { return pic; }
     // Themes may have the badge as a PNG, and loading what reads those takes longer than all else in the first frame. It comes right after.
     if s.frame == 1 { s.settle.set(Some(std::time::Instant::now())); return pic; }
     let k = (size * 0.3).clamp(9.0, 24.0);
     pic.child(one(s.icon(&["emblem-symbolic-link"], k), k).pin(None, None, Some(0.0), Some(0.0)))
 }
+
+/// What the edge of a page is drawn in where the ground is as white as the paper.
+pub fn paper_edge(l: &Look, f: &Entry) -> Option<Color> { (crate::cover::is_page(f.mime) && l.view[..3].iter().all(|v| *v > 200)).then(|| a(l.text, 0.25)) }
 
 fn cell(s: &App, l: &Look, f: &Entry, i: usize, h: f32) -> El {
     let g = &s.ui.grid;

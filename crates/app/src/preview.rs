@@ -16,7 +16,7 @@ use bowu_core::mime::{describe, is_a};
 use bowu_core::office::{End, kind as office_kind};
 use bowu_core::peek::{self, Folder, Pack, Text};
 use bowu_core::archive::{self, UNSIZED};
-use bowu_core::thumbs;
+use crate::cover;
 use qingqi::human_size;
 use qingqi::el::{Cut, col, el, picture, row, text};
 use qingqi::font::Style;
@@ -121,7 +121,7 @@ fn why(e: std::io::Error) -> &'static str {
 }
 
 /// A program is started for each, and some take seconds. So no more than two at once.
-fn thumbnail(e: &Entry, stop: &AtomicBool) -> Option<PathBuf> {
+fn thumbnail(e: &Entry, stop: &Arc<AtomicBool>) -> Option<PathBuf> {
     static SLOTS: [Mutex<()>; 2] = [Mutex::new(()), Mutex::new(())];
     let _slot = loop {
         if let Some(g) = SLOTS.iter().find_map(|m| m.try_lock().ok()) { break g; }
@@ -130,7 +130,7 @@ fn thumbnail(e: &Entry, stop: &AtomicBool) -> Option<PathBuf> {
     };
     let p = crate::state::itself(&e.path);
     let name = crate::state::thumb_name(&p);
-    thumbs::get(&p, e.mime, e.modified, &name, true).or_else(|| thumbs::get(&p, e.mime, e.modified, &name, false))
+    cover::get(&p, e.mime, e.modified, &name, true, stop).or_else(|| if cover::draws(e.mime) { None } else { cover::get(&p, e.mime, e.modified, &name, false, stop) })
 }
 
 /// Looks at a file, on another thread. None when it was told to stop.
@@ -160,7 +160,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
         // Every byte of a remote file comes over the wire, so there it's only pictures that aren't too big, as in the folder.
         if image && e.size <= if far { 20 << 20 } else { 64 << 20 } && let Some(g) = q.eyes.see(&e.path, q.room, stop) { return one(if q.live && live::moves(&e.path) { Loaded::Moving(g) } else { Loaded::Picture(g) }); }
         if stop.load(Relaxed) { return None; }
-        if !far && !e.mime.starts_with("text/") && thumbs::supported(e.mime) && let Some(g) = thumbnail(&e, stop).and_then(|t| q.eyes.see(&t, q.room, stop)) { return one(Loaded::Picture(Got { full: (0, 0), ..g })); }
+        if !far && !e.mime.starts_with("text/") && cover::supported(e.mime) && let Some(g) = thumbnail(&e, stop).and_then(|t| q.eyes.see(&t, q.room, stop)) { return one(Loaded::Picture(Got { full: (0, 0), ..g })); }
         if stop.load(Relaxed) { return None; }
     }
     // Names can mislead: ".ts" is a video to the type database. So whatever is left is tried as text.
@@ -455,7 +455,7 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
         }
         Content::Picture(p, ..) => {
             let k = fit(s, p, w);
-            col().key(key).w_full().h(high).py(EDGE).scroll(at).center().child(picture(Some(p.clone()), 0.0, [255; 4]).size(p.w as f32 / k, p.h as f32 / k))
+            col().key(key).w_full().h(high).py(EDGE).scroll(at).center().child(picture(Some(p.clone()), 0.0, [255; 4]).size(p.w as f32 / k, p.h as f32 / k).children(crate::view::paper_edge(l, &v.entry).map(|c| el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0)).border(c))))
         }
     };
     let fact = |(k, t): (&str, String)| row().w_full().h(fact_line(l)).gap(10.0).center_y().child(l.s(k)).child(text(t, l.small, a(l.text, 0.85)).grow(1.0).cut(Cut::Middle));

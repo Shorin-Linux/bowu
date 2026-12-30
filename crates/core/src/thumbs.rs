@@ -24,11 +24,14 @@ fn parse(s: &str) -> Option<Maker> {
 
 pub fn supported(mime: &str) -> bool { MAKERS.iter().any(|m| m.mimes.iter().any(|x| x == mime)) }
 
+/// What comes of asking someone else first.
+pub enum First { /** A PNG. */ Made(Vec<u8>), /** There can't be one, so a thumbnailer needn't try. */ Never, /** It's up to the thumbnailers. */ Pass }
+
 /// A preview no older than the file, from the shared cache or our own, or made now. Can take seconds.
-/// `large` ones are up to 512 pixels wide and high, the others 256.
-pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large: bool) -> Option<PathBuf> {
+/// `large` ones are up to 512 pixels wide and high, the others 256. `first` is asked for one of that size before any thumbnailer.
+pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large: bool, first: impl Fn(u32) -> First) -> Option<PathBuf> { get_in(&crate::cache_dir(), p, mime, modified, name, large, first) }
+fn get_in(cache: &Path, p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large: bool, first: impl Fn(u32) -> First) -> Option<PathBuf> {
     let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
-    let cache = crate::cache_dir();
     let dir = cache.join("bowu/thumbnails");
     let f = dir.join(if large { format!("512-{name}") } else { name.into() });
     if let Some(f) = ["large", "x-large", "xx-large"][large as usize..].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([f.clone()]).find(|f| current(f)) { return Some(f); }
@@ -36,7 +39,7 @@ pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large
     // Written aside first, so a half-made preview is never picked up. Two links to one file may have it made at the same time.
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let part = dir.join(format!("{name}.{}-{}.png", std::process::id(), NEXT.fetch_add(1, Relaxed)));
-    let made = MAKERS.iter().filter(|m| m.mimes.iter().any(|x| x == mime)).any(|m| {
+    let thumbnailer = || MAKERS.iter().filter(|m| m.mimes.iter().any(|x| x == mime)).any(|m| {
         let mut c = Command::new("timeout");
         c.args(["20", &m.exec[0]]);
         for a in &m.exec[1..] {
@@ -44,7 +47,10 @@ pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large
         }
         c.stdin(std::process::Stdio::null()).output().is_ok_and(|o| o.status.success()) && part.metadata().is_ok_and(|m| m.len() > 0)
     });
-    if made && std::fs::rename(&part, &f).is_ok() {
+    let made = match first(if large { 512 } else { 256 }) { First::Made(b) => std::fs::write(&part, b).is_ok(), First::Never => false, First::Pass => thumbnailer() };
+    // Made of what has been replaced since, it would pass for one of the new file.
+    let same = || p.metadata().and_then(|m| m.modified()).ok() == modified;
+    if made && same() && std::fs::rename(&part, &f).is_ok() {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| prune(&dir, 64 << 20));
         return Some(f);
@@ -73,6 +79,23 @@ mod tests {
         assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 8);
         prune(d.path(), 700);
         assert!(!d.path().join("2").exists() && d.path().join("3").exists());
+    }
+    #[test]
+    fn someone_else_goes_first() {
+        let d = tempfile::tempdir().unwrap();
+        let f = d.path().join("a.x");
+        std::fs::write(&f, "x").unwrap();
+        let time = || f.metadata().unwrap().modified().ok();
+        let made = |px: u32| First::Made(px.to_string().into_bytes());
+        for (large, n) in [(false, "256"), (true, "512")] { assert_eq!(std::fs::read_to_string(get_in(d.path(), &f, "no/such", time(), "n.png", large, made).unwrap()).unwrap(), n); }
+        // What's there is taken, and nothing is left of what can't be made.
+        assert!(get_in(d.path(), &f, "no/such", time(), "n.png", false, |_| panic!()).is_some());
+        for no in [|_| First::Never, |_| First::Pass] { assert!(get_in(d.path(), &f, "no/such", time(), "other.png", false, no).is_none()); }
+        // Replaced while it was drawn.
+        let old = time();
+        let turn = |px| { std::fs::File::open(&f).unwrap().set_modified(SystemTime::now() + std::time::Duration::from_secs(60)).unwrap(); made(px) };
+        assert!(get_in(d.path(), &f, "no/such", old, "third.png", false, turn).is_none());
+        assert_eq!(std::fs::read_dir(d.path().join("bowu/thumbnails")).unwrap().count(), 2);
     }
     #[test]
     fn entries_need_their_program() {
