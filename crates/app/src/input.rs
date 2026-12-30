@@ -55,6 +55,9 @@ const PLACE: &str = "place-0-";
 /// How long places take to make room, in seconds.
 const SLIDE: f32 = 0.1;
 
+/// What's below a dialog or the large preview, and around them. It takes presses so that nothing under it does.
+pub fn is_ground(e: &El<Act>) -> bool { matches!(e.action, Some(Act::Nothing | Act::Look | Act::Shut)) || e.key == "scrim" }
+
 /// Everything that opens over the window. The veil darkens it behind dialogs.
 #[derive(Default)]
 pub struct Fades { pub dialog: Fade<Act>, pub veil: Fade<Act>, /** The large preview and what darkens the window behind it. */ pub look: Fade<Act>, pub shade: Fade<Act>, pub jobs: Fade<Act>, /** The volume in it. */ pub loud: Fade<Act> }
@@ -326,7 +329,7 @@ impl App {
         // Beside an open menu. The right button goes on to open another one there.
         if self.menu.is_some() && self.ui.menu_at(x, y).is_none() { self.menu = None; self.ui.menus.clear(); if b != Button::Right { return; } }
         // Where there's nothing on the toolbar it moves the window.
-        let on = if self.ui.menu_at(x, y).is_some() { Grip::No } else { self.ui.tree.grip_at(x, y) };
+        let on = if self.ui.menu_at(x, y).is_some() { Grip::No } else { self.ui.tree.grip_at(x, y, &is_ground) };
         if w.grip(on, b, x, y, clicks) { return; }
         let Some((key, name, a)) = self.ui.hit(x, y).map(|e| (e.key.clone(), e.label.clone(), e.action.clone().unwrap())) else { return };
         // The files have changed since the last frame, and this row may be another one's by now.

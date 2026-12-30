@@ -122,7 +122,7 @@ pub fn room(s: &App, w: f32) -> f32 { let (a, b) = s.ui.frame.as_ref().map_or((0
 /// With those in a narrow window there isn't even room for all of ours.
 fn is_cramped(s: &App, w: f32) -> bool { s.ui.frame.is_some() && w < if s.choose.is_some() { 480.0 } else { 440.0 } }
 /// The toolbar, with the window's buttons beside it if we have to draw them.
-fn top(s: &App, l: &Look, w: f32) -> El {
+pub fn top(s: &App, l: &Look, w: f32) -> El {
     let bar = toolbar(s, l, room(s, w));
     match &s.ui.frame { Some(b) => b.around(bar, l.text, l.hover, Act::Window), None => bar }
 }
@@ -1082,7 +1082,7 @@ mod tests {
             let mut t = top(s, &l, w);
             t.layout(&mut p, 1.0, [0.0, 0.0, w, 54.0]);
             let at = ["menu", "Path", "find", "preview-side", "bar-minimize", "bar-close"].map(|k| t.find(&|e| e.key == k).map_or([0.0; 4], |e| e.rect));
-            let grip = [(4.0, 5.0), (w - 4.0, 50.0), (at[1][0] + 5.0, 27.0), (at[0][0] + 5.0, 27.0), (at[3][0] + 5.0, 27.0), (at[1][0] - 20.0, 27.0)].map(|(x, y)| t.grip_at(x, y));
+            let grip = [(4.0, 5.0), (w - 4.0, 50.0), (at[1][0] + 5.0, 27.0), (at[0][0] + 5.0, 27.0), (at[3][0] + 5.0, 27.0), (at[1][0] - 20.0, 27.0)].map(|(x, y)| t.grip_at(x, y, &crate::input::is_ground));
             (at, grip)
         };
         use qingqi::el::Grip::*;

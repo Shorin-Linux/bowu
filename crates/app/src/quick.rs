@@ -568,6 +568,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_film_over_the_toolbar_can_be_stopped() {
+        use qingqi::el::Grip::{Covered, No};
+        let (mut s, _) = crate::state::tests::app("film-over-the-bar", "a");
+        s.ui.frame = Some(qingqi::bar::Bar::like(":close"));
+        let path = s.tab().under_cursor().or_else(|| s.shown().next()).unwrap().path.clone();
+        s.click(&path, false, false);
+        assert!(s.open_quick());
+        let mut p = qingqi::paint::Painter::new("sans-serif");
+        // As high as the window has room for: its upper part lies over the toolbar.
+        s.large.as_mut().unwrap().face = Some(Face { path, name: "a".into(), facts: String::new(), show: Show::Film(None, Playing { paused: false, sound: true, at: 0.0, long: 9.0, music: false }), w: 500.0, h: 526.0, wide: 500.0, total: 526.0, key: "look-in".into() });
+        let l = look(&s);
+        let whole = || col().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
+        let mut e = col().w_full().h_full().child(crate::view::top(&s, &l, 1000.0)).child(whole().key("shade").fill([0, 0, 0, 89])).child(whole().key("look-around").center().on_press(Act::Shut).children(draw(&s, &l)));
+        e.layout(&mut p, 1.0, [0.0, 0.0, 1000.0, 600.0]);
+        let r = e.find(&|e| e.key == "look-film").unwrap().rect;
+        assert!(r[1] < 40.0, "{r:?}");
+        // The film is stopped by a press. Its ground only covers the bar, and so does what's around it where nothing of the bar is.
+        assert_eq!([(r[0] + 200.0, r[1] + 4.0), (r[0] + 200.0, r[1] - 4.0), (3.0, 4.0)].map(|(x, y)| e.grip_at(x, y, &crate::input::is_ground)), [No, if r[1] - 4.0 < 8.0 { Covered } else { No }, Covered]);
+    }
+
+    #[test]
     fn steps() {
         assert_eq!([next(3, 0, 1, false), next(3, 2, 1, false), next(3, 0, -1, false), next(9, 1, 5, false), next(9, 7, 5, false)], [1, 2, 0, 6, 8]);
         // Where the file was is the one after it now.
