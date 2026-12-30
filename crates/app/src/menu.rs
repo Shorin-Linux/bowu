@@ -17,7 +17,7 @@ use crate::state::{App, Dialog, Goes, Loc};
 #[derive(Clone, Debug)]
 pub enum Cmd {
     Open, OpenTabs, OpenWindow, OpenWith(Program), OtherApp, Cut, Copy, Paste(PathBuf), PasteLink(PathBuf), PasteImage(PathBuf), Link, Duplicate, Launch, ShowIn, Rename, Trash, Delete, Restore, EmptyTrash,
-    NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, View(View), Shortcuts, About, Sort(SortBy), Reverse, Zoom(isize),
+    NewDir, NewFile(Option<PathBuf>), Properties, DirProperties, SelectAll, Invert, SelectBy, Undo, Redo, Reload, Hidden, View(View), Shortcuts, About, Sort(SortBy), Reverse, /** Whether this folder has an order of its own. */ OwnOrder(PathBuf), Zoom(isize),
     Extract(bool), Archive, Bookmark(PathBuf), Unbookmark(String), NameBookmark(String, String), Show(String), Tool(Tool), Compress(u8), Gif(usize), Upscale(usize), Custom(custom::Action), Actions, Place(Target, Goes), /** The whole drive if the last one is set. */ Eject(Place, bool), PlaceProperties(PathBuf), NewTab, NewWindow, /** Which files a chooser shows. */ Filter(usize), /** An answer to one of its questions. */ Option(usize, usize),
 }
 
@@ -76,9 +76,10 @@ impl Menu {
 }
 
 fn view_items(s: &App) -> Item {
-    let p = &s.prefs;
-    let mut v: Vec<Item> = [("名称", SortBy::Name), ("大小", SortBy::Size), ("类型", SortBy::Type), ("修改时间", SortBy::Modified)].into_iter().map(|(l, b)| tick(l, p.sort == b, Cmd::Sort(b))).collect();
-    v.extend([Item::Line, tick("倒序", p.desc, Cmd::Reverse)]);
+    let now = s.order();
+    let mut v: Vec<Item> = [("名称", SortBy::Name), ("大小", SortBy::Size), ("类型", SortBy::Type), ("修改时间", SortBy::Modified)].into_iter().map(|(l, b)| tick(l, now.0 == b, Cmd::Sort(b))).collect();
+    v.extend([Item::Line, tick("倒序", now.1, Cmd::Reverse)]);
+    if let Some(d) = s.ordered_dir() { v.push(tick("仅应用于此文件夹", s.orders.of(&d).is_some(), Cmd::OwnOrder(d))); }
     Item::Sub { label: "排列".into(), icon: "view-sort-ascending-symbolic".into(), items: v }
 }
 
@@ -277,8 +278,9 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::View(v) => s.set_view(v),
         Cmd::Shortcuts => s.dialog = Some(Dialog::Shortcuts),
         Cmd::About => s.dialog = Some(Dialog::About),
-        Cmd::Sort(b) => s.set_prefs(|p| p.sort = b),
-        Cmd::Reverse => s.set_prefs(|p| p.desc = !p.desc),
+        Cmd::Sort(b) => { let o = s.order(); s.set_order((b, o.1)); }
+        Cmd::Reverse => { let o = s.order(); s.set_order((o.0, !o.1)); }
+        Cmd::OwnOrder(d) => { let o = s.orders.of(&d).is_none().then(|| s.order_in(&d)); s.keep_order(&d, o); }
         Cmd::Zoom(z) => s.zoom(z),
         Cmd::Extract(here) => { let v = s.chosen_paths(); s.extract(v, here, None); }
         Cmd::Archive => s.archive_dialog(),

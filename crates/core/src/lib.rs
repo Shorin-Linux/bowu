@@ -11,6 +11,7 @@ pub mod mime;
 mod numbers;
 pub mod office;
 pub mod ops;
+pub mod orders;
 pub mod peek;
 pub mod places;
 pub mod remote;

@@ -41,6 +41,11 @@ pub fn list(dir: &Path) -> io::Result<Vec<Entry>> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortBy { Name, Size, Type, Modified }
+impl SortBy {
+    /// What files call it.
+    pub fn key(self) -> &'static str { match self { SortBy::Name => "name", SortBy::Size => "size", SortBy::Type => "type", SortBy::Modified => "modified" } }
+    pub fn of(key: &str) -> Option<Self> { [SortBy::Name, SortBy::Size, SortBy::Type, SortBy::Modified].into_iter().find(|b| b.key() == key) }
+}
 
 pub fn sort(v: &mut [Entry], by: SortBy, descending: bool) { v.sort_by(order(by, descending)); }
 /// Which of two comes first.

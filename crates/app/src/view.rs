@@ -604,8 +604,9 @@ pub fn dragged(s: &App) -> (El, [f32; 4]) {
 fn columns(s: &App) -> (bool, bool) { (s.ui.area[2] >= 640.0, s.ui.area[2] >= 440.0) }
 
 fn header(s: &App, l: &Look) -> El {
+    let now = s.order();
     let one = |t: &str, by: SortBy, w: Option<f32>| {
-        let mark = if s.prefs.sort == by { if s.prefs.desc { " ▾" } else { " ▴" } } else { "" };
+        let mark = if now.0 == by { if now.1 { " ▾" } else { " ▴" } } else { "" };
         let e = row().key(format!("sort-{t}")).label(t).h_full().px(8.0).center_y().hover(l.hover).on_press(Act::Sort(by)).child(l.s(format!("{t}{mark}")));
         match w { Some(w) => e.w(w), None => e.grow(1.0) }
     };

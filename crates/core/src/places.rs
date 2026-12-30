@@ -222,7 +222,7 @@ fn moved(mut v: Vec<Lined>, bookmarks: &str, what: &Id, behind: Option<&Id>, bef
 fn rank(name: &str) -> usize { match name { "*computer:///" => 0, "*recent:///" => 3, "*trash:///" => 4, n if *n == format!("*{}", crate::to_uri(&crate::home())) => 1, _ => 2 } }
 
 /// Writes a file so that it's never seen half done, unless only the file itself may be written. If that fails, what's there stays as it is.
-fn replace(f: &Path, s: &str) -> std::io::Result<()> {
+pub(crate) fn replace(f: &Path, s: &str) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     // A link stays one.
     let f = f.canonicalize().unwrap_or_else(|_| f.to_owned());

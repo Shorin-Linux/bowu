@@ -310,12 +310,13 @@ impl App {
     }
     fn lay_above(&mut self) {
         let (Some(cur), p) = (self.dir(), &self.prefs) else { return };
+        let (by, down) = self.above.dir().map_or((p.sort, p.desc), |d| self.order_in(d));
         if self.above.entries.is_empty() { (self.above.shown, self.above.at, self.above.of) = (vec![], None, None); return; }
-        let of = Some((cur, p.sort, p.desc, p.hidden, self.choose.as_ref().map_or(0, |c| c.request.filter), self.above.serial));
+        let of = Some((cur, by, down, p.hidden, self.choose.as_ref().map_or(0, |c| c.request.filter), self.above.serial));
         if self.above.of == of { return self.sight_above(); }
         let cur = &of.as_ref().unwrap().0;
         let u = &mut self.above;
-        list::sort(&mut u.entries, p.sort, p.desc);
+        list::sort(&mut u.entries, by, down);
         u.shown = (0..u.entries.len()).filter(|&i| { let e = &u.entries[i]; e.path == *cur || (p.hidden || !e.hidden()) && self.choose.as_ref().is_none_or(|c| c.shows(e)) }).collect();
         u.at = u.shown.iter().position(|&i| u.entries[i].path == *cur);
         // The same folder read again stays where it was scrolled to.

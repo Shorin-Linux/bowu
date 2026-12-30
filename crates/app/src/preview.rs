@@ -187,9 +187,9 @@ impl App {
     pub fn look_in(&mut self, at: Spot, p: &mut Painter, want: Option<Entry>, wide: f32, px: [u32; 2]) {
         let Some(e) = want else { return self.look_away(at) };
         let (now, k) = (Instant::now(), self.scale.get());
-        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then_some((self.prefs.sort, self.prefs.desc, self.prefs.hidden)), room: px };
+        let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then(|| self.order_for(&e)), room: px };
         // Finding out whether that's still right takes no time, so there's nothing to wait for. Far away it can take for ever.
-        let known = !is_remote(&e.path) && self.spot(at).want.as_ref().is_none_or(|w| w.0.path != e.path) && self.previews.find(&e, &self.made_for(at, px, at == Spot::Over)).is_some();
+        let known = !is_remote(&e.path) && self.spot(at).want.as_ref().is_none_or(|w| w.0.path != e.path) && self.previews.find(&e, &self.made_for(&e, at, px, at == Spot::Over)).is_some();
         let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }
@@ -235,9 +235,9 @@ impl App {
         // Otherwise the old one goes when the new one is there.
         if !watch { let old = self.spot(at).watch.take(); self.unwatch(old); }
         let (watcher, send) = (self.watcher.clone(), self.sender());
-        let order = (self.prefs.sort, self.prefs.desc, self.prefs.hidden);
+        let order = self.order_for(&e);
         let live = at == Spot::Over && self.over.poor.is_none();
-        let made_for = self.made_for(at, room, live);
+        let made_for = self.made_for(&e, at, room, live);
         let had = self.previews.find(&e, &made_for);
         let v = self.spot(at);
         v.serial += 1;
@@ -255,7 +255,9 @@ impl App {
         });
     }
 
-    fn made_for(&self, at: Spot, room: [u32; 2], live: bool) -> For { For { order: (self.prefs.sort, self.prefs.desc), at, room, live } }
+    /// How what's in it is shown: by what, whether it's the other way round, and with hidden files or not.
+    fn order_for(&self, e: &Entry) -> (SortBy, bool, bool) { let (by, down) = if e.is_dir { self.order_in(&e.path) } else { (self.prefs.sort, self.prefs.desc) }; (by, down, self.prefs.hidden) }
+    fn made_for(&self, e: &Entry, at: Spot, room: [u32; 2], live: bool) -> For { let o = self.order_for(e); For { order: (o.0, o.1), at, room, live } }
 
     /// Another thread's answer.
     pub fn looked(&mut self, at: Spot, serial: u64, e: Entry, l: Loaded, stamp: Option<Stamp>, made_for: For) {

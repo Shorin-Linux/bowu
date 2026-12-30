@@ -37,7 +37,7 @@ impl Prefs {
                 "volume" => if let Ok(n @ 1..=100) = v.parse() { p.volume = n; },
                 "zoom" => p.zoom = v.parse().unwrap_or(4).min(ZOOM.len() - 1),
                 "hidden" => p.hidden = v == "1",
-                "sort" => p.sort = match v { "size" => SortBy::Size, "type" => SortBy::Type, "modified" => SortBy::Modified, _ => SortBy::Name },
+                "sort" => p.sort = SortBy::of(v).unwrap_or(SortBy::Name),
                 "hide" if !v.is_empty() => p.hide.push(v.into()),
                 "format" => p.format = v.parse().unwrap_or(0),
                 "desc" => p.desc = v == "1",
@@ -75,8 +75,7 @@ impl Prefs {
 
     /// What the window and the chooser both keep.
     fn shared(&self) -> String {
-        let sort = match self.sort { SortBy::Name => "name", SortBy::Size => "size", SortBy::Type => "type", SortBy::Modified => "modified" };
-        format!("view={}\npreview={}\nsound={}\nvolume={}\nzoom={}\nhidden={}\nsort={sort}\ndesc={}\n", self.view.key(), self.preview as u8, self.sound as u8, self.volume, self.zoom, self.hidden as u8, self.desc as u8)
+        format!("view={}\npreview={}\nsound={}\nvolume={}\nzoom={}\nhidden={}\nsort={}\ndesc={}\n", self.view.key(), self.preview as u8, self.sound as u8, self.volume, self.zoom, self.hidden as u8, self.sort.key(), self.desc as u8)
     }
 
     /// What's only in the file, as it is there now.

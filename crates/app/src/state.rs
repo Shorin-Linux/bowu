@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use qingqi::apps::{self, App as Program};
 use bowu_core::list::{self, Entry, SortBy};
+use bowu_core::orders::{Order, Orders};
 use bowu_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
 use bowu_core::places::{self, Place, Target};
 use qingqi::theme::{self, Theme};
@@ -391,7 +392,9 @@ pub struct App {
     waker: Waker,
     pub watcher: watch::Watcher,
     theme_watch: [Option<i32>; 2],
-    /// Our own settings, where another window may put the places in another order.
+    /// Folders with an order of their own.
+    pub orders: Orders,
+    /// Our own settings, where another window may put the places in another order, or files.
     own_watch: Option<i32>,
     /// Previews made before.
     pub previews: crate::kept::Kept,
@@ -499,7 +502,7 @@ impl App {
             best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
-            thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, previews: Default::default(),
+            orders: Orders::load(), thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, previews: Default::default(),
         };
         if let Some(c) = &s.choose {
             let dir = c.request.folder.clone().into_iter().chain(qingqi::from_uri(&s.prefs.folder)).find(|d| d.is_dir()).unwrap_or_else(qingqi::home);
@@ -712,6 +715,7 @@ impl App {
             self.ui.bar.turn();
             self.ui.stop();
             self.show_path();
+            if let Some(d) = self.dir() { kept(self.orders.used(&d)); }
         }
         let t = self.tab_mut();
         t.stop.store(true, Relaxed);
@@ -788,11 +792,11 @@ impl App {
     pub fn arrange(&mut self, i: usize) { let old = if self.columns() { self.tabs[i].order() } else { vec![] }; self.arrange_from(i, old); }
     /// `old` is the order the files were in, for the cursor to find its place again.
     fn arrange_from(&mut self, i: usize, old: Vec<PathBuf>) {
-        let p = self.prefs.clone();
+        let (p, (by, down)) = (self.prefs.clone(), self.order_of(&self.tabs[i]));
         self.arranged += 1;
         let t = &mut self.tabs[i];
         // These keep their order, newest first.
-        if !matches!(t.loc, Loc::Trash | Loc::Recent) { list::sort(&mut t.entries, p.sort, p.desc); }
+        if !matches!(t.loc, Loc::Trash | Loc::Recent) { list::sort(&mut t.entries, by, down); }
         let q = if !matches!(t.loc, Loc::Dir(_)) { t.search.as_ref().map(|e| e.text.to_lowercase()) } else { None };
         t.shown = (0..t.entries.len()).filter(|&i| {
             let e = &t.entries[i];
@@ -1280,8 +1284,10 @@ impl App {
             self.arrange(i);
         }
     }
-    /// Tabs in a folder that has another name or place now go there too.
+    /// Tabs in a folder that has another name or place now go there too, and so does its order.
     fn move_along(&mut self, moves: &[(PathBuf, PathBuf)]) {
+        let r = self.orders.follow(moves);
+        kept(r);
         let to = |p: &Path| moves.iter().fold(p.to_owned(), |p, (a, b)| match p.strip_prefix(a) { Ok(r) if r.as_os_str().is_empty() => b.clone(), Ok(r) => b.join(r), Err(_) => p });
         for i in 0..self.tabs.len() {
             let t = &mut self.tabs[i];
@@ -1678,7 +1684,23 @@ impl App {
         let t = self.tab();
         self.want_row = t.cursor.as_ref().filter(|c| t.selected.contains(*c)).and_then(|c| self.shown().position(|e| e.path == *c));
     }
-    pub fn sort_by(&mut self, by: SortBy) { self.set_prefs(|p| if p.sort == by { p.desc = !p.desc } else { (p.sort, p.desc) = (by, false) }); }
+    pub fn sort_by(&mut self, by: SortBy) { let (now, down) = self.order(); self.set_order((by, now == by && !down)); }
+    /// The folder on screen, if it's one that can have an order of its own. What a search finds is from many.
+    pub fn ordered_dir(&self) -> Option<PathBuf> { self.dir().filter(|_| !self.tab().searching()) }
+    /// The order of what's in a folder: its own, or else the general one.
+    pub fn order_in(&self, d: &Path) -> Order { self.orders.of(d).unwrap_or((self.prefs.sort, self.prefs.desc)) }
+    fn order_of(&self, t: &Tab) -> Order { match &t.loc { Loc::Dir(d) if !t.searching() => self.order_in(d), _ => (self.prefs.sort, self.prefs.desc) } }
+    /// That of what's on screen.
+    pub fn order(&self) -> Order { self.order_of(self.tab()) }
+    /// For this folder alone if it has one, and else for all that don't.
+    pub fn set_order(&mut self, o: Order) {
+        match self.ordered_dir().filter(|d| self.orders.of(d).is_some()) { Some(d) => self.keep_order(&d, Some(o)), None => self.set_prefs(|p| (p.sort, p.desc) = o) }
+    }
+    pub fn keep_order(&mut self, d: &Path, o: Option<Order>) {
+        let r = self.orders.set(d, o);
+        kept(r);
+        self.arrange_all();
+    }
 
     // Pictures
 
@@ -1955,7 +1977,12 @@ impl App {
                 t.rest = t.asked.map(|a| Instant::now() + a.elapsed() * 9);
             }
             Msg::Changed(wd) => {
-                if self.own_watch == Some(wd) { self.places = places::places(&self.special); }
+                if self.own_watch == Some(wd) {
+                    self.places = places::places(&self.special);
+                    // Another window may have changed them.
+                    let v = Orders::load();
+                    if v != self.orders { self.orders = v; self.arrange_all(); }
+                }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
                     self.places = places::places(&self.special);
@@ -2170,6 +2197,9 @@ pub fn batch_names(paths: &[PathBuf], find: &str, with: &str) -> Vec<String> {
     }).collect()
 }
 
+/// If it can't be written down, it's still in force for now.
+fn kept(r: std::io::Result<()>) { if let Err(e) = r { eprintln!("bowu: orders: {e}"); } }
+
 fn tabs_file() -> PathBuf { qingqi::config_dir().join("bowu/tabs") }
 
 /// What a file's preview is called, by the thumbnail standard.
@@ -2202,7 +2232,7 @@ pub mod tests {
         let d = own.join(name);
         for f in files.split_whitespace() { put(&d.join(f)); }
         let mut s = App::new(theme::load(), Waker::idle(), None, vec![d.clone().into()]);
-        s.prefs = Prefs { view: View::Columns, ..s.prefs };
+        s.prefs = Prefs { view: View::Columns, sort: SortBy::Name, desc: false, ..s.prefs };
         s.load(true);
         wait(&mut s);
         (s, d)
@@ -3138,6 +3168,56 @@ pub mod tests {
         assert!(s.kept.is_empty());
     }
 
+    #[test]
+    fn a_folder_keeps_an_order_of_its_own() {
+        let (mut s, d) = app("own-order", "up/one/a up/one/bb up/one/in/a up/one/in/bb up/two/a up/two/bb");
+        let (up, one, two) = (d.join("up"), d.join("up/one"), d.join("up/two"));
+        for f in [&one, &one.join("in"), &two] { std::fs::write(f.join("bb"), [0; 5000]).unwrap(); }
+        let there = |s: &App| s.tab().shown.iter().map(|&i| s.tab().entries[i].name.clone()).filter(|n| n != "in").collect::<String>();
+        let at = |s: &mut App, p: &Path| { s.go(Loc::Dir(p.into())); wait(s); there(s) };
+        assert_eq!(at(&mut s, &one), "abb");
+        let o = s.order();
+        s.keep_order(&one, Some(o));
+        s.set_order((SortBy::Size, true));
+        assert_eq!((there(&s), s.order(), s.prefs.sort, s.prefs.desc), ("bba".into(), (SortBy::Size, true), SortBy::Name, false));
+        // Neither the one in it nor the one beside it.
+        for p in [&one.join("in"), &two] { assert_eq!(at(&mut s, p), "abb"); }
+        // The general one doesn't touch it, and columns each have theirs.
+        s.set_order((SortBy::Name, true));
+        assert_eq!((there(&s), at(&mut s, &one)), ("bba".into(), "bba".into()));
+        s.set_order((SortBy::Size, false));
+        assert_eq!((there(&s), (0..).map_while(|i| s.row_beside(&Act::Above(i))).map(|e| e.name).collect::<String>()), ("abb".into(), "twoone".into()));
+        assert_eq!(at(&mut s, &two), "bba");
+        s.look_above();
+        // What a search finds is from many folders.
+        at(&mut s, &one);
+        crate::keys::start_search(&mut s);
+        assert_eq!(s.ordered_dir(), Some(one.clone()));
+        s.tab_mut().search = Some(TextEdit::new("b"));
+        assert_eq!((s.ordered_dir(), s.order()), (None, (SortBy::Name, true)));
+        s.tab_mut().search = None;
+        // Its name changes, that of the one above, and all of it back.
+        s.tab_mut().selected.clear();
+        std::fs::rename(&one, up.join("three")).unwrap();
+        s.renamed(vec![(one.clone(), up.join("three"))]);
+        wait(&mut s);
+        assert_eq!((s.dir(), s.orders.of(&up.join("three")), s.orders.of(&one)), (Some(up.join("three")), Some((SortBy::Size, false)), None));
+        s.undo(true);
+        wait(&mut s);
+        assert_eq!((s.dir(), s.orders.of(&one)), (Some(one.clone()), Some((SortBy::Size, false))));
+        std::fs::create_dir(d.join("to")).unwrap();
+        s.transfer(Kind::Move, vec![up.clone()], d.join("to"));
+        wait(&mut s);
+        let new = d.join("to/up/one");
+        assert_eq!((s.dir(), s.orders.of(&new)), (Some(new.clone()), Some((SortBy::Size, false))));
+        // Another window has had it follow the general one again.
+        Orders::default().set(&new, None).unwrap();
+        s.handle(Msg::Changed(s.own_watch.unwrap()));
+        assert_eq!((there(&s), s.order()), ("bba".into(), (SortBy::Name, true)));
+        for l in [Loc::Trash, Loc::Recent] { s.go(l); wait(&mut s); assert!(s.ordered_dir().is_none()); }
+        s.choose = Some(Choose::new(crate::request::Request::default()));
+        assert!(s.allows(&crate::menu::Cmd::OwnOrder(new)));
+    }
     #[test]
     fn batch_rename_keeps_endings_and_counts() {
         let v: Vec<PathBuf> = ["/x/one.jpg", "/x/two.jpg", "/x/.rc"].map(PathBuf::from).into();
