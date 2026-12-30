@@ -105,15 +105,22 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
 
 pub fn input(l: &Look, e: &TextEdit, at: Field, hint: &str) -> El { field(e, hint, l.size, l.text, l.dim, a(l.accent, 0.35)).key(format!("{at:?}")).label(hint).grow(1.0).on_press(Act::Field(at)) }
 
+/// How much of the path the search takes, with what's between them.
+const FIND: f32 = 248.0;
+fn is_tight(s: &App, w: f32) -> bool { w < if s.choose.is_some() { 690.0 } else { 620.0 } }
+/// Whether there's a search to be seen in a window as wide as that.
+pub fn shows_search(s: &App, w: f32) -> bool { s.tab().search.is_some() && !(is_tight(s, w) && s.path.focused) }
+
 fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
     // Without room for both, only the path or the search is there.
-    let tight = w < if s.choose.is_some() { 690.0 } else { 620.0 };
-    let search = t.search.as_ref().filter(|_| !tight || !s.path.focused);
+    let tight = is_tight(s, w);
+    let (part, there) = (s.ui.find.now(), shows_search(s, w));
+    let search = if there { t.search.as_ref() } else { Some(&s.ui.said).filter(|_| part > 0.0) };
     // At the end of the path, or of the search while that's there.
     let find = || el().key("find").label("搜索").size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Find).child(glyph(s, "edit-find-symbolic", 16.0, if s.ui.hot == "find" { l.text } else { l.dim }));
-    let path = row().h(38.0).grow(1.0).pl(12.0).pr(if search.is_some() { 12.0 } else { 6.0 }).gap(8.0).center_y().radius(12.0).fill(l.field)
+    let path = row().h(38.0).grow(1.0).pl(12.0).pr(if search.is_none() { 6.0 } else if tight { 42.0 } else { (42.0 - FIND * part).max(12.0) }).gap(8.0).center_y().radius(12.0).fill(l.field)
         .child(if let Loc::Dir(p) = &t.loc {
             // The folder's own icon in colour, as in Thunar.
             let own = s.special.iter().find(|d| d.0 == *p).map(|d| d.1);
@@ -126,11 +133,16 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
         .child(button(s, l, "forward", "go-next-symbolic", "前进", !t.forward.is_empty(), Act::Forward))
         .child(button(s, l, "up", "go-up-symbolic", "上一级", up, Act::Up))
         .child(button(s, l, "home", "go-home-symbolic", "主文件夹", true, Act::Home))
-        .child(el().w(4.0)).children((!tight || search.is_none()).then_some(path));
-    if let Some(q) = search {
-        let e = if tight { row().grow(1.0) } else { bar = bar.child(el().w(4.0)); row().w(240.0) };
-        bar = bar.child(e.h(38.0).pl(12.0).pr(6.0).gap(8.0).center_y().radius(12.0).fill(l.field).child(input(l, q, Field::Search, "搜索")).child(find()));
-    }
+        .child(el().w(4.0));
+    bar = if let Some(q) = search {
+        // It comes out of the end of the path, and the sign stays where it is.
+        let (gap, e) = if tight { (16.0 * part * (1.0 - part), row().grow(part)) } else { (8.0 * part, row().w((FIND - 8.0) * part)) };
+        let mut f = input(l, q, Field::Search, "搜索");
+        if !there { f.action = None; }
+        let e = e.h(38.0).pl(12.0 * part).pr(42.0).center_y().radius(12.0).fill(l.field).child(f).child(find().pin(None, Some(5.0), Some(6.0), None));
+        let path = if tight { (part < 1.0).then(|| path.grow(1.0 - part).scroll(0.0)) } else { Some(path) };
+        bar.child(row().grow(1.0).center_y().children(path).child(el().w(gap)).child(e))
+    } else { bar.child(path) };
     bar = bar.child(el().w(4.0));
     if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
     // Greyed out where it can't be, but still lit if it comes back later.
@@ -989,17 +1001,50 @@ mod tests {
     fn one_magnifier() {
         let (mut s, _) = crate::state::tests::app("magnifier", "a");
         let l = look(&s);
-        let has = |s: &App, w: f32| {
+        let has = |s: &mut App, w: f32| {
+            s.ui.find.put(shows_search(s, w) as u8 as f32);
             let t = toolbar(s, &l, w);
             fn count(e: &El, k: &str) -> usize { (e.key == k) as usize + e.kids.iter().map(|e| count(e, k)).sum::<usize>() }
             ["Path", "Search", "find"].map(|k| count(&t, k))
         };
-        assert_eq!([has(&s, 900.0), has(&s, 480.0)], [[1, 0, 1]; 2]);
+        assert_eq!([has(&mut s, 900.0), has(&mut s, 480.0)], [[1, 0, 1]; 2]);
         crate::keys::start_search(&mut s);
-        assert_eq!([has(&s, 900.0), has(&s, 480.0)], [[1, 1, 1], [0, 1, 1]]);
+        assert_eq!([has(&mut s, 900.0), has(&mut s, 480.0)], [[1, 1, 1], [0, 1, 1]]);
         // The path can still be typed in a narrow window.
         s.path.focused = true;
-        assert_eq!([has(&s, 900.0), has(&s, 480.0)], [[1, 1, 1], [1, 0, 1]]);
+        assert_eq!([has(&mut s, 900.0), has(&mut s, 480.0)], [[1, 1, 1], [1, 0, 1]]);
+    }
+
+    #[test]
+    fn the_search_comes_out_of_the_path() {
+        let (mut s, _) = crate::state::tests::app("comes-out", "a");
+        let (l, mut p) = (look(&s), Painter::new("sans-serif"));
+        fn at(e: &El, k: &str) -> Option<[f32; 4]> { if e.key == k { Some(e.rect) } else { e.kids.iter().find_map(|e| at(e, k)) } }
+        let mut see = |s: &App, w: f32| {
+            let mut t = toolbar(s, &l, w);
+            t.layout(&mut p, 1.0, [0.0, 0.0, w, 54.0]);
+            ["Path", "Search", "find"].map(|k| at(&t, k))
+        };
+        for w in [900.0, 480.0] {
+            s.ui.find.put(0.0);
+            s.tab_mut().search = None;
+            let shut = see(&s, w);
+            crate::keys::start_search(&mut s);
+            s.ui.said = TextEdit::new("abc");
+            for part in [0.001, 0.2, 0.5, 0.9, 0.999, 1.0] {
+                s.ui.find.put(part);
+                let come = see(&s, w);
+                let q = s.tab_mut().search.take();
+                // It goes the way it came, and the sign stays where it is.
+                assert_eq!(see(&s, w), come);
+                s.tab_mut().search = q;
+                assert!(come[2].unwrap().iter().zip(shut[2].unwrap()).all(|(a, b)| (a - b).abs() < 0.01), "{w} {part}");
+                let (path, find) = (come[0], come[1].unwrap());
+                if part < 0.01 { assert!(find[2] < 1.0 && (path.unwrap()[2] - shut[0].unwrap()[2]).abs() < 1.0, "{come:?} {shut:?}"); }
+                assert!(w < 500.0 || path.is_none_or(|r| r[0] + r[2] <= find[0] + 1.0), "{come:?}");
+                assert_eq!(path.is_none(), w < 500.0 && part == 1.0);
+            }
+        }
     }
 
     #[test]

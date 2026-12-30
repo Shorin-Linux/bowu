@@ -15,6 +15,7 @@ use qingqi::edit::TextEdit;
 use qingqi::font::Fonts;
 use qingqi::keys::Key;
 use qingqi::paint::Painter;
+use qingqi::way::Way;
 use qingqi::window::{AROUND, Button, Cursor, Event, Popup, Program, Side, Window};
 
 use crate::fade::{Bar, Fade};
@@ -95,8 +96,12 @@ pub struct Ui {
     ids: Cell<u32>, family: String,
     /// Whether the volume's slider was there in the last frame, and the part of a step fingers have gone.
     pub loud: bool, turned: f32,
+    /// How much of the search is there, in which tab, and what was searched for while it goes.
+    pub find: Way, find_of: u64, pub said: TextEdit,
 }
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0 } } }
+/// How long the search takes to come and to go.
+const FIND: f32 = 0.18;
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -583,6 +588,15 @@ impl App {
         now != at
     }
 
+    /// The search comes and goes. That of another tab is there at once. True as long as it moves.
+    fn unfold(&mut self, wide: f32) -> bool {
+        let (id, on) = (self.tab().id, view::shows_search(self, wide));
+        if on && let Some(e) = self.tab().search.as_ref().map(TextEdit::still) { self.ui.said = e; }
+        let to = on as u8 as f32;
+        if std::mem::replace(&mut self.ui.find_of, id) == id { self.ui.find.go(to); } else { self.ui.find.put(to); }
+        self.ui.find.moving()
+    }
+
     /// Follows what opened and closed over the window. True while some of it is still appearing or going.
     fn fade(&mut self) -> bool {
         use std::hash::{DefaultHasher, Hash, Hasher};
@@ -704,6 +718,7 @@ impl Program for App {
         if self.fade() { w.redraw_briefly(); }
         let (pw, ph) = (size.0 / k, size.1 / k);
         self.bare.get_mut().clear();
+        if self.unfold(pw) { w.redraw(); }
         let mut tree = view::view(self, p, pw, ph);
         // The icons of what just opened would otherwise pop up in it a moment later.
         let f = &self.ui.fades;
