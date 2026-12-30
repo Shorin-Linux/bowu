@@ -6,12 +6,28 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use qingqi::lang::Tr;
 use qingqi::window::Waker;
 
 /// Packages give the exact one.
 pub const VERSION: &str = match option_env!("BOWU_VERSION") { Some(v) => v, None => env!("CARGO_PKG_VERSION") };
 
-const HELP: &str = "\
+const HELP: Tr = Tr("\
+bowu, a fast file manager
+
+Usage:
+  bowu [OPTIONS] [LOCATION…]
+
+A location can be a folder, a file (opens its folder and selects it), a file:// address, trash:///, recent:///,
+or an address gvfs supports, such as smb://, sftp://, mtp:// or network:///.
+Several locations open in a tab each. Without one, the tabs from last time are restored.
+
+Options:
+  -q, --quit     Close all bowu windows and remember their tabs. Windows with unfinished file operations ask first
+  -h, --help     Show this help
+  -V, --version  Show the version
+  --             Take everything after it as a location, for names that start with -
+", "\
 bowu，极速文件管理器
 
 用法：
@@ -26,7 +42,7 @@ bowu，极速文件管理器
   -h, --help     显示这份帮助
   -V, --version  显示版本
   --             后面的内容都当作位置，用于以 - 开头的名字
-";
+");
 
 #[derive(Debug, PartialEq)]
 pub enum Command { Open(Vec<OsString>), Help, Version, Quit, /** There's no such option. */ Unknown(String) }
@@ -54,10 +70,10 @@ pub fn run() -> Result<Vec<OsString>, i32> {
     let say = |s: &str| { std::io::stdout().write_all(s.as_bytes()).ok(); Err(0) };
     match parse(std::env::args_os().skip(1)) {
         Command::Open(v) => Ok(v),
-        Command::Help => say(HELP),
+        Command::Help => say(HELP.get()),
         Command::Version => say(&format!("bowu {}\n", VERSION)),
         Command::Quit => Err(quit()),
-        Command::Unknown(a) => { eprintln!("bowu: 没有这个选项：{a}\n用 bowu --help 查看用法。"); Err(2) }
+        Command::Unknown(a) => { eprintln!("bowu: {}", trf!("no such option: {a}\nSee bowu --help for how to use it.", "没有这个选项：{a}\n用 bowu --help 查看用法。")); Err(2) }
     }
 }
 
@@ -88,8 +104,8 @@ fn quit() -> i32 {
         let open = windows();
         left.retain(|p| open.contains(p));
     }
-    if !left.is_empty() { eprintln!("bowu: {} 个窗口没有关闭，可能还有文件操作没完成。", left.len()); }
-    if !deaf.is_empty() { eprintln!("bowu: {} 个窗口是旧版本或正在启动，请手动关闭。", deaf.len()); }
+    if !left.is_empty() { eprintln!("bowu: {}", count!(left.len(), "{n} window didn't close, it may have unfinished file operations.", "{n} windows didn't close, they may have unfinished file operations.", "{n} 个窗口没有关闭，可能还有文件操作没完成。", n = left.len())); }
+    if !deaf.is_empty() { eprintln!("bowu: {}", count!(deaf.len(), "{n} window is an older version or still starting, please close it yourself.", "{n} windows are older versions or still starting, please close them yourself.", "{n} 个窗口是旧版本或正在启动，请手动关闭。", n = deaf.len())); }
     (!left.is_empty() || !deaf.is_empty()) as i32
 }
 

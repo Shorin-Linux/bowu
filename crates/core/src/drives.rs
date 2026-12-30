@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
+use qingqi_core::lang::tr;
 use crate::ops::Progress;
 
 /// A drive that can be taken out, and where anything on it is mounted. `id` tells it from another that gets its name.
@@ -18,7 +19,12 @@ pub struct Drive { pub device: String, pub id: String, pub mounts: Vec<PathBuf> 
 pub(crate) struct Row { pub name: String, /** What the kernel calls it. */ pub kernel: String, pub uuid: String, pub serial: String, /** The kernel's number for a drive, which no other gets until the next start. */ pub seq: String, /** Something on this drive is on others too, or there's no telling. */ pub tied: bool, pub parent: String, pub label: String, pub size: String, pub fs: String, pub mounts: Vec<String>, /** Removable, or on a bus things are plugged into. */ pub loose: bool, pub kind: String, pub part: String }
 
 impl Row {
-    pub fn title(&self) -> String { if self.label.trim().is_empty() { format!("{} 卷", self.size.trim()) } else { self.label.trim().to_owned() } }
+    pub fn title(&self) -> String { if self.label.trim().is_empty() { trf!("{} volume", "{} 卷", self.size.trim()) } else { self.label.trim().to_owned() } }
+}
+
+/// What a drive called `title` is remembered by. It's the same in both languages, also for those that are called by their size.
+pub(crate) fn lasting(title: &str) -> String {
+    match title.strip_suffix(" volume") { Some(s) if s.ends_with(['B', 'K', 'M', 'G', 'T', 'P']) && s.starts_with(|c: char| c.is_ascii_digit()) && !s.contains(' ') => format!("{s} 卷"), _ => title.to_owned() }
 }
 
 pub(crate) const LSBLK: [&str; 3] = ["lsblk", "-Ppno", "NAME,PKNAME,LABEL,SIZE,FSTYPE,MOUNTPOINTS,RM,HOTPLUG,TYPE,PARTTYPENAME,KNAME,UUID,SERIAL"];
@@ -137,16 +143,16 @@ fn call(a: &[&str]) -> Result<(bool, String), Halt> {
     c.args(&a[1..]).stdin(std::process::Stdio::null()).process_group(0);
     // Its words are looked at. lsblk needs to know the letters, though.
     if a[0] != LSBLK[0] { c.env("LC_ALL", "C"); }
-    let o = c.output().map_err(|e| Halt::Other(if e.kind() == io::ErrorKind::NotFound { format!("未安装 {}", a[0]) } else { e.to_string() }))?;
+    let o = c.output().map_err(|e| Halt::Other(if e.kind() == io::ErrorKind::NotFound { trf!("{} is not installed", "未安装 {}", a[0]) } else { e.to_string() }))?;
     Ok((o.status.success(), format!("{}\n{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))))
 }
 
 fn failed(said: &str) -> Halt {
-    if said.contains("part of the same device is in use") { return Halt::Other("读卡器中的其他卡正在使用".into()); }
+    if said.contains("part of the same device is in use") { return Halt::Other(tr("Another card in the reader is in use", "读卡器中的其他卡正在使用").into()); }
     // The end may be in the system's language, since it's the daemon's.
     if ["DeviceBusy", "resource busy", "is busy", "in use", "资源忙", "目标忙"].iter().any(|b| said.contains(b)) { return Halt::Busy; }
-    if said.contains("Error looking up object") { return Halt::Other("找不到驱动器".into()); }
-    if said.contains("Error.NotAuthorized") { return Halt::Other("没有权限".into()); }
+    if said.contains("Error looking up object") { return Halt::Other(tr("Drive not found", "找不到驱动器").into()); }
+    if said.contains("Error.NotAuthorized") { return Halt::Other(tr("Permission denied", "没有权限").into()); }
     // "Error …: GDBus.Error:org.freedesktop.UDisks2.Error.NotMounted: …"
     Halt::Other(said.trim().to_owned())
 }
@@ -177,7 +183,7 @@ fn unmount_one(run: Run, p: &Progress, device: &str) -> Result<bool, Halt> {
 }
 
 fn tell(r: Result<(), Halt>, title: &str) -> Result<bool, String> {
-    match r { Ok(()) => Ok(true), Err(Halt::Cancelled) => Ok(false), Err(Halt::Busy) => Err(format!("“{title}”正在使用")), Err(Halt::Gone) => Err("驱动器已拔出".into()), Err(Halt::Other(e)) => Err(plain(&e)) }
+    match r { Ok(()) => Ok(true), Err(Halt::Cancelled) => Ok(false), Err(Halt::Busy) => Err(trf!("“{title}” is in use", "“{title}”正在使用")), Err(Halt::Gone) => Err(tr("The drive was unplugged", "驱动器已拔出").into()), Err(Halt::Other(e)) => Err(plain(&e)) }
 }
 
 /// Mounts a drive and returns where.
@@ -185,7 +191,7 @@ pub fn mount(device: &str) -> Result<PathBuf, String> {
     // It may have been asked for twice.
     match udisks(&mut call, "mount", device) { Err(Halt::Other(e)) if e.contains("Error.AlreadyMounted") => {} r => drop(tell(r, device)?) }
     let s = call(&["lsblk", LSBLK[1], LSBLK[2], device]).map_or(String::new(), |r| r.1);
-    rows(&s).into_iter().find(|r| r.name == device).and_then(|r| r.mounts.into_iter().next()).map(PathBuf::from).ok_or_else(|| "挂载后没有找到位置".into())
+    rows(&s).into_iter().find(|r| r.name == device).and_then(|r| r.mounts.into_iter().next()).map(PathBuf::from).ok_or_else(|| tr("Mounted, but the location wasn't found", "挂载后没有找到位置").into())
 }
 
 static GOING: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -218,11 +224,11 @@ pub fn take_out(d: &Drive, title: &str, p: &Progress) -> Result<bool, String> { 
 /// Whether udisks can turn it off. Not if it's one of a reader's slots and another one is in use, since they only go off together.
 fn turns_off(run: Run, v: &[Row], device: &str) -> Result<bool, Halt> {
     let mut ask = |by, what: &str, key: &str| match run(&["udisksctl", "info", by, what])? {
-        (true, s) => s.lines().find_map(|l| l.trim().strip_prefix(key)).map(|v| v.trim().trim_matches('\'').to_owned()).ok_or_else(|| Halt::Other("驱动器状态未知".into())),
+        (true, s) => s.lines().find_map(|l| l.trim().strip_prefix(key)).map(|v| v.trim().trim_matches('\'').to_owned()).ok_or_else(|| Halt::Other(tr("The state of the drive is unknown", "驱动器状态未知").into())),
         (_, s) => Err(failed(&s)),
     };
     let mut drive = |device: &str, key| { let d = ask("-b", device, "Drive:")?; ask("-p", d.trim_start_matches("/org/freedesktop/UDisks2/"), key) };
-    match &*drive(device, "CanPowerOff:")? { "true" => {} "false" => return Ok(false), _ => return Err(Halt::Other("驱动器状态未知".into())) }
+    match &*drive(device, "CanPowerOff:")? { "true" => {} "false" => return Ok(false), _ => return Err(Halt::Other(tr("The state of the drive is unknown", "驱动器状态未知").into())) }
     let mut others = v.iter().filter(|r| r.loose && r.parent.is_empty() && r.name != device && on(v, &r.name).iter().any(|r| !r.mounts.is_empty() || r.kind == "crypt")).peekable();
     if others.peek().is_none() { return Ok(true); }
     let own = drive(device, "SiblingId:").unwrap_or_default();
@@ -254,7 +260,7 @@ fn take_out_by(run: Run, root: &Path, p: &Progress, d: &Drive, title: &str) -> R
         settle(p)?;
         for r in all.iter().rev().filter(|r| r.kind == "crypt") {
             about = r.title();
-            udisks(run, "lock", &r.parent).map_err(|e| match e { Halt::Other(e) if e.contains("Error") => Halt::Other(format!("“{about}”无法锁定")), e => e })?;
+            udisks(run, "lock", &r.parent).map_err(|e| match e { Halt::Other(e) if e.contains("Error") => Halt::Other(trf!("“{about}” couldn't be locked", "“{about}”无法锁定")), e => e })?;
         }
         (about, asked) = (title.to_owned(), true);
         if off { return udisks(run, "power-off", &d.device); }
@@ -337,6 +343,12 @@ mod tests {
     fn no(s: &str) -> (bool, String) { (false, format!("Error x: GDBus.Error:org.freedesktop.UDisks2.Error.{s}: why")) }
     fn busy() -> Result<bool, String> { Err("“x”正在使用".into()) }
 
+    #[test]
+    fn a_drive_is_remembered_alike_in_both_languages() {
+        if !qingqi_core::lang::in_english("drives::tests::a_drive_is_remembered_alike_in_both_languages") { return assert_eq!(lasting(&Row { size: "16G".into(), ..Row::default() }.title()), "16G 卷"); }
+        assert_eq!(Row { size: " 1.8T".into(), ..Row::default() }.title(), "1.8T volume");
+        assert_eq!(["16G volume", "1.8T volume", "My volume", "4 big volume", "volume", "USB"].map(lasting), ["16G 卷", "1.8T 卷", "My volume", "4 big volume", "volume", "USB"]);
+    }
     #[test]
     fn a_whole_drive_goes() {
         assert_eq!(Fake::new(&STICK).go(|_, _| None), (Ok(true), "unmount sdx2, unmount sdx1, power-off sdx".into()));

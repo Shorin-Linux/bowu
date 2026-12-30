@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+use qingqi::lang::tr;
 use bowu_core::list::{self, Entry};
 use bowu_core::peek::Folder;
 use bowu_core::remote::is_remote;
@@ -379,7 +380,7 @@ impl App {
         t.clicked = None;
         t.stay();
         if to == usize::MAX && t.waiting() {
-            if mark { return self.note("正在读取…"); }
+            if mark { return self.note(tr("Loading…", "正在读取…")); }
             // The last one isn't known yet. Until then nothing is under the cursor, so nothing happens to a file further up.
             (t.end, t.aimed) = (Some(t.cursor.take()), true);
             self.want_row = self.tab().shown.len().checked_sub(1);
@@ -471,7 +472,7 @@ impl App {
         self.tab_mut().stay();
         let t = self.tab();
         if t.pattern.is_empty() { return; }
-        match t.seek(&t.pattern, t.cursor_row().unwrap_or(0), on, false) { Some(r) => self.cursor_to(r, false), None => self.note("没有找到") }
+        match t.seek(&t.pattern, t.cursor_row().unwrap_or(0), on, false) { Some(r) => self.cursor_to(r, false), None => self.note(tr("Not found", "没有找到")) }
     }
 
     /// The middle column's height changes from `old`: a cursor that was in sight stays there.
@@ -609,7 +610,7 @@ pub fn file(s: &App, l: &Look, f: &Entry, i: usize) -> El {
     let t = s.tab();
     // A search shows where each result is.
     let name = match (&t.search, &t.loc) { (Some(q), Loc::Dir(d)) if !q.text.is_empty() => f.path.strip_prefix(d).unwrap_or(&f.path).display().to_string(), _ => f.name.clone() };
-    let side = if s.ui.area[2] < 250.0 { None } else if f.is_dir { s.count(f).map(|n| format!("{n} 项")) } else { Some(human_size(f.size)) };
+    let side = if s.ui.area[2] < 250.0 { None } else if f.is_dir { s.count(f).map(|n| count!(n, "{n} item", "{n} items", "{n} 项")) } else { Some(human_size(f.size)) };
     let lit = Lit { cursor: t.cursor.as_ref() == Some(&f.path), loose: s.choose.is_some() && !t.aimed, mark: t.selected.contains(&f.path), way: false, drop: s.drop_on.as_ref() == Some(&f.path) };
     line(l, format!("file-{i}"), Some(Act::File(i)), row_picture(s, f, Turn::Now), name, !s.usable(f), side, lit)
 }
@@ -644,7 +645,7 @@ fn left(s: &App, l: &Look) -> Option<El> {
         let Some(e) = u.entry(i) else { return el() };
         line(l, format!("above-{i}"), Some(Act::Above(i)), row_picture(s, e, Turn::Later), e.name.clone(), !s.usable(e), None, Lit { way: u.at == Some(i), ..s.lit_beside(&e.path) })
     });
-    Some(col().key("above-card").label("上一级").size(w, h).child(rows).children(strip(s, l, Strip::Above)))
+    Some(col().key("above-card").label(tr("Parent folder", "上一级")).size(w, h).child(rows).children(strip(s, l, Strip::Above)))
 }
 
 fn right(s: &App, l: &Look, [_, _, w, h]: [f32; 4]) -> El {
@@ -656,12 +657,12 @@ pub const FIND: f32 = 46.0;
 pub fn find(s: &App, l: &Look) -> Option<El> {
     let q = s.tab().find.as_ref()?;
     Some(row().w_full().h(FIND).px(8.0).pb(8.0).child(row().h_full().grow(1.0).px(12.0).gap(8.0).center_y().radius(10.0).fill(l.field).border(a(l.accent, 0.5))
-        .child(text("/", l.size, l.accent).bold()).child(crate::view::input(l, q, crate::input::Field::Find, "查找")).child(l.s(s.ui.found.clone()))))
+        .child(text("/", l.size, l.accent).bold()).child(crate::view::input(l, q, crate::input::Field::Find, tr("Find", "查找"))).child(l.s(s.ui.found.clone()))))
 }
 /// What's said beside that field.
 pub fn found_text(s: &App) -> String {
     let t = s.tab();
-    match &t.find { Some(q) if !q.text.is_empty() => match t.found(&q.text) { (_, 0) => "没有找到".into(), (n, all) => format!("{n}/{all}") }, _ => String::new() }
+    match &t.find { Some(q) if !q.text.is_empty() => match t.found(&q.text) { (_, 0) => tr("Not found", "没有找到").into(), (n, all) => format!("{n}/{all}") }, _ => String::new() }
 }
 
 /// What the status bar says.
@@ -671,10 +672,10 @@ pub fn status(s: &App) -> String {
     if let Some(n) = s.said() { p.push(n.to_owned()); }
     let marked: Vec<&Entry> = s.shown().filter(|e| t.selected.contains(&e.path)).chain(t.elsewhere()).collect();
     let n = marked.len();
-    if n > 0 { p.push(match t.elsewhere().len() { 0 => format!("已选 {n} 项"), 1 if n == 1 => "已选 1 项，在其他文件夹".into(), a if a == n => format!("已选 {n} 项，都在其他文件夹"), a => format!("已选 {n} 项，{a} 项在其他文件夹") }); }
+    if n > 0 { p.push(match t.elsewhere().len() { 0 => trf!("{n} selected", "已选 {n} 项"), 1 if n == 1 => tr("1 selected, in another folder", "已选 1 项，在其他文件夹").into(), a if a == n => trf!("{n} selected, all in other folders", "已选 {n} 项，都在其他文件夹"), a => count!(a, "{n} selected, {a} in another folder", "{n} selected, {a} in other folders", "已选 {n} 项，{a} 项在其他文件夹") }); }
     // What folders hold isn't counted here, so with one among them there's no telling.
     if n > 0 { if marked.iter().all(|e| !e.is_dir) { p.push(human_size(marked.iter().map(|e| e.size).sum())); } } else { p.extend(crate::view::counts(s)); }
-    if !t.pattern.is_empty() { let (n, all) = t.found(&t.pattern); p.push(format!("查找“{}”：{}", t.pattern, if all == 0 { "无结果".into() } else { format!("{n}/{all}") })); }
+    if !t.pattern.is_empty() { let (n, all) = t.found(&t.pattern); p.push(trf!("Find “{}”: {}", "查找“{}”：{}", t.pattern, if all == 0 { tr("no results", "无结果").into() } else { format!("{n}/{all}") })); }
     if let Some(r) = t.cursor_row() { p.push(format!("{}/{}", r + 1, t.shown.len())); }
     p.join("  |  ")
 }

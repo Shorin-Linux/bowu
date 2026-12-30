@@ -1,5 +1,7 @@
 //! Numbers as a spreadsheet shows them, and as lists count.
 
+use qingqi_core::lang::tr;
+
 /// The formats every program knows by their number alone. Dates are those of a Chinese Excel.
 pub fn usual(id: u32) -> &'static str {
     match id {
@@ -239,7 +241,7 @@ fn date(p: &Part, v: f64, old: bool) -> Option<String> {
         // It's still the day it is, in the usual way.
         let days = p.pieces.iter().enumerate().any(|(i, q)| matches!(q, Piece::Letter('y' | 'm' | 'd' | 'e' | 'a' | 'b' | 'g', _)) && !minute(&p.pieces, i));
         let hours = p.pieces.iter().any(|q| matches!(q, Piece::Letter('h', _) | Piece::Whole(..)));
-        own = parts(match (days, hours) { (true, false) if p.system => "yyyy\"年\"m\"月\"d\"日\"", (true, false) => "yyyy/m/d", (true, true) => "yyyy/m/d h:mm", _ => "h:mm:ss" }).remove(0).pieces;
+        own = parts(match (days, hours) { (true, false) if p.system => tr("mmmm d, yyyy", "yyyy\"年\"m\"月\"d\"日\""), (true, false) => "yyyy/m/d", (true, true) => "yyyy/m/d h:mm", _ => "h:mm:ss" }).remove(0).pieces;
         &own
     } else { &p.pieces };
     // Parts of a second are only kept if they're asked for.

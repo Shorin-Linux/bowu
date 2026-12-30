@@ -4,6 +4,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use qingqi_core::lang::tr;
 use crate::drives::{self, Drive};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,7 +34,7 @@ impl Place {
     pub fn key(&self) -> String {
         match (&self.eject, &self.target) {
             // /dev/sdb1 is another stick tomorrow.
-            (Some(d), _) | (_, Target::Device(d)) if d.starts_with("/dev/") => format!("drive:{}", self.label),
+            (Some(d), _) | (_, Target::Device(d)) if d.starts_with("/dev/") => format!("drive:{}", drives::lasting(&self.label)),
             (Some(d), _) => d.clone(),
             (_, Target::Dir(p)) => crate::to_uri(p),
             (_, Target::Trash) => "trash:///".into(),
@@ -53,20 +54,11 @@ fn called(name: &str) -> Option<String> {
     static WORDS: OnceLock<Vec<(String, String)>> = OnceLock::new();
     if !["Desktop", "Documents", "Downloads", "Music", "Pictures", "Public", "Templates", "Videos"].contains(&name) { return None; }
     let words = WORDS.get_or_init(|| {
-        let var = |v: &str| std::env::var(v).ok().filter(|s| !s.is_empty());
-        languages(["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|v| var(v)).as_deref(), var("LANGUAGE").as_deref()).iter()
+        // English needs no translation.
+        qingqi_core::lang::tags().iter().take_while(|l| *l != "en" && !l.starts_with("en_")).flat_map(|l| [l, l.split('_').next().unwrap_or("")])
             .find_map(|l| crate::data_dirs().iter().find_map(|d| std::fs::read(d.join("locale").join(l).join("LC_MESSAGES/xdg-user-dirs.mo")).ok())).map(|b| catalogue(&b)).unwrap_or_default()
     });
     words.iter().find(|w| w.0 == name).map(|w| w.1.clone()).filter(|s| !s.is_empty())
-}
-
-/// The languages to look for, up to English, which needs no translation.
-fn languages(locale: Option<&str>, wished: Option<&str>) -> Vec<String> {
-    let bare = |s: &str| s.split(['.', '@']).next().unwrap_or("").to_owned();
-    let own = bare(locale.unwrap_or("C"));
-    if own == "C" || own == "POSIX" { return vec![]; }
-    wished.map_or_else(|| vec![own], |w| w.split(':').map(bare).collect()).into_iter().filter(|l| !l.is_empty() && !l.contains('/'))
-        .take_while(|l| l != "en" && !l.starts_with("en_")).flat_map(|l| match l.split_once('_') { Some((s, _)) => vec![l.clone(), s.to_owned()], None => vec![l] }).collect()
 }
 
 /// What a gettext file translates, in plain UTF-8. Nothing if it's damaged.
@@ -121,13 +113,13 @@ type Lined = (Place, Option<usize>);
 /// Without an order of the user's.
 fn plain(special: &[(PathBuf, &'static str, &'static str)], bookmarks: &str) -> Vec<Lined> {
     let home = crate::home();
-    let mut v = vec![place("计算机", "computer-symbolic", Target::Remote("computer:///".into())), place(home.file_name().unwrap_or_default().to_string_lossy(), "user-home-symbolic", Target::Dir(home.clone()))];
+    let mut v = vec![place(tr("Computer", "计算机"), "computer-symbolic", Target::Remote("computer:///".into())), place(home.file_name().unwrap_or_default().to_string_lossy(), "user-home-symbolic", Target::Dir(home.clone()))];
     if let Some((p, _, icon)) = special.iter().find(|d| d.1 == "user-desktop").filter(|d| d.0.is_dir()) {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         v.push(place(called(&name).unwrap_or_else(|| name.into_owned()), icon, Target::Dir(p.clone())));
     }
-    v.push(place("最近访问", "document-open-recent-symbolic", Target::Recent));
-    v.push(place("回收站", "user-trash-symbolic", Target::Trash));
+    v.push(place(tr("Recent", "最近访问"), "document-open-recent-symbolic", Target::Recent));
+    v.push(place(tr("Trash", "回收站"), "user-trash-symbolic", Target::Trash));
     let mut v: Vec<Lined> = v.into_iter().map(|p| (p, None)).collect();
     for (n, l) in bookmarks.lines().enumerate() {
         let (uri, label) = l.split_once(' ').map_or((l, None), |(u, n)| (u, Some(n)));
@@ -359,10 +351,6 @@ mod tests {
     }
     #[test]
     fn folders_are_called_what_the_language_calls_them() {
-        let l = |a, b| languages(a, b).join(" ");
-        assert_eq!(l(Some("zh_CN.UTF-8"), None), "zh_CN zh");
-        assert_eq!(l(Some("de_AT.UTF-8@euro"), Some("fr:zh_TW:en:ja")), "fr zh_TW zh");
-        assert_eq!([l(Some("en_US.UTF-8"), None), l(Some("C.UTF-8"), Some("zh_CN")), l(None, None), l(Some("zh_CN"), Some("en_US:zh_CN")), l(Some("../x"), None)], ["", "", "", "", ""]);
         // Two words in either byte order, and nothing but what's whole when it's cut off anywhere.
         for big in [false, true] {
             let n = |v: u32| if big { v.to_be_bytes() } else { v.to_le_bytes() };

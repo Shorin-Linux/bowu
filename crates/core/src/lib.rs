@@ -1,5 +1,8 @@
 //! Everything only bowu needs that isn't drawing: listing, file operations, archives and documents, drives, places, menu actions.
 
+#[macro_use]
+extern crate qingqi_core;
+
 pub mod actions;
 pub mod archive;
 pub mod custom;
@@ -18,7 +21,14 @@ pub mod remote;
 pub mod thumbs;
 pub mod trash;
 
+use qingqi_core::lang::Tr;
 use qingqi_core::{apps, cache_dir, config_dir, data_dir, data_dirs, escape, find_program, free_space, from_uri, home, human_size, is_executable, local, process, to_uri, xml};
+
+qingqi_core::tests_in_chinese!();
+
+/// What a failure to write begins with.
+pub(crate) const UNWRITTEN: Tr = Tr("Couldn't write: ", "写入失败：");
+pub(crate) fn unwritten(e: impl std::fmt::Display) -> String { format!("{UNWRITTEN}{e}") }
 
 /// Text in another encoding, by the C library. None if it isn't valid in it. With `cut`, the last character may be incomplete.
 pub(crate) fn convert(b: &[u8], from: &std::ffi::CStr, cut: bool) -> Option<String> {

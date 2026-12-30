@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::Ordering::Relaxed;
 
+use qingqi::lang::{Tr, tr};
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::mime::describe;
 use bowu_core::ops::Conflict;
@@ -124,7 +125,7 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let (part, there) = (s.ui.find.now(), shows_search(s, w));
     let search = if there { t.search.as_ref() } else { Some(&s.ui.said).filter(|_| part > 0.0) };
     // At the end of the path, or of the search while that's there.
-    let find = || el().key("find").label("搜索").size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Find).child(glyph(s, "edit-find-symbolic", 16.0, if s.ui.hot == "find" { l.text } else { l.dim }));
+    let find = || el().key("find").label(tr("Search", "搜索")).size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Find).child(glyph(s, "edit-find-symbolic", 16.0, if s.ui.hot == "find" { l.text } else { l.dim }));
     // While the search comes, the ground is cut in two beside the sign, and only then do the new ends get round.
     let cut = 12.0 * (1.0 - part * 2.0).max(0.0);
     let piece = |w: f32, from: f32| row().w(w).h(38.0).center_y().scroll(0.0).child(el().pin(Some(from), Some(0.0), None, None).size(w + cut, 38.0).radius(12.0).fill(l.field));
@@ -136,32 +137,32 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
             let own = s.special.iter().find(|d| d.0 == *p).map(|d| d.1);
             picture(s.icon(&own.into_iter().chain(["folder"]).collect::<Vec<_>>(), 16.0), 16.0, l.text)
         } else { glyph(s, match &t.loc { Loc::Trash => "user-trash-symbolic", Loc::Recent => "document-open-recent-symbolic", _ => "network-workgroup-symbolic" }, 16.0, l.accent) })
-        .child(input(l, &s.path, Field::Path, "位置")).children(search.is_none().then(find));
+        .child(input(l, &s.path, Field::Path, tr("Location", "位置"))).children(search.is_none().then(find));
     let mut bar = row().h(54.0).w_full().px(8.0).gap(2.0).center_y()
-        .child(button(s, l, "menu", "view-more-symbolic", "菜单", true, Act::MainMenu))
-        .child(button(s, l, "back", "go-previous-symbolic", "后退", !t.back.is_empty(), Act::Back))
-        .child(button(s, l, "forward", "go-next-symbolic", "前进", !t.forward.is_empty(), Act::Forward))
-        .child(button(s, l, "up", "go-up-symbolic", "上一级", up, Act::Up))
-        .child(button(s, l, "home", "go-home-symbolic", "主文件夹", true, Act::Home))
+        .child(button(s, l, "menu", "view-more-symbolic", tr("Menu", "菜单"), true, Act::MainMenu))
+        .child(button(s, l, "back", "go-previous-symbolic", tr("Back", "后退"), !t.back.is_empty(), Act::Back))
+        .child(button(s, l, "forward", "go-next-symbolic", tr("Forward", "前进"), !t.forward.is_empty(), Act::Forward))
+        .child(button(s, l, "up", "go-up-symbolic", tr("Parent folder", "上一级"), up, Act::Up))
+        .child(button(s, l, "home", "go-home-symbolic", tr("Home", "主文件夹"), true, Act::Home))
         .child(el().w(4.0));
     bar = if let Some(q) = search {
         // It comes out of the end of the path, and the sign stays where it is.
-        let mut f = input(l, q, Field::Search, "搜索");
+        let mut f = input(l, q, Field::Search, tr("Search", "搜索"));
         if !there { f.action = None; }
         let e = piece(wide, -cut).pl(12.0 * part).pr(SIGN).child(f).child(find().pin(None, Some(5.0), Some(6.0), None));
         bar.child(row().grow(1.0).center_y().children((!tight || part < 1.0).then_some(path)).child(el().w(gap)).child(e))
     } else { bar.child(path) };
     bar = bar.child(el().w(4.0));
-    if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
+    if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), tr("View", "视图"), true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", tr("New folder", "新建文件夹"), s.dir().is_some(), Act::NewDir)); }
     // Greyed out where it can't be, but still lit if it comes back later.
     let can = s.prefs.view != View::Columns && s.ui.roomy;
-    let e = row().key("preview-side").label("预览").size(34.0, 34.0).center().radius(10.0).fill(if s.prefs.preview { l.on } else { NONE })
+    let e = row().key("preview-side").label(tr("Preview", "预览")).size(34.0, 34.0).center().radius(10.0).fill(if s.prefs.preview { l.on } else { NONE })
         .child(picture(s.icon(&["sidebar-show-right-symbolic", "view-right-pane-symbolic", "view-right-close-symbolic", "view-dual-symbolic"], 16.0), 16.0, if can { l.text } else { a(l.text, 0.35) }));
     bar.child(if can { e.hover(l.hover).on_press(Act::Preview) } else { e })
 }
 
 fn sidebar(s: &App, l: &Look) -> El {
-    let mut v = col().key("side").label("侧栏").w(SIDE).h_full().pb(8.0).scroll(s.ui.scrolls.get("side").copied().unwrap_or(0.0)).on_press(Act::Side);
+    let mut v = col().key("side").label(tr("Sidebar", "侧栏")).w(SIDE).h_full().pb(8.0).scroll(s.ui.scrolls.get("side").copied().unwrap_or(0.0)).on_press(Act::Side);
     for (n, (label, _, places)) in s.sections().into_iter().enumerate() {
         let mut shown = places.into_iter().filter(|p| !s.prefs.hide.contains(&p.key())).peekable();
         if shown.peek().is_none() { continue; }
@@ -200,7 +201,7 @@ fn place(s: &App, l: &Look, p: Place, key: String) -> El {
     let mut r = row().key(key.clone()).h(34.0).grow(1.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if drop { l.selected } else if here { l.on } else { NONE })
         .child(glyph(s, p.icon, 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
     if !here { r = r.hover(l.hover); }
-    if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label("卸载").size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
+    if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label(tr("Unmount", "卸载")).size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
     row().key(key).label(p.label.clone()).h(PLACE_H).w_full().px(8.0).center_y().child(r).on_press(Act::Place(p))
 }
 
@@ -209,7 +210,7 @@ fn tabs(s: &App, l: &Look) -> El {
     row().w_full().h(42.0).pr(8.0).pb(4.0).gap(4.0).children(s.tabs.iter().enumerate().map(|(i, t)| {
         row().key(format!("tab-{}", t.id)).label(t.loc.title()).grow(1.0).h_full().pl(14.0).pr(6.0).center_y().radius(10.0).fill(if i == s.cur { l.field } else { NONE }).hover(l.field).on_press(Act::Tab(i))
             .child(l.t(t.loc.title()).grow(1.0).cut(Cut::End))
-            .child(row().key(format!("close-{}", t.id)).label("关闭标签页").size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::CloseTab(i)).child(glyph(s, "window-close-symbolic", 14.0, l.dim)))
+            .child(row().key(format!("close-{}", t.id)).label(tr("Close tab", "关闭标签页")).size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::CloseTab(i)).child(glyph(s, "window-close-symbolic", 14.0, l.dim)))
     }))
 }
 
@@ -224,22 +225,22 @@ fn status_text(s: &App) -> String {
     if let [e] = &sel[..] {
         p.push(format!("“{}”", e.name));
         if !e.is_dir { p.push(qingqi::human_size(size)); }
-        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, n)| format!("{}，{n} 项", qingqi::human_size(b)))); }
+        else if local { p.push(s.folder_size().map_or(tr("Calculating size…", "正在计算大小…").into(), |(b, n)| count!(n, "{}, {n} item", "{}, {n} items", "{}，{n} 项", qingqi::human_size(b)))); }
         p.push(describe(e.mime).into());
     } else if sel.is_empty() { p.extend(counts(s)); } else {
-        p.push(format!("已选 {} 项", sel.len()));
+        p.push(trf!("{} selected", "已选 {} 项", sel.len()));
         if !dirs { p.push(qingqi::human_size(size)); }
-        else if local { p.push(s.folder_size().map_or("正在计算大小…".into(), |(b, _)| qingqi::human_size(b + size))); }
+        else if local { p.push(s.folder_size().map_or(tr("Calculating size…", "正在计算大小…").into(), |(b, _)| qingqi::human_size(b + size))); }
     }
     p.join("  |  ")
 }
 /// What's in the folder. Nothing if it's empty, as that's said in its place.
 pub fn counts(s: &App) -> Vec<String> {
     let t = s.tab();
-    if t.shown.is_empty() { return if t.loading { vec!["正在读取…".into()] } else { vec![] }; }
+    if t.shown.is_empty() { return if t.loading { vec![tr("Loading…", "正在读取…").into()] } else { vec![] }; }
     let dirs = s.shown().filter(|e| e.is_dir).count();
     let files = t.shown.len() - dirs;
-    [(dirs, format!("{dirs} 个文件夹")), (files, format!("{files} 个文件：{}", qingqi::human_size(s.shown().filter(|e| !e.is_dir).map(|e| e.size).sum())))].into_iter().filter(|c| c.0 > 0).map(|c| c.1).collect()
+    [(dirs, count!(dirs, "{dirs} folder", "{dirs} folders", "{dirs} 个文件夹")), (files, count!(files, "{files} file, {}", "{files} files, {}", "{files} 个文件：{}", qingqi::human_size(s.shown().filter(|e| !e.is_dir).map(|e| e.size).sum())))].into_iter().filter(|c| c.0 > 0).map(|c| c.1).collect()
 }
 
 // Choosing for another program
@@ -259,8 +260,10 @@ fn foot(s: &App, w: f32) -> f32 {
 /// About as wide as a button with this on it is.
 fn wide(s: &App, t: &str) -> f32 { (t.chars().map(|c| if c.is_ascii() { 0.6 } else { 1.0 }).sum::<f32>() * s.theme.font_size + 40.0).ceil() }
 const MAIN: f32 = 180.0;
+/// How wide a column of these labels is. English ones need more than the usual width.
+fn names(s: &App, usual: f32, labels: &[&str]) -> f32 { labels.iter().map(|t| wide(s, t) - 40.0).fold(usual, f32::max) }
 fn fit_foot(s: &App, c: &Choose, w: f32) -> (bool, f32, f32) {
-    let left = w - SIDE - PAD - wide(s, "取消") - wide(s, &c.accept()).min(MAIN) - PAD * 2.0;
+    let left = w - SIDE - PAD - wide(s, tr("Cancel", "取消")) - wide(s, &c.accept()).min(MAIN) - PAD * 2.0;
     share(left, c.saves(), !c.folders() && !c.request.filters.is_empty())
 }
 /// Shares out what the buttons leave: whether the name needs a row of its own, how wide the type menu is, and what's left for text.
@@ -272,12 +275,12 @@ fn share(left: f32, saves: bool, types: bool) -> (bool, f32, f32) {
 
 pub fn filter_name(f: &Filter) -> String {
     if !f.name.is_empty() { return f.name.clone(); }
-    f.rules.iter().map(|r| match r { Rule::Glob(s) | Rule::Mime(s) => s.as_str() }).collect::<Vec<_>>().join("、")
+    f.rules.iter().map(|r| match r { Rule::Glob(s) | Rule::Mime(s) => s.as_str() }).collect::<Vec<_>>().join(tr(", ", "、"))
 }
 
 /// What's going on, whatever is chosen.
 fn news(s: &App) -> Option<String> {
-    s.jobs.first().filter(|_| !s.jobs_open()).map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| "正在读取…".into()))
+    s.jobs.first().filter(|_| !s.jobs_open()).map(|j| format!("{}…", j.label)).or_else(|| s.said().map(Into::into)).or_else(|| s.tab().loading.then(|| tr("Loading…", "正在读取…").into()))
 }
 /// What the main button would take.
 fn picked_text(s: &App, c: &Choose) -> String {
@@ -285,13 +288,13 @@ fn picked_text(s: &App, c: &Choose) -> String {
     if let Some(n) = news(s) { return n; }
     let t = s.tab();
     let one = |e: &Entry| if e.is_dir { e.name.clone() } else { format!("{}  |  {}", e.name, qingqi::human_size(e.size)) };
-    if t.visual.is_some() { return format!("可视  |  已选 {} 项", t.selected.len()); }
+    if t.visual.is_some() { return trf!("Visual  |  {} selected", "可视  |  已选 {} 项", t.selected.len()); }
     // The cursor may do as the choice there, and then it's named.
     if s.columns() && t.selected.is_empty() && let [e] = &s.chosen()[..] { return one(e); }
     let mut picked = s.shown().filter(|e| t.selected.contains(&e.path));
     match (picked.next(), t.selected.len()) {
         (Some(e), 1) => one(e),
-        (Some(_), n) => format!("已选 {n} 项"),
+        (Some(_), n) => trf!("{n} selected", "已选 {n} 项"),
         // The folder that's open is what it takes then.
         _ if c.folders() && matches!(t.loc, Loc::Dir(_)) => t.loc.title(),
         _ => String::new(),
@@ -318,7 +321,7 @@ fn footer(s: &App, l: &Look, c: &Choose, w: f32) -> El {
     let said = text(label.clone(), l.size, if on { l.accent_text } else { a(l.text, 0.4) });
     let own = wide(s, &label);
     let main = row().key("accept").label(label).h(38.0).px(12.0).w(own.min(MAIN)).center().radius(12.0).fill(if on { l.accent } else { l.field }).child(if own > MAIN { said.grow(1.0).cut(Cut::End) } else { said });
-    let name = || row().h(38.0).grow(1.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, &c.name, Field::Name, "文件名"));
+    let name = || row().h(38.0).grow(1.0).px(12.0).center_y().radius(12.0).fill(l.field).child(input(l, &c.name, Field::Name, tr("File name", "文件名")));
     let line = || row().w_full().h(FOOT).gap(PAD).center_y();
     if two { v = v.child(line().h(FOOT - PAD).pt(PAD).child(name())); }
     let types = r.filters.get(r.filter).filter(|_| !c.folders());
@@ -328,17 +331,17 @@ fn footer(s: &App, l: &Look, c: &Choose, w: f32) -> El {
     if let Some(f) = types { let e = drop("filters".into(), filter_name(f), Act::Filters).h(38.0).radius(12.0); b = b.child(if two { e.grow(1.0) } else { e.w(menu) }); }
     // With no room for it in the row, it's over the files for as long as it lasts.
     if let Some(n) = news(s).filter(|_| c.saves() || room < 60.0) { v = v.child(row().key("news").pin(Some(8.0), Some(-38.0), None, None).h(30.0).px(12.0).center().radius(10.0).fill(l.menu).border(l.border).child(text(n, l.small, l.text))); }
-    v.child(b.child(row().key("leave").label("取消").h(38.0).w(wide(s, "取消")).center().radius(12.0).fill(l.field).hover(l.hover).on_press(Act::Leave).child(l.t("取消")))
+    v.child(b.child(row().key("leave").label(tr("Cancel", "取消")).h(38.0).w(wide(s, tr("Cancel", "取消"))).center().radius(12.0).fill(l.field).hover(l.hover).on_press(Act::Leave).child(l.t(tr("Cancel", "取消"))))
         .child(if on { main.hover(a(l.view, 0.15)).on_press(Act::Accept) } else { main }))
 }
 
 fn status(s: &App, l: &Look, w: f32) -> El {
-    let mode = s.tab().visual.as_ref().map(|_| row().h(20.0).px(8.0).center().radius(6.0).fill(l.accent).child(text("可视", l.small * 0.95, l.accent_text)));
+    let mode = s.tab().visual.as_ref().map(|_| row().h(20.0).px(8.0).center().radius(6.0).fill(l.accent).child(text(tr("Visual", "可视"), l.small * 0.95, l.accent_text)));
     let own = row().h(30.0).w_full().px(12.0).gap(10.0).center_y().children(mode).child(text(s.ui.status.clone().unwrap_or_default(), l.small, a(l.text, 0.7)).grow(1.0).cut(Cut::End));
     if s.jobs.is_empty() { return own; }
     let (n, f, open) = (s.jobs.len(), together(&s.jobs), s.jobs_open());
-    let says = match f { Some(f) => format!("{n} 个任务 {}", percent(f)), None => format!("{n} 个任务") };
-    own.child(row().key("jobs").label("正在进行的任务").h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
+    let says = match f { Some(f) => count!(n, "{n} task {}", "{n} tasks {}", "{n} 个任务 {}", percent(f)), None => count!(n, "{n} task", "{n} tasks", "{n} 个任务") };
+    own.child(row().key("jobs").label(tr("Running tasks", "正在进行的任务")).h(24.0).px(8.0).gap(8.0).center_y().radius(7.0).fill(if open { l.field } else { NONE }).hover(l.hover).on_press(Act::Jobs)
         .child(text(says, l.small, l.text)).children((w >= 240.0).then(|| bar(l, f.unwrap_or(0.0), if w < 320.0 { 40.0 } else { 90.0 }))).child(glyph(s, if open { "go-down-symbolic" } else { "go-up-symbolic" }, 12.0, l.dim)))
 }
 
@@ -361,12 +364,12 @@ fn percent(f: f32) -> String { format!("{}%", ((f * 100.0) as u32).min(99)) }
 fn named(j: &Job) -> String { if j.what.is_empty() { j.label.into() } else { format!("{} {}", j.label, j.what) } }
 /// How far it is, how fast, and how long it still takes, or less of that.
 fn says(j: &Job, less: usize) -> String {
-    if let Some(f) = of(&j.progress.looked, &j.progress.to_look) { return format!("正在核对 {}", percent(f)); }
-    let Some(f) = done(j) else { return if j.progress.blind.load(Relaxed) { "正在写入".into() } else { String::new() } };
+    if let Some(f) = of(&j.progress.looked, &j.progress.to_look) { return trf!("Verifying {}", "正在核对 {}", percent(f)); }
+    let Some(f) = done(j) else { return if j.progress.blind.load(Relaxed) { tr("Writing", "正在写入").into() } else { String::new() } };
     let mut v = vec![percent(f)];
     if let Some(p) = &j.pace && let Some((n, _)) = p.speed {
         if less < 1 { v.push(speed(n)); }
-        if less < 2 && let Some(t) = p.left { v.push(format!("剩余 {}", time_left(t))); }
+        if less < 2 && let Some(t) = p.left { v.push(trf!("{} left", "剩余 {}", time_left(t))); }
     }
     v.join("  |  ")
 }
@@ -376,12 +379,12 @@ fn speed(n: u64) -> String {
     match s.split_once('.') { Some((a, b)) if a.len() > 1 => format!("{a}{}/s", &b[1..]), _ => format!("{s}/s") }
 }
 fn time_left(s: u64) -> String {
-    match (s / 3600, s % 3600 / 60) { (0, 0) => format!("{s} 秒"), (0, m) => format!("{m} 分钟"), (h, 0) => format!("{h} 小时"), (h, m) => format!("{h} 小时 {m} 分钟") }
+    match (s / 3600, s % 3600 / 60) { (0, 0) => trf!("{s} s", "{s} 秒"), (0, m) => trf!("{m} min", "{m} 分钟"), (h, 0) => trf!("{h} h", "{h} 小时"), (h, m) => trf!("{h} h {m} min", "{h} 小时 {m} 分钟") }
 }
 fn bar(l: &Look, f: f32, w: f32) -> El { el().size(w, 5.0).radius(2.5).fill(l.field).child(el().size(w * f, 5.0).radius(2.5).fill(l.accent)) }
 fn stop(s: &App, l: &Look, j: &Job) -> El {
     if j.progress.settled.load(Relaxed) || j.progress.total.load(Relaxed) == 0 && !j.stops { return el().size(22.0, 22.0); }
-    row().key(format!("cancel-{}", j.id)).label("取消").size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
+    row().key(format!("cancel-{}", j.id)).label(tr("Cancel", "取消")).size(22.0, 22.0).center().radius(7.0).hover(l.hover).on_press(Act::CancelJob(j.id)).child(glyph(s, "window-close-symbolic", 13.0, l.text))
 }
 
 /// Every running job, above the status bar. As much of it as fits below the toolbar.
@@ -491,14 +494,14 @@ fn many_text(s: &App) -> String {
     for e in s.shown().filter(|e| t.selected.contains(&e.path)) { if e.is_dir { dirs = true; far |= e.far; } else { size += e.size; } }
     // Counting over the network would take ages.
     if far { return String::new(); }
-    match if dirs { s.folder_size() } else { Some((0, 0)) } { Some((b, _)) => format!("共 {}", qingqi::human_size(b + size)), None => "正在计算大小…".into() }
+    match if dirs { s.folder_size() } else { Some((0, 0)) } { Some((b, _)) => trf!("{} in total", "共 {}", qingqi::human_size(b + size)), None => tr("Calculating size…", "正在计算大小…").into() }
 }
 
 fn pane(s: &App, l: &Look) -> Option<El> {
     let [_, _, w, h] = s.ui.pane?;
     if s.columns() { return None; }
     let n = s.tab().selected.len();
-    let e = if n > 1 { preview::hint(l, [w, h], Some(&format!("已选 {n} 项")), &s.ui.many) } else if n == 0 { preview::hint(l, [w, h], None, "") } else { preview::draw(s, l, [w, h]) };
+    let e = if n > 1 { preview::hint(l, [w, h], Some(&trf!("{n} selected", "已选 {n} 项")), &s.ui.many) } else if n == 0 { preview::hint(l, [w, h], None, "") } else { preview::draw(s, l, [w, h]) };
     Some(row().w(w + PAD).h_full().child(e.fill(l.view).radius(14.0).on_press(Act::Around).children(l.edge())))
 }
 
@@ -524,7 +527,7 @@ pub fn scroll_bar(l: &Look, key: &str, act: Act, (y, h): (f32, f32), shown: f32)
 
 fn files(s: &App, l: &Look) -> El {
     let (t, g, u) = (s.tab(), &s.ui.grid, &s.ui);
-    let mut card = col().key("files").label("文件").grow(1.0).w_full();
+    let mut card = col().key("files").label(tr("Files", "文件")).grow(1.0).w_full();
     if !s.columns() { card = card.fill(l.view).radius(14.0); }
     if s.prefs.view == View::List { card = card.child(header(s, l)); }
     // Only the rows on screen are made.
@@ -549,12 +552,12 @@ fn files(s: &App, l: &Look) -> El {
     if !s.columns() { card = card.children(l.edge()); }
     if s.drop_on.is_some() && s.drop_on == s.dir() { let d = if s.columns() { 3.0 } else { 0.0 }; card = card.child(el().pin(Some(d), Some(d), Some(d), Some(d)).radius(14.0 - d).ring(a(l.accent, 0.6), 2.0)); }
     if let Some(e) = &t.error { card = card.child(note(l, &shut(e))); }
-    else if t.shown.is_empty() && !t.loading { card = card.child(note(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { "没有找到" } else if t.loc == Loc::Trash { "回收站是空的" } else if s.choose.as_ref().is_some_and(|c| t.entries.iter().any(|e| !c.shows(e))) { "没有这种类型的文件" } else if t.loc == Loc::Recent { "没有最近访问的文件" } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { "没有发现其他电脑" } else { EMPTY })); }
+    else if t.shown.is_empty() && !t.loading { card = card.child(note(l, if t.search.as_ref().is_some_and(|q| !q.text.is_empty()) { tr("Not found", "没有找到") } else if t.loc == Loc::Trash { tr("Trash is empty", "回收站是空的") } else if s.choose.as_ref().is_some_and(|c| t.entries.iter().any(|e| !c.shows(e))) { tr("No files of this type", "没有这种类型的文件") } else if t.loc == Loc::Recent { tr("No recent files", "没有最近访问的文件") } else if matches!(&t.loc, Loc::Net(u) if u.starts_with("network:")) { tr("No other computers found", "没有发现其他电脑") } else { EMPTY.get() })); }
     row().w_full().grow(1.0).pr(PAD).child(if s.columns() { columns::card(s, l, card) } else { card.h_full() })
 }
 
-pub const EMPTY: &str = "文件夹是空的";
-pub fn shut(e: &str) -> String { format!("打不开文件夹：{e}") }
+pub const EMPTY: Tr = Tr("The folder is empty", "文件夹是空的");
+pub fn shut(e: &str) -> String { trf!("Couldn't open folder: {e}", "打不开文件夹：{e}") }
 /// Words where the files would be, when there are none.
 pub fn note(l: &Look, t: &str) -> El { row().pin(Some(20.0), Some(60.0), Some(20.0), None).center_x().child(text(t, l.size, l.dim).cut(Cut::Wrap(6))) }
 
@@ -595,7 +598,7 @@ pub fn dragged(s: &App) -> (El, [f32; 4]) {
     const STEP: f32 = 6.0;
     let (l, v) = (look(s), &s.ui.dragged);
     let files: Vec<&Entry> = v.iter().take(3).filter_map(|p| s.shown().find(|e| e.path == *p)).collect();
-    let name = match (&v[..], files.first()) { ([_], Some(e)) => e.name.clone(), _ => format!("{} 项", v.len()) };
+    let name = match (&v[..], files.first()) { ([_], Some(e)) => e.name.clone(), _ => count!(v.len(), "{} item", "{} items", "{} 项", v.len()) };
     let size = s.ui.grid.icon.clamp(48.0, 96.0);
     let up = STEP * files.len().saturating_sub(1) as f32;
     let left = (W - size) / 2.0;
@@ -624,9 +627,9 @@ fn header(s: &App, l: &Look) -> El {
         match w { Some(w) => e.w(w), None => e.grow(1.0) }
     };
     let (kind, time) = columns(s);
-    let mut r = row().w_full().h(LIST_ROW).pl(30.0).pr(8.0).child(one("名称", SortBy::Name, None)).child(one("大小", SortBy::Size, Some(100.0)));
-    if kind { r = r.child(one("类型", SortBy::Type, Some(170.0))); }
-    if time { r = r.child(one("修改时间", SortBy::Modified, Some(150.0))); }
+    let mut r = row().w_full().h(LIST_ROW).pl(30.0).pr(8.0).child(one(tr("Name", "名称"), SortBy::Name, None)).child(one(tr("Size", "大小"), SortBy::Size, Some(100.0)));
+    if kind { r = r.child(one(tr("Type", "类型"), SortBy::Type, Some(170.0))); }
+    if time { r = r.child(one(tr("Modified", "修改时间"), SortBy::Modified, Some(150.0))); }
     r
 }
 
@@ -679,7 +682,7 @@ pub fn menu(s: &App, m: &Menu, top: bool, h: f32) -> El {
         match it {
             Item::Line => col().h(LINE).w_full().center_y().child(el().h(1.0).w_full().fill(l.rule(0.6))),
             Item::Do { label, icon, hint, cmd, on } => {
-                let (label, icon, hint): (&str, &str, &str) = if s.shift && matches!(cmd, menu::Cmd::Trash) { ("永久删除…", "edit-delete-symbolic", if hint.is_empty() { "" } else { "Shift+Delete" }) } else { (label, icon, hint) };
+                let (label, icon, hint): (&str, &str, &str) = if s.shift && matches!(cmd, menu::Cmd::Trash) { (tr("Delete permanently…", "永久删除…"), "edit-delete-symbolic", if hint.is_empty() { "" } else { "Shift+Delete" }) } else { (label, icon, hint) };
                 base(label, icon, *on).child(l.s(hint))
             }
             Item::Sub { label, icon, .. } => base(label, icon, true).child(glyph(s, "go-next-symbolic", 12.0, l.dim)).fill(if open == Some(i) { a(l.text, 0.1) } else { NONE }),
@@ -704,10 +707,11 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
     // Red words on a plain button: clearly the dangerous one, without inviting the click.
     let red: Color = if l.view[1] < 80 { [0xff, 0x8a, 0x80, 255] } else { [0xb3, 0x26, 0x1e, 255] };
     let danger = |label: &str| row().key("ok").label(label).h(36.0).px(18.0).center().radius(10.0).fill(l.field).hover(a(red, 0.2)).on_press(Act::Ok).child(text(label, l.size, red));
-    let cancel = || push("cancel", "取消", false, Act::Cancel);
+    let cancel = || push("cancel", tr("Cancel", "取消"), false, Act::Cancel);
     let ok = |t: &str| vec![cancel(), push("ok", t, true, Act::Ok)];
-    let names = |v: &[PathBuf]| if let [p] = v { format!("“{}”", p.file_name().unwrap_or_default().to_string_lossy()) } else { format!("选中的 {} 项", v.len()) };
-    let away = |v: &[PathBuf]| match s.away_among(v).len() { 0 => String::new(), n => format!("（{n} 项在其他文件夹）") };
+    // The name if it's only one.
+    let one = |v: &[PathBuf]| if let [p] = v { Some(p.file_name().unwrap_or_default().to_string_lossy().into_owned()) } else { None };
+    let away = |v: &[PathBuf]| match s.away_among(v).len() { 0 => String::new(), n => count!(n, " ({n} in another folder)", " ({n} in other folders)", "（{n} 项在其他文件夹）") };
     // Around the button the keys are on, and a little away from it so that it shows on any colour.
     let at = s.picked();
     let lit = |i: usize, e: El| if at == Some(i) { e.child(el().pin(Some(-4.0), Some(-4.0), Some(-4.0), Some(-4.0)).radius(14.0).ring(l.accent, 2.0)) } else { e };
@@ -715,22 +719,22 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
     let elsewhere = |v: &[PathBuf], c: Color| {
         let (far, mut b) = (s.away_among(v), vec![]);
         if far.is_empty() { return b; }
-        b.push(text(if v.len() == 1 { "位置：".into() } else { format!("{} 项在其他文件夹：", far.len()) }, l.size, c).bold());
+        b.push(text(if v.len() == 1 { tr("Location:", "位置：").into() } else { count!(far.len(), "{} item in another folder:", "{} items in other folders:", "{} 项在其他文件夹：", far.len()) }, l.size, c).bold());
         b.extend(far.iter().take(5).map(|p| l.s(p.display().to_string()).w_full().cut(Cut::Middle)));
-        if far.len() > 5 { b.push(l.s(format!("还有 {} 项", far.len() - 5))); }
+        if far.len() > 5 { b.push(l.s(trf!("{} more", "还有 {} 项", far.len() - 5))); }
         b
     };
     // What's left of the buttons.
     let mut left = el().grow(1.0);
     let (title, body, buttons): (String, Vec<El>, Vec<El>) = match d {
-        Dialog::Message(t, b) => (t.clone(), vec![para(b.clone())], vec![push("ok", "关闭", true, Act::Cancel)]),
-        Dialog::Rename(p, e) => ("重命名".into(), {
+        Dialog::Message(t, b) => (t.clone(), vec![para(b.clone())], vec![push("ok", tr("Close", "关闭"), true, Act::Cancel)]),
+        Dialog::Rename(p, e) => (tr("Rename", "重命名").into(), {
             let far = !s.away_among(std::slice::from_ref(p)).is_empty();
-            let at = if far { p.parent().map(|d| l.s(format!("位置：{}", d.display())).w_full().cut(Cut::Middle)) } else { None };
-            at.into_iter().chain([field(e, 0, "名称")]).collect()
-        }, ok("重命名")),
-        Dialog::NewDir(e) => ("新建文件夹".into(), vec![field(e, 0, "名称")], ok("创建")),
-        Dialog::NewFile(e, _) => ("新建文件".into(), vec![field(e, 0, "名称")], ok("创建")),
+            let at = if far { p.parent().map(|d| l.s(trf!("Location: {}", "位置：{}", d.display())).w_full().cut(Cut::Middle)) } else { None };
+            at.into_iter().chain([field(e, 0, tr("Name", "名称"))]).collect()
+        }, ok(tr("Rename", "重命名"))),
+        Dialog::NewDir(e) => (tr("New folder", "新建文件夹").into(), vec![field(e, 0, tr("Name", "名称"))], ok(tr("Create", "创建"))),
+        Dialog::NewFile(e, _) => (tr("New file", "新建文件").into(), vec![field(e, 0, tr("Name", "名称"))], ok(tr("Create", "创建"))),
         Dialog::Batch { paths, find, with } => {
             let new = crate::state::batch_names(paths, &find.text, &with.text);
             let v = list("preview", 220.0).gap(4.0).children(paths.iter().zip(&new).map(|(p, n)| {
@@ -738,68 +742,69 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 let same = old == *n;
                 row().w_full().gap(8.0).child(l.s(old).w(196.0).cut(Cut::Middle)).child(text(n.clone(), l.small, if same { l.dim } else { l.text }).grow(1.0).cut(Cut::Middle))
             }));
-            (format!("重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, "查找（留空为整个名称，扩展名不变）"), field(with, 1, "替换为"), para("{n}：序号\n{name}：原名称，仅查找留空时可用".into()), v], ok("重命名"))
+            (count!(paths.len(), "Rename {} item{}", "Rename {} items{}", "重命名 {} 项{}", paths.len(), away(paths)), vec![field(find, 0, tr("Find (empty for the whole name, extension kept)", "查找（留空为整个名称，扩展名不变）")), field(with, 1, tr("Replace with", "替换为")), para(tr("{n}: number\n{name}: original name, only if Find is empty", "{n}：序号\n{name}：原名称，仅查找留空时可用").into()), v], ok(tr("Rename", "重命名")))
         }
-        Dialog::Delete(v) => (format!("永久删除{}？", names(v)), elsewhere(v, red).into_iter().chain([para("删除后无法恢复".into())]).collect(), vec![cancel(), danger("永久删除")]),
-        Dialog::Trash(v) => (format!("把{}移到回收站？", names(v)), elsewhere(v, l.text), ok("移到回收站")),
+        Dialog::Delete(v) => (match one(v) { Some(p) => trf!("Delete “{p}” permanently?", "永久删除“{p}”？"), None => trf!("Delete the {} selected items permanently?", "永久删除选中的 {} 项？", v.len()) }, elsewhere(v, red).into_iter().chain([para(tr("Deleted items can't be restored", "删除后无法恢复").into())]).collect(), vec![cancel(), danger(tr("Delete permanently", "永久删除"))]),
+        Dialog::Trash(v) => (match one(v) { Some(p) => trf!("Move “{p}” to Trash?", "把“{p}”移到回收站？"), None => trf!("Move the {} selected items to Trash?", "把选中的 {} 项移到回收站？", v.len()) }, elsewhere(v, l.text), ok(tr("Move to Trash", "移到回收站"))),
         Dialog::Quit => {
             let mut v: Vec<El> = s.at_work().take(5).map(|j| row().w_full().gap(12.0).child(text(named(j), l.size, a(l.text, 0.8)).grow(1.0).cut(Cut::Middle)).child(text(says(j, 2), l.size, a(l.text, 0.8)))).collect();
             let more = s.at_work().count().saturating_sub(5);
-            if more > 0 { v.push(l.s(format!("还有 {more} 项"))); }
-            ("以下操作仍在进行中，确认退出？".into(), v, vec![cancel(), danger("退出")])
+            if more > 0 { v.push(l.s(trf!("{more} more", "还有 {more} 项"))); }
+            (tr("These tasks are still running. Quit anyway?", "以下操作仍在进行中，确认退出？").into(), v, vec![cancel(), danger(tr("Quit", "退出"))])
         }
-        Dialog::Overwrite(p) => (format!("替换已有的“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![], vec![cancel(), danger("替换")]),
-        Dialog::Select(e) => ("按名称选择".into(), vec![field(e, 0, "*.jpg;*.png")], ok("选择")),
-        Dialog::NameBookmark(_, e) => ("更改显示名称".into(), vec![field(e, 0, "留空为文件夹名称")], ok("确定")),
-        Dialog::Info(name, v) => (name.clone(), v.iter().map(|(k, t)| row().w_full().gap(12.0).child(text(*k, l.size, l.dim).w(60.0)).child(l.t(t.clone()).grow(1.0).cut(Cut::Wrap(9)))).collect(), vec![push("ok", "关闭", true, Act::Cancel)]),
-        Dialog::Unlock { paths, password, wrong, .. } => (format!("解压{}", names(paths)), wrong.then(|| para("密码错误".into())).into_iter().chain([field(password, 0, "密码")]).collect(), ok("解压")),
+        Dialog::Overwrite(p) => (trf!("Replace the existing “{}”?", "替换已有的“{}”？", p.file_name().unwrap_or_default().to_string_lossy()), vec![], vec![cancel(), danger(tr("Replace", "替换"))]),
+        Dialog::Select(e) => (tr("Select by name", "按名称选择").into(), vec![field(e, 0, "*.jpg;*.png")], ok(tr("Select", "选择"))),
+        Dialog::NameBookmark(_, e) => (tr("Change display name", "更改显示名称").into(), vec![field(e, 0, tr("Empty for the folder's name", "留空为文件夹名称"))], ok(tr("OK", "确定"))),
+        Dialog::Info(name, v) => { let w = names(s, 60.0, &v.iter().map(|x| x.0).collect::<Vec<_>>()); (name.clone(), v.iter().map(|(k, t)| row().w_full().gap(12.0).child(text(*k, l.size, l.dim).w(w)).child(l.t(t.clone()).grow(1.0).cut(Cut::Wrap(9)))).collect(), vec![push("ok", tr("Close", "关闭"), true, Act::Cancel)]) }
+        Dialog::Unlock { paths, password, wrong, .. } => (match one(paths) { Some(p) => trf!("Extract “{p}”", "解压“{p}”"), None => trf!("Extract {} archives", "解压选中的 {} 项", paths.len()) }, wrong.then(|| para(tr("Wrong password", "密码错误").into())).into_iter().chain([field(password, 0, tr("Password", "密码"))]).collect(), ok(tr("Extract", "解压"))),
         Dialog::Archive { paths, name, format, password } => {
             let chips = row().w_full().gap(6.0).children(archive::formats().into_iter().map(|i| {
                 let on = i == *format;
                 let e = row().key(format!("format-{i}")).label(archive::FORMATS[i].0).h(32.0).px(13.0).center().radius(9.0).fill(if on { l.accent } else { l.field }).on_press(Act::Format(i)).child(text(archive::FORMATS[i].0, l.size, if on { l.accent_text } else { l.text }));
                 if on { e } else { e.hover(l.hover) }
             }));
-            let mut v = vec![field(name, 0, "名称"), chips, para(archive::FORMATS[*format].1.into())];
-            if archive::FORMATS[*format].2 { v.push(field(password, 1, "密码（可选）")); }
-            (format!("把{}打成压缩包{}", names(paths), away(paths)), v, ok("创建"))
+            let mut v = vec![field(name, 0, tr("Name", "名称")), chips, para(archive::FORMATS[*format].1.get().into())];
+            if archive::FORMATS[*format].2 { v.push(field(password, 1, tr("Password (optional)", "密码（可选）"))); }
+            (match one(paths) { Some(p) => trf!("Compress “{p}”{}", "把“{p}”打成压缩包{}", away(paths)), None => trf!("Compress {} items{}", "把选中的 {} 项打成压缩包{}", paths.len(), away(paths)) }, v, ok(tr("Create", "创建")))
         }
         Dialog::Actions => {
             let n = s.custom.len();
-            let body = if n == 0 { col().w_full().h(140.0).center().radius(10.0).fill(a(l.text, 0.04)).child(l.s("无自定义动作")) } else { list("actions", 360.0).gap(2.0).children(s.custom.iter().enumerate().map(|(i, x)| {
+            let body = if n == 0 { col().w_full().h(140.0).center().radius(10.0).fill(a(l.text, 0.04)).child(l.s(tr("No custom actions", "无自定义动作"))) } else { list("actions", 360.0).gap(2.0).children(s.custom.iter().enumerate().map(|(i, x)| {
                 row().key(format!("action-{i}")).label(x.name.clone()).w_full().h(46.0).pl(10.0).pr(4.0).gap(4.0).center_y().radius(8.0).hover(l.hover).on_press(Act::Action(Some(i)))
                     .child(col().grow(1.0).child(l.t(x.name.clone()).w_full().cut(Cut::End)).child(l.s(x.command.clone()).w_full().cut(Cut::End)))
-                    .child(button(s, l, format!("up-{i}"), "go-up-symbolic", "上移", i > 0, Act::MoveAction(i, i.saturating_sub(1))))
-                    .child(button(s, l, format!("down-{i}"), "go-down-symbolic", "下移", i + 1 < n, Act::MoveAction(i, i + 1)))
-                    .child(button(s, l, format!("remove-{i}"), "edit-delete-symbolic", "删除", true, Act::RemoveAction(i)))
+                    .child(button(s, l, format!("up-{i}"), "go-up-symbolic", tr("Move up", "上移"), i > 0, Act::MoveAction(i, i.saturating_sub(1))))
+                    .child(button(s, l, format!("down-{i}"), "go-down-symbolic", tr("Move down", "下移"), i + 1 < n, Act::MoveAction(i, i + 1)))
+                    .child(button(s, l, format!("remove-{i}"), "edit-delete-symbolic", tr("Delete", "删除"), true, Act::RemoveAction(i)))
             })) };
-            left = row().grow(1.0).child(lit(0, push("add", "添加", false, Act::Action(None))));
-            ("自定义动作".into(), vec![body], vec![push("cancel", "关闭", false, Act::Cancel)])
+            left = row().grow(1.0).child(lit(0, push("add", tr("Add", "添加"), false, Act::Action(None))));
+            (tr("Custom actions", "自定义动作").into(), vec![body], vec![push("cancel", tr("Close", "关闭"), false, Act::Cancel)])
         }
         Dialog::EditAction { at, action, fields, error } => {
-            const HINTS: [(&str, &str); 5] = [("名称", ""), ("命令", "gimp %F"), ("文件名", "*.jpg;*.png"), ("数量", "不限，或 2-5"), ("子菜单", "无")];
-            let mut v: Vec<El> = (0..5).map(|i| row().w_full().gap(10.0).center_y().child(text(HINTS[i].0, l.size, l.dim).w(52.0)).child(field(&fields[i], i, HINTS[i].1).grow(1.0))).collect();
+            let hints = [(tr("Name", "名称"), ""), (tr("Command", "命令"), "gimp %F"), (tr("File names", "文件名"), "*.jpg;*.png"), (tr("Count", "数量"), tr("Any, or 2-5", "不限，或 2-5")), (tr("Submenu", "子菜单"), tr("None", "无"))];
+            let w = names(s, 52.0, &hints.map(|h| h.0));
+            let mut v: Vec<El> = (0..5).map(|i| row().w_full().gap(10.0).center_y().child(text(hints[i].0, l.size, l.dim).w(w)).child(field(&fields[i], i, hints[i].1).grow(1.0))).collect();
             // One line, lined up with the fields. Capitals stand for every selected file.
-            v.insert(2, row().w_full().pl(62.0).child(l.s("%f 文件   %d 文件夹   %n 文件名   %u 网址   大写为全部")));
-            v.push(text("适用类型", l.size, l.dim));
-            for r in [0..3, 3..6] { v.push(row().w_full().children(r.map(|i| check(s, l, format!("type-{i}"), custom::TYPES[i].1, action.types[i], Act::Type(i)).w(138.0)))); }
+            v.insert(2, row().w_full().pl(w + 10.0).child(l.s(tr("%f file  %d folder  %n name  %u URL  capital: all", "%f 文件   %d 文件夹   %n 文件名   %u 网址   大写为全部")).grow(1.0).cut(Cut::Wrap(2))));
+            v.push(text(tr("Applies to", "适用类型"), l.size, l.dim));
+            for r in [0..3, 3..6] { v.push(row().w_full().children(r.map(|i| check(s, l, format!("type-{i}"), custom::TYPES[i].1.get(), action.types[i], Act::Type(i)).w(138.0)))); }
             if !error.is_empty() { v.push(text(*error, l.size, red)); }
-            (if at.is_some() { "编辑动作" } else { "添加动作" }.into(), v, ok("保存"))
+            (if at.is_some() { tr("Edit action", "编辑动作") } else { tr("Add action", "添加动作") }.into(), v, ok(tr("Save", "保存")))
         }
-        Dialog::EmptyTrash => ("清空回收站？".into(), vec![para(if s.tab().loc == Loc::Trash { format!("{} 项，删除后无法恢复", s.trash_count()) } else { "删除后无法恢复".into() })], vec![cancel(), danger("清空")]),
+        Dialog::EmptyTrash => (tr("Empty Trash?", "清空回收站？").into(), vec![para(if s.tab().loc == Loc::Trash { count!(s.trash_count(), "{} item, it can't be restored", "{} items, they can't be restored", "{} 项，删除后无法恢复", s.trash_count()) } else { tr("Deleted items can't be restored", "删除后无法恢复").into() })], vec![cancel(), danger(tr("Empty", "清空"))]),
         Dialog::Conflict { sources, dir, names, .. } => {
             // Named only when it isn't the one on screen.
             let away = (s.dir().as_ref() != Some(dir)).then(|| Loc::Dir(dir.clone()).title());
-            let (title, mut body) = if let [n] = &names[..] { (away.map_or_else(|| format!("“{n}”已存在"), |d| format!("“{d}”里已有“{n}”")), vec![]) } else {
-                let more = if names.len() > 5 { format!("\n还有 {} 项", names.len() - 5) } else { String::new() };
-                (away.map_or_else(|| format!("{} 项已存在", names.len()), |d| format!("“{d}”里已有 {} 项", names.len())), vec![para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
+            let (title, mut body) = if let [n] = &names[..] { (away.map_or_else(|| trf!("“{n}” already exists", "“{n}”已存在"), |d| trf!("“{n}” already exists in “{d}”", "“{d}”里已有“{n}”")), vec![]) } else {
+                let more = if names.len() > 5 { trf!("\n{} more", "\n还有 {} 项", names.len() - 5) } else { String::new() };
+                (away.map_or_else(|| trf!("{} items already exist", "{} 项已存在", names.len()), |d| trf!("{} items already exist in “{d}”", "“{d}”里已有 {} 项", names.len())), vec![para(format!("{}{more}", names.iter().take(5).cloned().collect::<Vec<_>>().join("\n")))])
             };
-            body.push(para("替换：原有的移到回收站\n都保留：自动加编号".into()));
+            body.push(para(tr("Replace: the existing items are moved to Trash\nKeep both: a number is added to the name", "替换：原有的移到回收站\n都保留：自动加编号").into()));
             let mut b = vec![cancel()];
-            if sources.len() > 1 { b.push(push("skip", "跳过", false, Act::Pick(Conflict::Skip))); }
-            b.extend([push("both", "都保留", false, Act::Pick(Conflict::KeepBoth)), push("replace", "替换", false, Act::Pick(Conflict::Replace))]);
+            if sources.len() > 1 { b.push(push("skip", tr("Skip", "跳过"), false, Act::Pick(Conflict::Skip))); }
+            b.extend([push("both", tr("Keep both", "都保留"), false, Act::Pick(Conflict::KeepBoth)), push("replace", tr("Replace", "替换"), false, Act::Pick(Conflict::Replace))]);
             (title, body, b)
         }
-        Dialog::Login { uri, user, password, wrong, .. } => ("需要登录".into(), vec![para(if *wrong { format!("用户名或密码错误：{uri}") } else { uri.clone() }), field(user, 0, "用户名"), field(password, 1, "密码")], ok("连接")),
+        Dialog::Login { uri, user, password, wrong, .. } => (tr("Sign in", "需要登录").into(), vec![para(if *wrong { trf!("Wrong user name or password: {uri}", "用户名或密码错误：{uri}") } else { uri.clone() }), field(user, 0, tr("User name", "用户名")), field(password, 1, tr("Password", "密码"))], ok(tr("Connect", "连接"))),
         Dialog::OpenWith { mime, filter, default, .. } => {
             let q = filter.text.to_lowercase();
             // Half a row at the end shows there's more.
@@ -811,36 +816,37 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 let y = n as f32 * 38.0 - top;
                 if y > -38.0 && y < 323.0 { e.child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End)) } else { e }
             }).collect();
-            let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s("没有找到")) } else { list("apps", 323.0).h(323.0).children(rows) };
-            left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); format!("设为{}{d}{}的默认程序", if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }) }, *default, Act::Default).grow(1.0);
-            ("选择程序".into(), vec![field(filter, 0, "搜索程序"), v], vec![cancel()])
+            let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s(tr("Not found", "没有找到"))) } else { list("apps", 323.0).h(323.0).children(rows) };
+            left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); let (a, b) = (if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }); trf!("Set as default for “{d}”", "设为{a}{d}{b}的默认程序") }, *default, Act::Default).grow(1.0);
+            (tr("Choose application", "选择程序").into(), vec![field(filter, 0, tr("Search applications", "搜索程序")), v], vec![cancel()])
         }
         Dialog::Properties { entries, size, free, of, trash, .. } => {
-            let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(84.0)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
-            let total = size.map_or("正在计算…".into(), |(b, n)| if n > 1 { format!("{}，共 {n} 项", qingqi::human_size(b)) } else { format!("{}（{b} 字节）", qingqi::human_size(b)) });
+            let wide = names(s, 84.0, &[tr("Free space", "可用空间"), tr("Permissions", "权限")]);
+            let line = |k: &str, v: String| row().w_full().gap(12.0).child(text(k, l.size, l.dim).w(wide)).child(l.t(v).grow(1.0).cut(Cut::Wrap(6)));
+            let total = size.map_or(tr("Calculating…", "正在计算…").into(), |(b, n)| if n > 1 { trf!("{}, {n} items", "{}，共 {n} 项", qingqi::human_size(b)) } else { count!(b, "{} ({b} byte)", "{} ({b} bytes)", "{}（{b} 字节）", qingqi::human_size(b)) });
             let mut v = vec![];
             if let [e] = &entries[..] {
                 v.push(row().w_full().center_x().child(file_picture(s, e, 64.0, false, Turn::Now)));
-                v.extend([line("名称", e.name.clone()), line("类型", if e.is_dir { "文件夹".into() } else { format!("{}（{}）", describe(e.mime), e.mime) }), line("位置", e.path.parent().unwrap_or(&e.path).display().to_string())]);
-                if e.is_link { v.push(line("链接到", of.1.clone())); }
-                v.push(line("大小", total));
-                if let Some(n) = free { v.push(line("可用空间", n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(qingqi::human_size).collect::<Vec<_>>().join(" / ")))); }
-                v.extend([line("修改时间", when(e)), line("所有者", of.0.clone()), line("权限", mode(e.mode))]);
+                v.extend([line(tr("Name", "名称"), e.name.clone()), line(tr("Type", "类型"), if e.is_dir { tr("Folder", "文件夹").into() } else { trf!("{} ({})", "{}（{}）", describe(e.mime), e.mime) }), line(tr("Location", "位置"), e.path.parent().unwrap_or(&e.path).display().to_string())]);
+                if e.is_link { v.push(line(tr("Link to", "链接到"), of.1.clone())); }
+                v.push(line(tr("Size", "大小"), total));
+                if let Some(n) = free { v.push(line(tr("Free space", "可用空间"), n.map_or(String::new(), |(n, of)| [Some(n), of].into_iter().flatten().map(qingqi::human_size).collect::<Vec<_>>().join(" / ")))); }
+                v.extend([line(tr("Modified", "修改时间"), when(e)), line(tr("Owner", "所有者"), of.0.clone()), line(tr("Permissions", "权限"), mode(e.mode))]);
                 if !trash {
                     v.push(el().h(1.0).w_full().fill(l.rule(0.6)));
-                    for (who, shift) in [("所有者", 6), ("群组", 3), ("其他人", 0)] {
+                    for (who, shift) in [(tr("Owner", "所有者"), 6), (tr("Group", "群组"), 3), (tr("Others", "其他人"), 0)] {
                         let now = [0, 4, 6].iter().position(|b| e.mode >> shift & 6 == *b);
-                        let r = row().h(32.0).padding(3.0).gap(2.0).radius(10.0).fill(l.field).children(["不能访问", "只读", "可读写"].into_iter().enumerate().map(|(i, t)| {
+                        let r = row().h(32.0).padding(3.0).gap(2.0).radius(10.0).fill(l.field).children([tr("No access", "不能访问"), tr("Read only", "只读"), tr("Read/write", "可读写")].into_iter().enumerate().map(|(i, t)| {
                             let on = now == Some(i);
-                            let e = row().key(format!("mode-{shift}-{i}")).label(format!("{who}：{t}")).w(88.0).h_full().center().radius(7.0).fill(if on { l.selected } else { NONE }).on_press(Act::Mode(shift, i)).child(text(t, l.small, if on { l.text } else { l.dim }));
+                            let e = row().key(format!("mode-{shift}-{i}")).label(trf!("{who}: {t}", "{who}：{t}")).w(88.0).h_full().center().radius(7.0).fill(if on { l.selected } else { NONE }).on_press(Act::Mode(shift, i)).child(text(t, l.small, if on { l.text } else { l.dim }));
                             if on { e } else { e.hover(l.hover) }
                         }));
-                        v.push(row().w_full().gap(12.0).center_y().child(text(who, l.size, l.dim).w(84.0)).child(r));
+                        v.push(row().w_full().gap(12.0).center_y().child(text(who, l.size, l.dim).w(wide)).child(r));
                     }
-                    if !e.is_dir { v.push(row().w_full().pl(96.0).child(check(s, l, "exec".into(), "可作为程序运行", e.mode & 0o111 != 0, Act::Exec))); }
+                    if !e.is_dir { v.push(row().w_full().pl(wide + 12.0).child(check(s, l, "exec".into(), tr("Can be run as a program", "可作为程序运行"), e.mode & 0o111 != 0, Act::Exec))); }
                 }
-            } else { v.extend([line("选中", format!("{} 项{}", entries.len(), away(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()))), line("大小", total)]); }
-            ("属性".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
+            } else { v.extend([line(tr("Selected", "选中"), count!(entries.len(), "{} item{}", "{} items{}", "{} 项{}", entries.len(), away(&entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>()))), line(tr("Size", "大小"), total)]); }
+            (tr("Properties", "属性").into(), v, vec![push("ok", tr("Close", "关闭"), true, Act::Cancel)])
         }
         Dialog::Shortcuts => {
             let cap = |k: &str| row().h(24.0).px(7.0).center().radius(6.0).fill(l.field).border(l.rule(0.7)).child(text(k, l.small * 0.92, l.text));
@@ -853,53 +859,53 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 .children(rows);
 
             let left_col = col().grow(1.0).gap(16.0)
-                .child(group("视图与导航", vec![
-                    item("图标 / 列表 / 分栏视图", &["Ctrl", "1/2/3"]),
-                    item("预览侧栏", &["Alt", "P"]),
-                    item("显示隐藏文件", &["Ctrl", "H"]),
-                    item("放大 / 缩小 / 重置", &["Ctrl", "+/-/0"]),
-                    item("后退 / 前进", &["Alt", "←/→"]),
-                    item("上一级", &["Backspace"]),
-                    item("主文件夹", &["Alt", "Home"]),
-                    item("路径栏 / 搜索", &["Ctrl", "L/F"]),
-                    item("刷新", &["F5"]),
-                    item("快捷键", &["F1"]),
+                .child(group(tr("View and navigation", "视图与导航"), vec![
+                    item(tr("Icon / list / column view", "图标 / 列表 / 分栏视图"), &["Ctrl", "1/2/3"]),
+                    item(tr("Preview pane", "预览侧栏"), &["Alt", "P"]),
+                    item(tr("Show hidden files", "显示隐藏文件"), &["Ctrl", "H"]),
+                    item(tr("Zoom in / out / reset", "放大 / 缩小 / 重置"), &["Ctrl", "+/-/0"]),
+                    item(tr("Back / forward", "后退 / 前进"), &["Alt", "←/→"]),
+                    item(tr("Parent folder", "上一级"), &["Backspace"]),
+                    item(tr("Home", "主文件夹"), &["Alt", "Home"]),
+                    item(tr("Location / search", "路径栏 / 搜索"), &["Ctrl", "L/F"]),
+                    item(tr("Refresh", "刷新"), &["F5"]),
+                    item(tr("Keyboard shortcuts", "快捷键"), &["F1"]),
                 ]))
-                .child(group("标签页与窗口", vec![
-                    item("新建标签页", &["Ctrl", "T"]),
-                    item("关闭标签页", &["Ctrl", "W"]),
-                    item("切换标签页", &["Ctrl", "PgUp/Dn"]),
-                    item("新建窗口", &["Ctrl", "N"]),
-                    item("添加到侧栏", &["Ctrl", "D"]),
-                    item("打开菜单", &["Shift", "F10"]),
-                    item("退出", &["Ctrl", "Q"]),
+                .child(group(tr("Tabs and windows", "标签页与窗口"), vec![
+                    item(tr("New tab", "新建标签页"), &["Ctrl", "T"]),
+                    item(tr("Close tab", "关闭标签页"), &["Ctrl", "W"]),
+                    item(tr("Switch tabs", "切换标签页"), &["Ctrl", "PgUp/Dn"]),
+                    item(tr("New window", "新建窗口"), &["Ctrl", "N"]),
+                    item(tr("Add to sidebar", "添加到侧栏"), &["Ctrl", "D"]),
+                    item(tr("Open menu", "打开菜单"), &["Shift", "F10"]),
+                    item(tr("Quit", "退出"), &["Ctrl", "Q"]),
                 ]));
 
             let right_col = col().grow(1.0).gap(16.0)
-                .child(group("文件与编辑", vec![
-                    item("打开", &["Enter"]),
-                    item("全选", &["Ctrl", "A"]),
-                    item("反选", &["Ctrl", "Shift", "I"]),
-                    item("按名称选择", &["Ctrl", "S"]),
-                    item("复制 / 剪切 / 粘贴", &["Ctrl", "C/X/V"]),
-                    item("粘贴为链接", &["Ctrl", "Shift", "V"]),
-                    item("粘贴为图片", &["Ctrl", "Alt", "V"]),
-                    item("新建文件夹", &["Ctrl", "Shift", "N"]),
-                    item("重命名", &["F2"]),
-                    item("移到回收站", &["Del"]),
-                    item("永久删除", &["Shift", "Del"]),
-                    item("撤销", &["Ctrl", "Z"]),
-                    item("重做", &["Ctrl", "Shift", "Z"]),
-                    item("属性", &["Alt", "Enter"]),
-                    item("在此处打开终端", &["Alt", "T"]),
-                    item("对话框：确定 / 取消", &["y/n"]),
+                .child(group(tr("Files and editing", "文件与编辑"), vec![
+                    item(tr("Open", "打开"), &["Enter"]),
+                    item(tr("Select all", "全选"), &["Ctrl", "A"]),
+                    item(tr("Invert selection", "反选"), &["Ctrl", "Shift", "I"]),
+                    item(tr("Select by name", "按名称选择"), &["Ctrl", "S"]),
+                    item(tr("Copy / cut / paste", "复制 / 剪切 / 粘贴"), &["Ctrl", "C/X/V"]),
+                    item(tr("Paste as link", "粘贴为链接"), &["Ctrl", "Shift", "V"]),
+                    item(tr("Paste as image", "粘贴为图片"), &["Ctrl", "Alt", "V"]),
+                    item(tr("New folder", "新建文件夹"), &["Ctrl", "Shift", "N"]),
+                    item(tr("Rename", "重命名"), &["F2"]),
+                    item(tr("Move to Trash", "移到回收站"), &["Del"]),
+                    item(tr("Delete permanently", "永久删除"), &["Shift", "Del"]),
+                    item(tr("Undo", "撤销"), &["Ctrl", "Z"]),
+                    item(tr("Redo", "重做"), &["Ctrl", "Shift", "Z"]),
+                    item(tr("Properties", "属性"), &["Alt", "Enter"]),
+                    item(tr("Open terminal here", "在此处打开终端"), &["Alt", "T"]),
+                    item(tr("Dialogs: OK / Cancel", "对话框：确定 / 取消"), &["y/n"]),
                 ]))
-                .child(group("快速预览", vec![
-                    item("打开 / 关闭", &["空格"]),
-                    item("暂停", &["P"]),
-                    item("静音", &["M"]),
-                    item("音量", &["Ctrl", "↑/↓"]),
-                    item("快退 / 快进", &["Ctrl", "←/→"]),
+                .child(group(tr("Quick preview", "快速预览"), vec![
+                    item(tr("Open / close", "打开 / 关闭"), &[tr("Space", "空格")]),
+                    item(tr("Pause", "暂停"), &["P"]),
+                    item(tr("Mute", "静音"), &["M"]),
+                    item(tr("Volume", "音量"), &["Ctrl", "↑/↓"]),
+                    item(tr("Skip back / forward", "快退 / 快进"), &["Ctrl", "←/→"]),
                 ]));
 
             let grid = row().w_full().gap(28.0)
@@ -908,33 +914,33 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
                 .child(right_col);
             let half = |rows: &[(&str, &[&str])]| col().grow(1.0).children(rows.iter().map(|(d, k)| item(d, k)));
             let grid = col().w_full().gap(16.0).child(grid).child(el().h(1.0).w_full().fill(l.rule(0.45)))
-                .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t("分栏视图").bold()))
+                .child(col().w_full().child(row().w_full().pb(6.0).gap(10.0).center_y().child(l.t(tr("Column view", "分栏视图")).bold()))
                     .child(row().w_full().gap(28.0).child(half(&[
-                        ("下移 / 上移", &["j", "k"]), ("上一级 / 进入文件夹", &["h", "l"]), ("打开", &["o"]), ("到开头 / 到末尾", &["g g", "G"]), ("滚动预览", &["J", "K"]),
-                        ("快速预览", &["Tab"]), ("选中并下移", &["空格"]), ("可视模式", &["v"]), ("取消选中", &["Esc"]),
+                        (tr("Move down / up", "下移 / 上移"), &["j", "k"]), (tr("Parent folder / enter folder", "上一级 / 进入文件夹"), &["h", "l"]), (tr("Open", "打开"), &["o"]), (tr("Go to start / end", "到开头 / 到末尾"), &["g g", "G"]), (tr("Scroll preview", "滚动预览"), &["J", "K"]),
+                        (tr("Quick preview", "快速预览"), &["Tab"]), (tr("Select and move down", "选中并下移"), &[tr("Space", "空格")]), (tr("Visual mode", "可视模式"), &["v"]), (tr("Clear selection", "取消选中"), &["Esc"]),
                     ])).child(el().w(1.0)).child(half(&[
-                        ("复制 / 剪切 / 粘贴", &["y", "x", "p"]), ("移到回收站", &["d"]), ("永久删除", &["D"]), ("撤销", &["u"]), ("新建文件（以 / 结尾为文件夹）", &["a"]), ("重命名", &["r"]),
-                        ("查找", &["/"]), ("下一个 / 上一个结果", &["n", "N"]), ("显示隐藏文件", &["."]),
+                        (tr("Copy / cut / paste", "复制 / 剪切 / 粘贴"), &["y", "x", "p"]), (tr("Move to Trash", "移到回收站"), &["d"]), (tr("Delete permanently", "永久删除"), &["D"]), (tr("Undo", "撤销"), &["u"]), (tr("New file (folder with / at end)", "新建文件（以 / 结尾为文件夹）"), &["a"]), (tr("Rename", "重命名"), &["r"]),
+                        (tr("Find", "查找"), &["/"]), (tr("Next / previous result", "下一个 / 上一个结果"), &["n", "N"]), (tr("Show hidden files", "显示隐藏文件"), &["."]),
                     ]))));
             // All of it, as far as the window has room beside the title and the button.
             let sc = list("shortcuts", (s.ui.area[1] + s.ui.area[3] + foot(s, room) - 160.0).clamp(100.0, 560.0)).child(grid);
-            ("快捷键".into(), vec![sc], vec![push("ok", "关闭", true, Act::Cancel)])
+            (tr("Keyboard shortcuts", "快捷键").into(), vec![sc], vec![push("ok", tr("Close", "关闭"), true, Act::Cancel)])
         }
         Dialog::About => {
             let icon = picture(s.icon(&["bowu", "system-file-manager", "folder"], 64.0), 64.0, [255; 4]);
             let v = vec![
                 col().w_full().py(6.0).gap(8.0).center_x()
                     .child(icon)
-                    .child(text("博物", l.size * 1.2, l.text).bold())
+                    .child(text(tr("bowu", "博物"), l.size * 1.2, l.text).bold())
                     .child(row().px(10.0).py(2.0).radius(999.0).fill(l.field).child(l.s(format!("v{}", crate::cli::VERSION))))
-                    .child(text("由 Rust 原生编写的极速文件管理器", l.size, a(l.text, 0.78)).text_center().pt(4.0)),
+                    .child(text(tr("A fast, native file manager written in Rust", "由 Rust 原生编写的极速文件管理器"), l.size, a(l.text, 0.78)).text_center().pt(4.0)),
             ];
             left = row().grow(1.0).child(
                 lit(0, row().key("about-github").label("GitHub").h(36.0).px(14.0).gap(6.0).center().radius(10.0).fill(l.field).hover(l.hover).on_press(Act::OpenUrl(REPO))
                     .child(glyph(s, "github-symbolic", 15.0, l.text))
                     .child(text("GitHub", l.size, l.text)))
             );
-            ("关于博物".into(), v, vec![push("ok", "关闭", true, Act::Cancel)])
+            (tr("About bowu", "关于博物").into(), v, vec![push("ok", tr("Close", "关闭"), true, Act::Cancel)])
         }
     };
     let dw: f32 = match d { Dialog::Shortcuts => 680.0, Dialog::About => 360.0, _ => 460.0 };
@@ -950,7 +956,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
 
 fn mode(m: u32) -> String {
     let s: String = (0..9).map(|i| if m >> (8 - i) & 1 == 1 { ['r', 'w', 'x'][i % 3] } else { '-' }).collect();
-    format!("{s}（{:03o}）", m & 0o777)
+    trf!("{s} ({:03o})", "{s}（{:03o}）", m & 0o777)
 }
 
 #[cfg(test)]
@@ -994,6 +1000,19 @@ mod tests {
         assert_eq!(says(j, 0), "99%");
         j.progress.to_look.store(50, Relaxed); j.progress.looked.store(20, Relaxed);
         assert_eq!((says(j, 0).as_str(), done(j)), ("正在核对 40%", Some(1.0)));
+    }
+
+    #[test]
+    fn english_has_its_plurals() {
+        if !qingqi::lang::in_english("view::tests::english_has_its_plurals") { return; }
+        let (mut s, _) = crate::state::tests::app("english", "one/x one/in/y two/a two/b two/c/z two/d/z");
+        let d = s.dir().unwrap();
+        let mut at = |n: &str| { s.go(Loc::Dir(d.join(n))); crate::state::tests::wait(&mut s); status_text(&s).split(',').next().unwrap().to_owned() };
+        assert_eq!(["one", "two"].map(&mut at), ["1 folder  |  1 file", "2 folders  |  2 files"]);
+        assert_eq!([5, 60, 3600, 3720].map(time_left), ["5 s", "1 min", "1 h", "1 h 2 min"]);
+        let of = |v: &[&str]| crate::state::brief(v.iter().map(|s| s.to_string()).collect());
+        assert_eq!(of(&["/a: No", "b"]), "/a: No\nb");
+        assert_eq!(of(&["/a: No", "/b: No", "/c: No", "/d: No"]), "/a and 3 more: No");
     }
 
     #[test]

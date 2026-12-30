@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use qingqi::lang::tr;
 use bowu_core::actions::{self, Tool};
 use qingqi::apps::{self, App as Program};
 use bowu_core::list::{Entry, SortBy};
@@ -37,9 +38,9 @@ fn tools(s: &App, files: &[Entry], m: &mut Vec<Item>) {
         if t == Tool::CopyPath && !files.is_empty() { continue; }
         let sub = |items| Item::Sub { label: label.into(), icon: icon.into(), items };
         m.push(match t {
-            Tool::Gif => sub(actions::GIFS.iter().enumerate().map(|(i, g)| item(&format!("{}（{} 宽，{} 帧）", g.0, g.1, g.2), "", "", Cmd::Gif(i))).collect()),
-            Tool::Compress => sub(actions::LEVELS.iter().map(|(l, q)| item(l, "", "", Cmd::Compress(*q))).collect()),
-            Tool::Upscale => sub(actions::SCALES.iter().enumerate().map(|(i, x)| item(x.0, "", "", Cmd::Upscale(i))).collect()),
+            Tool::Gif => sub(actions::GIFS.iter().enumerate().map(|(i, g)| item(&trf!("{} ({} px wide, {} fps)", "{}（{} 宽，{} 帧）", g.0, g.1, g.2), "", "", Cmd::Gif(i))).collect()),
+            Tool::Compress => sub(actions::LEVELS.iter().map(|(l, q)| item(l.get(), "", "", Cmd::Compress(*q))).collect()),
+            Tool::Upscale => sub(actions::SCALES.iter().enumerate().map(|(i, x)| item(x.0.get(), "", "", Cmd::Upscale(i))).collect()),
             _ => item(label, icon, "", Cmd::Tool(t)),
         });
     }
@@ -77,10 +78,10 @@ impl Menu {
 
 fn view_items(s: &App) -> Item {
     let now = s.order();
-    let mut v: Vec<Item> = [("名称", SortBy::Name), ("大小", SortBy::Size), ("类型", SortBy::Type), ("修改时间", SortBy::Modified)].into_iter().map(|(l, b)| tick(l, now.0 == b, Cmd::Sort(b))).collect();
-    v.extend([Item::Line, tick("倒序", now.1, Cmd::Reverse)]);
-    if let Some(d) = s.ordered_dir() { v.push(tick("仅应用于此文件夹", s.orders.of(&d).is_some(), Cmd::OwnOrder(d))); }
-    Item::Sub { label: "排列".into(), icon: "view-sort-ascending-symbolic".into(), items: v }
+    let mut v: Vec<Item> = [(tr("Name", "名称"), SortBy::Name), (tr("Size", "大小"), SortBy::Size), (tr("Type", "类型"), SortBy::Type), (tr("Modified", "修改时间"), SortBy::Modified)].into_iter().map(|(l, b)| tick(l, now.0 == b, Cmd::Sort(b))).collect();
+    v.extend([Item::Line, tick(tr("Reverse order", "倒序"), now.1, Cmd::Reverse)]);
+    if let Some(d) = s.ordered_dir() { v.push(tick(tr("This folder only", "仅应用于此文件夹"), s.orders.of(&d).is_some(), Cmd::OwnOrder(d))); }
+    Item::Sub { label: tr("Sort by", "排列").into(), icon: "view-sort-ascending-symbolic".into(), items: v }
 }
 
 /// Whether the menu stays open, since by what to sort may follow.
@@ -97,39 +98,39 @@ pub fn tick_order(s: &mut App) {
 pub fn view_icon(v: View) -> &'static str { match v { View::Icons => "view-grid-symbolic", View::List => "view-list-symbolic", View::Columns => "columns-symbolic" } }
 /// The ways to show the files.
 pub fn views(s: &App) -> Vec<Item> {
-    [("图标视图", "Ctrl+1", View::Icons), ("列表视图", "Ctrl+2", View::List), ("分栏视图", "Ctrl+3", View::Columns)].into_iter().map(|(l, hint, v)| item(l, if s.prefs.view == v { "object-select-symbolic" } else { "" }, hint, Cmd::View(v))).collect()
+    [(tr("Icon view", "图标视图"), "Ctrl+1", View::Icons), (tr("List view", "列表视图"), "Ctrl+2", View::List), (tr("Column view", "分栏视图"), "Ctrl+3", View::Columns)].into_iter().map(|(l, hint, v)| item(l, if s.prefs.view == v { "object-select-symbolic" } else { "" }, hint, Cmd::View(v))).collect()
 }
-fn view_sub(s: &App) -> Item { Item::Sub { label: "视图".into(), icon: view_icon(s.prefs.view).into(), items: views(s) } }
+fn view_sub(s: &App) -> Item { Item::Sub { label: tr("View", "视图").into(), icon: view_icon(s.prefs.view).into(), items: views(s) } }
 
 /// For the empty space of a folder, knowing what the clipboard holds.
 pub fn background(s: &App, clip: &[String]) -> Vec<Item> {
-    let refresh = item("刷新", "view-refresh-symbolic", "F5", Cmd::Reload);
-    match s.tab().loc { Loc::Net(_) => return vec![refresh], Loc::Recent => return vec![refresh, item("全选", "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll)], _ => {} }
+    let refresh = item(tr("Refresh", "刷新"), "view-refresh-symbolic", "F5", Cmd::Reload);
+    match s.tab().loc { Loc::Net(_) => return vec![refresh], Loc::Recent => return vec![refresh, item(tr("Select all", "全选"), "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll)], _ => {} }
     let Some(dir) = s.dir() else {
-        return vec![off(item("清空回收站", "user-trash-symbolic", "", Cmd::EmptyTrash), !s.tab().entries.is_empty()), Item::Line, item("全选", "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll)];
+        return vec![off(item(tr("Empty Trash", "清空回收站"), "user-trash-symbolic", "", Cmd::EmptyTrash), !s.tab().entries.is_empty()), Item::Line, item(tr("Select all", "全选"), "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll)];
     };
-    let mut templates = vec![item("空文件", "text-x-generic-symbolic", "", Cmd::NewFile(None))];
+    let mut templates = vec![item(tr("Empty file", "空文件"), "text-x-generic-symbolic", "", Cmd::NewFile(None))];
     if let Some((t, ..)) = s.special.iter().find(|d| d.1 == "folder-templates") {
         let mut v = bowu_core::list::list(t).unwrap_or_default();
         bowu_core::list::sort(&mut v, SortBy::Name, false);
         templates.extend(v.into_iter().filter(|e| !e.is_dir && !e.hidden()).map(|e| item(&e.name, "text-x-generic-symbolic", "", Cmd::NewFile(Some(e.path)))));
     }
     let mut v = vec![
-        item("新建文件夹…", "folder-new-symbolic", "Ctrl+Shift+N", Cmd::NewDir),
-        Item::Sub { label: "新建文件".into(), icon: "document-new-symbolic".into(), items: templates },
+        item(tr("New folder…", "新建文件夹…"), "folder-new-symbolic", "Ctrl+Shift+N", Cmd::NewDir),
+        Item::Sub { label: tr("New file", "新建文件").into(), icon: "document-new-symbolic".into(), items: templates },
         Item::Line,
     ];
     let (files, image) = (has_files(clip), clip.iter().any(|t| t.starts_with("image/")));
-    v.push(off(item("粘贴", "edit-paste-symbolic", "Ctrl+V", Cmd::Paste(dir.clone())), files || image));
-    if files { v.push(item("粘贴为链接", "insert-link-symbolic", "Ctrl+Shift+V", Cmd::PasteLink(dir.clone()))); }
-    if files && image { v.push(item("粘贴为图片", "insert-image-symbolic", "Ctrl+Alt+V", Cmd::PasteImage(dir))); }
+    v.push(off(item(tr("Paste", "粘贴"), "edit-paste-symbolic", "Ctrl+V", Cmd::Paste(dir.clone())), files || image));
+    if files { v.push(item(tr("Paste as link", "粘贴为链接"), "insert-link-symbolic", "Ctrl+Shift+V", Cmd::PasteLink(dir.clone()))); }
+    if files && image { v.push(item(tr("Paste as image", "粘贴为图片"), "insert-image-symbolic", "Ctrl+Alt+V", Cmd::PasteImage(dir))); }
     v.push(Item::Line);
     tools(s, &[], &mut v);
     v.extend([
         Item::Line, view_items(s), view_sub(s),
-        item(if s.prefs.hidden { "不显示隐藏文件" } else { "显示隐藏文件" }, "view-reveal-symbolic", "Ctrl+H", Cmd::Hidden),
-        off(item("撤销", "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()),
-        refresh, Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::DirProperties),
+        item(if s.prefs.hidden { tr("Hide hidden files", "不显示隐藏文件") } else { tr("Show hidden files", "显示隐藏文件") }, "view-reveal-symbolic", "Ctrl+H", Cmd::Hidden),
+        off(item(tr("Undo", "撤销"), "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()),
+        refresh, Item::Line, item(tr("Properties…", "属性…"), "document-properties-symbolic", "Alt+Enter", Cmd::DirProperties),
     ]);
     v
 }
@@ -146,62 +147,62 @@ pub fn files(s: &App) -> Vec<Item> {
 }
 fn about(s: &App) -> Vec<Item> {
     let v = s.chosen();
-    if let Loc::Net(_) = s.tab().loc { return vec![item("打开", "folder-open-symbolic", "Enter", Cmd::Open)]; }
+    if let Loc::Net(_) = s.tab().loc { return vec![item(tr("Open", "打开"), "folder-open-symbolic", "Enter", Cmd::Open)]; }
     // Only what was put there can be taken out again, not a part of it.
-    if s.tab().loc == Loc::Trash && s.beside { return vec![item("属性…", "document-properties-symbolic", "", Cmd::Properties)]; }
+    if s.tab().loc == Loc::Trash && s.beside { return vec![item(tr("Properties…", "属性…"), "document-properties-symbolic", "", Cmd::Properties)]; }
     if s.tab().loc == Loc::Trash {
-        return vec![item("还原", "edit-undo-symbolic", "", Cmd::Restore), item("永久删除…", "edit-delete-symbolic", "Delete", Cmd::Delete), Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)];
+        return vec![item(tr("Restore", "还原"), "edit-undo-symbolic", "", Cmd::Restore), item(tr("Delete permanently…", "永久删除…"), "edit-delete-symbolic", "Delete", Cmd::Delete), Item::Line, item(tr("Properties…", "属性…"), "document-properties-symbolic", "Alt+Enter", Cmd::Properties)];
     }
     let Some(first) = v.first() else { return vec![] };
     let (dirs, one) = (v.iter().all(|e| e.is_dir), v.len() == 1);
     let packed = v.iter().all(|e| archive::can_extract(e.mime));
     // Enter unpacks an archive, so only this opens it.
-    let mut m = vec![item("打开", "folder-open-symbolic", if v.iter().any(|e| archive::is_archive(e.mime)) { "" } else { "Enter" }, Cmd::Open)];
+    let mut m = vec![item(tr("Open", "打开"), "folder-open-symbolic", if v.iter().any(|e| archive::is_archive(e.mime)) { "" } else { "Enter" }, Cmd::Open)];
     // A chooser's answer is what's picked in the middle.
     if s.beside && s.choose.is_some() && !first.is_dir { m.clear(); }
-    if one && actions::runnable(first) { m.push(item("运行", "system-run-symbolic", "", Cmd::Launch)); }
-    if one && (s.tab().loc == Loc::Recent || s.tab().search.as_ref().is_some_and(|q| !q.text.is_empty())) { m.push(item("打开所在位置", "folder-symbolic", "", Cmd::ShowIn)); }
-    if dirs { m.extend([item("在新标签页中打开", "tab-new-symbolic", "", Cmd::OpenTabs), item("在新窗口中打开", "window-new-symbolic", "", Cmd::OpenWindow)]); }
+    if one && actions::runnable(first) { m.push(item(tr("Run", "运行"), "system-run-symbolic", "", Cmd::Launch)); }
+    if one && (s.tab().loc == Loc::Recent || s.tab().search.as_ref().is_some_and(|q| !q.text.is_empty())) { m.push(item(tr("Open containing folder", "打开所在位置"), "folder-symbolic", "", Cmd::ShowIn)); }
+    if dirs { m.extend([item(tr("Open in new tab", "在新标签页中打开"), "tab-new-symbolic", "", Cmd::OpenTabs), item(tr("Open in new window", "在新窗口中打开"), "window-new-symbolic", "", Cmd::OpenWindow)]); }
     if v.iter().all(|e| e.mime == first.mime) {
         let mut w: Vec<Item> = apps::for_mime(&s.apps, first.mime).into_iter().take(12).map(|a| Item::Do { label: a.name.clone(), icon: a.icon.clone(), hint: "", cmd: Cmd::OpenWith(a.clone()), on: true }).collect();
         if !w.is_empty() { w.push(Item::Line); }
-        w.push(item("其他选项…", "application-x-executable-symbolic", "", Cmd::OtherApp));
-        m.push(Item::Sub { label: "打开方式".into(), icon: "view-app-grid-symbolic".into(), items: w });
+        w.push(item(tr("Other application…", "其他选项…"), "application-x-executable-symbolic", "", Cmd::OtherApp));
+        m.push(Item::Sub { label: tr("Open with", "打开方式").into(), icon: "view-app-grid-symbolic".into(), items: w });
     }
-    m.extend([Item::Line, item("剪切", "edit-cut-symbolic", "Ctrl+X", Cmd::Cut), item("复制", "edit-copy-symbolic", "Ctrl+C", Cmd::Copy), item("复制路径", "copy-path-symbolic", "", Cmd::Tool(Tool::CopyPath))]);
-    if one && dirs { m.push(item("粘贴到文件夹", "edit-paste-symbolic", "", Cmd::Paste(first.path.clone()))); }
-    m.extend([Item::Line, item("移到回收站", "user-trash-symbolic", "Delete", Cmd::Trash)]);
-    m.push(item(if one { "重命名…" } else { "批量重命名…" }, "document-edit-symbolic", "F2", Cmd::Rename));
-    if s.dir().is_some() { m.extend([item("创建副本", "edit-copy-symbolic", "", Cmd::Duplicate), item("创建链接", "insert-link-symbolic", "", Cmd::Link)]); }
-    if one && dirs { m.push(item("添加到侧栏", "bookmark-new-symbolic", "Ctrl+D", Cmd::Bookmark(first.path.clone()))); }
+    m.extend([Item::Line, item(tr("Cut", "剪切"), "edit-cut-symbolic", "Ctrl+X", Cmd::Cut), item(tr("Copy", "复制"), "edit-copy-symbolic", "Ctrl+C", Cmd::Copy), item(tr("Copy path", "复制路径"), "copy-path-symbolic", "", Cmd::Tool(Tool::CopyPath))]);
+    if one && dirs { m.push(item(tr("Paste into folder", "粘贴到文件夹"), "edit-paste-symbolic", "", Cmd::Paste(first.path.clone()))); }
+    m.extend([Item::Line, item(tr("Move to Trash", "移到回收站"), "user-trash-symbolic", "Delete", Cmd::Trash)]);
+    m.push(item(if one { tr("Rename…", "重命名…") } else { tr("Rename all…", "批量重命名…") }, "document-edit-symbolic", "F2", Cmd::Rename));
+    if s.dir().is_some() { m.extend([item(tr("Duplicate", "创建副本"), "edit-copy-symbolic", "", Cmd::Duplicate), item(tr("Create link", "创建链接"), "insert-link-symbolic", "", Cmd::Link)]); }
+    if one && dirs { m.push(item(tr("Add to sidebar", "添加到侧栏"), "bookmark-new-symbolic", "Ctrl+D", Cmd::Bookmark(first.path.clone()))); }
     m.push(Item::Line);
     if packed {
-        m.push(item(&if one { format!("解压到“{}”", archive::stem(&first.name)) } else { "各自解压到文件夹".into() }, "folder-new-symbolic", if archive::is_archive(first.mime) { "Enter" } else { "" }, Cmd::Extract(false)));
-        m.push(item("解压到此处", "package-x-generic-symbolic", "", Cmd::Extract(true)));
+        m.push(item(&if one { trf!("Extract to “{}”", "解压到“{}”", archive::stem(&first.name)) } else { tr("Extract each to its own folder", "各自解压到文件夹").into() }, "folder-new-symbolic", if archive::is_archive(first.mime) { "Enter" } else { "" }, Cmd::Extract(false)));
+        m.push(item(tr("Extract here", "解压到此处"), "package-x-generic-symbolic", "", Cmd::Extract(true)));
     }
-    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item("打成压缩包…", "package-x-generic-symbolic", "", Cmd::Archive)); }
+    if s.dir().is_some() && !archive::formats().is_empty() { m.push(item(tr("Compress…", "打成压缩包…"), "package-x-generic-symbolic", "", Cmd::Archive)); }
     tools(s, &v, &mut m);
-    m.extend([Item::Line, item("属性…", "document-properties-symbolic", "Alt+Enter", Cmd::Properties)]);
+    m.extend([Item::Line, item(tr("Properties…", "属性…"), "document-properties-symbolic", "Alt+Enter", Cmd::Properties)]);
     m
 }
 
 pub fn place(p: &Place) -> Vec<Item> {
     let open = |label, icon, to| item(label, icon, "", Cmd::Place(p.target.clone(), to));
-    let mut v = vec![open("打开", "folder-open-symbolic", Goes::Here), open("在新标签页中打开", "tab-new-symbolic", Goes::Tab), open("在新窗口中打开", "window-new-symbolic", Goes::Window), Item::Line];
+    let mut v = vec![open(tr("Open", "打开"), "folder-open-symbolic", Goes::Here), open(tr("Open in new tab", "在新标签页中打开"), "tab-new-symbolic", Goes::Tab), open(tr("Open in new window", "在新窗口中打开"), "window-new-symbolic", Goes::Window), Item::Line];
     match &p.target {
-        Target::Device(_) => v.push(open("挂载", "drive-harddisk-symbolic", Goes::Stay)),
-        Target::Dir(_) if p.eject.is_some() => v.push(item("卸载", "media-eject-symbolic", "", Cmd::Eject(p.clone(), false))),
-        Target::Trash => v.push(item("清空回收站…", "user-trash-symbolic", "", Cmd::EmptyTrash)),
+        Target::Device(_) => v.push(open(tr("Mount", "挂载"), "drive-harddisk-symbolic", Goes::Stay)),
+        Target::Dir(_) if p.eject.is_some() => v.push(item(tr("Unmount", "卸载"), "media-eject-symbolic", "", Cmd::Eject(p.clone(), false))),
+        Target::Trash => v.push(item(tr("Empty Trash…", "清空回收站…"), "user-trash-symbolic", "", Cmd::EmptyTrash)),
         _ => {}
     }
-    if p.drive.is_some() { v.push(item("安全移除", "media-removable-symbolic", "", Cmd::Eject(p.clone(), true))); }
+    if p.drive.is_some() { v.push(item(tr("Safely remove", "安全移除"), "media-removable-symbolic", "", Cmd::Eject(p.clone(), true))); }
     if !matches!(v.last(), Some(Item::Line)) { v.push(Item::Line); }
     if places::is_bookmark(&p.key()) {
         let k = p.key();
-        v.extend([item("更改显示名称…", "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item("从侧栏移除", "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
+        v.extend([item(tr("Change display name…", "更改显示名称…"), "document-edit-symbolic", "", Cmd::NameBookmark(k.clone(), p.label.clone())), item(tr("Remove from sidebar", "从侧栏移除"), "list-remove-symbolic", "", Cmd::Unbookmark(k))]);
     }
-    v.push(item("在侧栏隐藏", "view-conceal-symbolic", "", Cmd::Show(p.key())));
-    if let Target::Dir(d) = &p.target { v.extend([Item::Line, item("属性…", "document-properties-symbolic", "", Cmd::PlaceProperties(d.clone()))]); }
+    v.push(item(tr("Hide from sidebar", "在侧栏隐藏"), "view-conceal-symbolic", "", Cmd::Show(p.key())));
+    if let Target::Dir(d) = &p.target { v.extend([Item::Line, item(tr("Properties…", "属性…"), "document-properties-symbolic", "", Cmd::PlaceProperties(d.clone()))]); }
     v
 }
 
@@ -214,16 +215,16 @@ pub fn sidebar(s: &App) -> Vec<Item> {
 /// The button left of the arrows.
 pub fn main(s: &App) -> Vec<Item> {
     vec![
-        item("新标签页", "tab-new-symbolic", "Ctrl+T", Cmd::NewTab), item("新窗口", "window-new-symbolic", "Ctrl+N", Cmd::NewWindow), Item::Line,
+        item(tr("New tab", "新标签页"), "tab-new-symbolic", "Ctrl+T", Cmd::NewTab), item(tr("New window", "新窗口"), "window-new-symbolic", "Ctrl+N", Cmd::NewWindow), Item::Line,
         view_items(s), view_sub(s),
-        item(if s.prefs.hidden { "不显示隐藏文件" } else { "显示隐藏文件" }, "view-reveal-symbolic", "Ctrl+H", Cmd::Hidden),
-        item("放大", "zoom-in-symbolic", "Ctrl++", Cmd::Zoom(1)), item("缩小", "zoom-out-symbolic", "Ctrl+-", Cmd::Zoom(-1)), Item::Line,
-        item("全选", "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll), item("反选", "edit-select-symbolic", "Ctrl+Shift+I", Cmd::Invert), item("按名称选择…", "edit-find-symbolic", "Ctrl+S", Cmd::SelectBy), Item::Line,
-        off(item("撤销", "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()), off(item("重做", "edit-redo-symbolic", "Ctrl+Shift+Z", Cmd::Redo), !s.redo.is_empty()), item("刷新", "view-refresh-symbolic", "F5", Cmd::Reload), Item::Line,
-        item("自定义动作…", "system-run-symbolic", "", Cmd::Actions),
+        item(if s.prefs.hidden { tr("Hide hidden files", "不显示隐藏文件") } else { tr("Show hidden files", "显示隐藏文件") }, "view-reveal-symbolic", "Ctrl+H", Cmd::Hidden),
+        item(tr("Zoom in", "放大"), "zoom-in-symbolic", "Ctrl++", Cmd::Zoom(1)), item(tr("Zoom out", "缩小"), "zoom-out-symbolic", "Ctrl+-", Cmd::Zoom(-1)), Item::Line,
+        item(tr("Select all", "全选"), "edit-select-all-symbolic", "Ctrl+A", Cmd::SelectAll), item(tr("Invert selection", "反选"), "edit-select-symbolic", "Ctrl+Shift+I", Cmd::Invert), item(tr("Select by name…", "按名称选择…"), "edit-find-symbolic", "Ctrl+S", Cmd::SelectBy), Item::Line,
+        off(item(tr("Undo", "撤销"), "edit-undo-symbolic", "Ctrl+Z", Cmd::Undo), !s.undo.is_empty()), off(item(tr("Redo", "重做"), "edit-redo-symbolic", "Ctrl+Shift+Z", Cmd::Redo), !s.redo.is_empty()), item(tr("Refresh", "刷新"), "view-refresh-symbolic", "F5", Cmd::Reload), Item::Line,
+        item(tr("Custom actions…", "自定义动作…"), "system-run-symbolic", "", Cmd::Actions),
         Item::Line,
-        item("快捷键", "input-keyboard-symbolic", "F1", Cmd::Shortcuts),
-        item("关于博物", "help-about-symbolic", "", Cmd::About),
+        item(tr("Keyboard shortcuts", "快捷键"), "input-keyboard-symbolic", "F1", Cmd::Shortcuts),
+        item(tr("About bowu", "关于博物"), "help-about-symbolic", "", Cmd::About),
     ]
 }
 
@@ -299,12 +300,12 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
             let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
             tx.copy_text(&v.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n"));
-            s.note("已复制路径");
+            s.note(tr("Path copied", "已复制路径"));
         }
         Cmd::Tool(t) => s.tool(t),
-        Cmd::Gif(i) => s.convert("正在转换 GIF", move |v, p| actions::to_gif(v, actions::GIFS[i], p)),
-        Cmd::Compress(q) => s.convert("正在压缩视频", move |v, p| actions::compress(v, q, p)),
-        Cmd::Upscale(i) => s.convert("正在提高分辨率", move |v, p| actions::upscale(v, actions::SCALES[i], p)),
+        Cmd::Gif(i) => s.convert(tr("Converting to GIF", "正在转换 GIF"), move |v, p| actions::to_gif(v, actions::GIFS[i], p)),
+        Cmd::Compress(q) => s.convert(tr("Compressing video", "正在压缩视频"), move |v, p| actions::compress(v, q, p)),
+        Cmd::Upscale(i) => s.convert(tr("Upscaling", "正在提高分辨率"), move |v, p| actions::upscale(v, actions::SCALES[i], p)),
         Cmd::Custom(a) => {
             let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
@@ -314,8 +315,8 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         }
         Cmd::Actions => s.dialog = Some(Dialog::Actions),
         Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(&label); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }
-        Cmd::Bookmark(p) => { let r = places::add_bookmark(&p).map_err(|e| e.to_string()); s.check("书签保存失败", r); }
-        Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.check("书签保存失败", r); }
+        Cmd::Bookmark(p) => { let r = places::add_bookmark(&p).map_err(|e| e.to_string()); s.check(tr("Couldn't save bookmarks", "书签保存失败"), r); }
+        Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.check(tr("Couldn't save bookmarks", "书签保存失败"), r); }
         Cmd::Place(t, to) => s.open_place(&t, to),
         Cmd::Eject(p, out) => s.eject(&p, out),
         Cmd::PlaceProperties(p) => s.place_properties(p),

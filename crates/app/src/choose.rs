@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
+use qingqi::lang::tr;
 use bowu_core::list::Entry;
 use bowu_core::ops;
 use qingqi::edit::TextEdit;
@@ -31,12 +32,12 @@ impl Choose {
     pub fn title(&self) -> String {
         let r = &self.request;
         if !r.title.is_empty() { return r.title.clone(); }
-        match r.kind { Kind::Save => "保存文件", Kind::SaveFiles => "选择保存位置", Kind::Open if r.directory => "选择文件夹", Kind::Open => "打开文件" }.into()
+        match r.kind { Kind::Save => tr("Save file", "保存文件"), Kind::SaveFiles => tr("Choose where to save", "选择保存位置"), Kind::Open if r.directory => tr("Choose folder", "选择文件夹"), Kind::Open => tr("Open file", "打开文件") }.into()
     }
     pub fn accept(&self) -> String {
         let s = plain(&self.request.accept);
         if !s.is_empty() { return s; }
-        if self.request.kind != Kind::Open { "保存" } else if self.folders() { "选择" } else { "打开" }.into()
+        if self.request.kind != Kind::Open { tr("Save", "保存") } else if self.folders() { tr("Select", "选择") } else { tr("Open", "打开") }.into()
     }
     /// Whether the filter lets it be seen.
     pub fn shows(&self, e: &Entry) -> bool { e.is_dir || self.folders() || self.request.filters.get(self.request.filter).is_none_or(|f| f.takes(e)) }
@@ -137,7 +138,7 @@ impl App {
 
     fn can_write(&mut self, d: &Path) -> bool {
         let ok = bowu_core::actions::writable(d);
-        if !ok { self.dialog = Some(Dialog::Message("不能保存到这里".into(), format!("没有权限写入“{}”", Loc::Dir(d.into()).title()))); }
+        if !ok { self.dialog = Some(Dialog::Message(tr("Can't save here", "不能保存到这里").into(), trf!("No permission to write to “{}”", "没有权限写入“{}”", Loc::Dir(d.into()).title()))); }
         ok
     }
 
@@ -147,7 +148,7 @@ impl App {
         // A folder's name leads into it.
         if to.is_dir() { return self.go(Loc::Dir(to)); }
         let (Some(d), Some(_), false) = (to.parent().map(Path::to_owned), to.file_name(), name.ends_with('/')) else { return };
-        if !d.is_dir() { self.dialog = Some(Dialog::Message("文件夹不存在".into(), d.display().to_string())); return; }
+        if !d.is_dir() { self.dialog = Some(Dialog::Message(tr("Folder not found", "文件夹不存在").into(), d.display().to_string())); return; }
         if to.symlink_metadata().is_ok() { self.dialog = Some(Dialog::Overwrite(to)); return; }
         if self.can_write(&d) { self.settle(vec![to], &d); }
     }

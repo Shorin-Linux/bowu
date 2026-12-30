@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant, SystemTime};
 
+use qingqi_core::lang::{Tr, about, tr};
 use crate::front::{self, Front};
 use crate::list::{self, Entry, SortBy};
 use crate::ops::{self, Progress};
@@ -248,7 +249,7 @@ pub enum Failed { /** Wants a password; true when the one given was wrong. */ Pa
 /// The lines of the tool's output that say what went wrong.
 fn reason(out: &str) -> String {
     let v: Vec<&str> = out.lines().map(str::trim).filter(|l| l.starts_with("ERROR") || l.starts_with("bsdtar:") || l.contains("Cannot") || l.contains("Can't") || l.contains("rror :")).take(4).collect();
-    if v.is_empty() { out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or("未知原因").into() } else { v.join("\n") }
+    if v.is_empty() { out.lines().map(str::trim).rfind(|l| !l.is_empty()).unwrap_or(tr("Unknown reason", "未知原因")).into() } else { v.join("\n") }
 }
 
 /// Unpacks next to the archive: into a folder named after it, or with `here` straight into its
@@ -257,11 +258,11 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     let other = |e: String| (vec![], Some(Failed::Other(e)));
     // What a link without a name of its own leads to: how it's unpacked goes by that, and so does what comes of it.
     let from = crate::mime::named(a);
-    let (Some(dir), Some(name), a) = (a.parent(), from.file_name(), &*from) else { return other("不能解压这个位置".into()) };
+    let (Some(dir), Some(name), a) = (a.parent(), from.file_name(), &*from) else { return other(tr("This location can't be extracted", "不能解压这个位置").into()) };
     let name = name.to_string_lossy().into_owned();
     let mime = crate::mime::of_name(&name);
     let single = SINGLE.contains(&mime);
-    let tmp = match TempDir::new(dir) { Ok(t) => t, Err(e) => return other(format!("不能写入“{}”：{e}", dir.display())) };
+    let tmp = match TempDir::new(dir) { Ok(t) => t, Err(e) => return other(trf!("Couldn't write to “{}”: {e}", "不能写入“{}”：{e}", dir.display())) };
     let disk = fs::File::open(dir);
     let mut c;
     match (seven(), bsdtar()) {
@@ -273,7 +274,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
             // A password goes in through stdin, where other users' `ps` can't see it.
             c.args(["x", "-y", "-spd", "-bsp0", "-sccUTF-8"]).arg(to).arg("--").arg(a);
         }
-        _ => return other("需要安装 7zip".into()),
+        _ => return other(tr("7zip is not installed", "需要安装 7zip").into()),
     }
     let base = p.done.load(Relaxed);
     let size = a.metadata().map_or(0, |m| m.len());
@@ -285,8 +286,8 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     fix_names(tmp.path());
     let inside: Vec<PathBuf> = fs::read_dir(tmp.path()).into_iter().flatten().flatten().map(|e| e.path()).collect();
     if inside.is_empty() && !ok { return other(reason(&out)); }
-    let mut failed = (!ok).then(|| Failed::Other(format!("部分内容解压失败：\n{}", reason(&out))));
-    if let Err(e) = disk.and_then(|d| crate::disk::settle(&d, p)) { return if p.cancel.load(Relaxed) { (vec![], None) } else { other(format!("写入失败：{e}")) }; }
+    let mut failed = (!ok).then(|| Failed::Other(trf!("Some of it couldn't be extracted:\n{}", "部分内容解压失败：\n{}", reason(&out))));
+    if let Err(e) = disk.and_then(|d| crate::disk::settle(&d, p)) { return if p.cancel.load(Relaxed) { (vec![], None) } else { other(crate::unwritten(e)) }; }
     let folder = stem(&name);
     let moves: Vec<(PathBuf, String)> = match &inside[..] {
         _ if here || single => inside.iter().map(|f| (f.clone(), f.file_name().unwrap_or_default().to_string_lossy().into_owned())).collect(),
@@ -296,7 +297,7 @@ pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (V
     };
     let mut made = vec![];
     for (from, name) in moves {
-        match ops::place(&from, dir, &name) { Ok(to) => made.push(to), Err(e) => failed = Some(Failed::Other(format!("{name}：{e}"))) }
+        match ops::place(&from, dir, &name) { Ok(to) => made.push(to), Err(e) => failed = Some(Failed::Other(about(name, e))) }
     }
     (made, failed)
 }
@@ -346,7 +347,7 @@ fn guess(all: &[u8]) -> &'static std::ffi::CStr {
 fn convert(b: &[u8], from: &std::ffi::CStr) -> Option<String> { crate::convert(b, from, false) }
 
 /// Ending, what it's good for, and whether it takes a password.
-pub const FORMATS: [(&str, &str, bool); 5] = [("zip", "各系统通用", true), ("7z", "体积较小", true), ("tar.zst", "速度快，Linux 常用", false), ("tar.gz", "Linux 通用", false), ("tar.xz", "体积小，速度慢", false)];
+pub const FORMATS: [(&str, Tr, bool); 5] = [("zip", Tr("Works on any system", "各系统通用"), true), ("7z", Tr("Smaller", "体积较小"), true), ("tar.zst", Tr("Fast, common on Linux", "速度快，Linux 常用"), false), ("tar.gz", Tr("Works on any Linux", "Linux 通用"), false), ("tar.xz", Tr("Small, slow", "体积小，速度慢"), false)];
 
 /// Formats this machine can make.
 pub fn formats() -> Vec<usize> { (0..FORMATS.len()).filter(|&i| if FORMATS[i].2 { seven().is_some() } else { bsdtar().is_some() }).collect() }
@@ -355,14 +356,14 @@ pub fn create(files: &[PathBuf], dir: &Path, name: &str, format: usize, password
     let ending = FORMATS[format].0;
     let sum = files.iter().map(|f| ops::total_size(f, &p.cancel).0).sum::<u64>().max(1);
     p.total.store(sum, Relaxed);
-    let tmp = TempDir::new(dir).map_err(|e| format!("不能写入“{}”：{e}", dir.display()))?;
+    let tmp = TempDir::new(dir).map_err(|e| trf!("Couldn't write to “{}”: {e}", "不能写入“{}”：{e}", dir.display()))?;
     let out = tmp.path().join(format!("out.{ending}"));
     // 7-Zip refuses these for zip with a meaningless message, and other programs read them differently.
-    if ending == "zip" && !password.bytes().all(|b| (0x20..0x7f).contains(&b)) { return Err("ZIP 密码只支持英文字母、数字和符号".into()); }
+    if ending == "zip" && !password.bytes().all(|b| (0x20..0x7f).contains(&b)) { return Err(tr("ZIP passwords can only contain English letters, digits and symbols", "ZIP 密码只支持英文字母、数字和符号").into()); }
     let mut c;
     let mut input = String::new();
     if FORMATS[format].2 {
-        c = Command::new(seven().ok_or("需要安装 7zip")?);
+        c = Command::new(seven().ok_or(tr("7zip is not installed", "需要安装 7zip"))?);
         c.args(["a", "-y", "-spd", "-snl", "-bsp0", "-sccUTF-8", if ending == "zip" { "-tzip" } else { "-t7z" }]);
         if !password.is_empty() {
             c.args(["-p", if ending == "zip" { "-mem=AES256" } else { "-mhe=on" }]);
@@ -370,7 +371,7 @@ pub fn create(files: &[PathBuf], dir: &Path, name: &str, format: usize, password
         }
         c.arg("--").arg(&out).args(files);
     } else {
-        c = Command::new(bsdtar().ok_or("需要安装 libarchive")?);
+        c = Command::new(bsdtar().ok_or(tr("libarchive is not installed", "需要安装 libarchive"))?);
         c.arg("-caf").arg(&out);
         if let Some(o) = match ending { "tar.zst" => Some("zstd:threads=0"), "tar.xz" => Some("xz:threads=0"), _ => None } { c.args(["--options", o]); }
         for f in files {
@@ -384,7 +385,7 @@ pub fn create(files: &[PathBuf], dir: &Path, name: &str, format: usize, password
     if p.cancel.load(Relaxed) { return Ok(None); }
     // An archive with something missing would look complete, so there's none at all.
     if !ok { return Err(reason(&text)); }
-    if let Err(e) = crate::disk::written(&out, p) { return if p.cancel.load(Relaxed) { Ok(None) } else { Err(format!("写入失败：{e}")) }; }
+    if let Err(e) = crate::disk::written(&out, p) { return if p.cancel.load(Relaxed) { Ok(None) } else { Err(crate::unwritten(e)) }; }
     ops::place(&out, dir, &format!("{name}.{ending}")).map(Some).map_err(|e| e.to_string())
 }
 

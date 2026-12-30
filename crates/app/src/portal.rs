@@ -59,7 +59,7 @@ impl Service {
                 let Some((handle, request)) = parse(&m, kind) else { return Took::Bad };
                 match start(&request) {
                     Ok(child) => self.open.push(Open { call: m, handle, request, child, out: vec![], caller: None }),
-                    Err(e) => { eprintln!("bowu: 打不开选择器：{e}"); respond(&m, &request, None); }
+                    Err(e) => { eprintln!("bowu: {}", trf!("couldn't open the chooser: {e}", "打不开选择器：{e}")); respond(&m, &request, None); }
                 }
                 Took::Yes
             }

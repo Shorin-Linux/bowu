@@ -7,6 +7,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use qingqi::lang::{Tr, about, tr};
 use qingqi::apps::{self, App as Program};
 use bowu_core::list::{self, Entry, SortBy};
 use bowu_core::orders::{Order, Orders};
@@ -38,10 +39,10 @@ pub enum Loc { Dir(PathBuf), Trash, Recent, /** A place only gvfs can list: a se
 impl Loc {
     pub fn title(&self) -> String {
         match self {
-            Loc::Trash => "回收站".into(),
-            Loc::Recent => "最近访问".into(),
-            Loc::Net(u) if u.starts_with("computer:") => "计算机".into(),
-            Loc::Net(u) if u.starts_with("network:") => "网络".into(),
+            Loc::Trash => tr("Trash", "回收站").into(),
+            Loc::Recent => tr("Recent", "最近访问").into(),
+            Loc::Net(u) if u.starts_with("computer:") => tr("Computer", "计算机").into(),
+            Loc::Net(u) if u.starts_with("network:") => tr("Network", "网络").into(),
             Loc::Net(u) => u.split("://").nth(1).unwrap_or(u).trim_end_matches('/').into(),
             // gvfs names its folders like "smb-share:server=host,share=g".
             Loc::Dir(p) if remote::is_remote(p) && p.parent().is_some_and(|d| d.ends_with("gvfs")) => {
@@ -49,7 +50,7 @@ impl Loc {
                 let get = |k: &str| n.split([':', ',']).find_map(|x| x.strip_prefix(k)).map(str::to_owned);
                 get("share=").or_else(|| get("host=")).unwrap_or(n)
             }
-            Loc::Dir(p) => p.file_name().map_or_else(|| "文件系统".into(), |n| n.to_string_lossy().into_owned()),
+            Loc::Dir(p) => p.file_name().map_or_else(|| tr("File system", "文件系统").into(), |n| n.to_string_lossy().into_owned()),
         }
     }
     pub fn text(&self) -> String { match self { Loc::Net(u) => u.clone(), Loc::Trash => "trash:///".into(), Loc::Recent => "recent:///".into(), Loc::Dir(p) => p.display().to_string() } }
@@ -148,9 +149,13 @@ impl Pace {
 }
 
 pub enum Undo { Move(Vec<(PathBuf, PathBuf)>), Made(Vec<PathBuf>), Trash(Vec<ops::TrashItem>), /** Steps that belong together, in the order they were done. */ All(Vec<Undo>) }
+/// Those that are told apart by what they're called.
+const COPYING: Tr = Tr("Copying", "复制");
+const MOVING: Tr = Tr("Moving", "移动");
+const CONNECTING: Tr = Tr("Connecting", "正在连接");
 impl Job {
     /// Whether its progress is in bytes.
-    pub fn bytes(&self) -> bool { ["复制", "移动", "正在解压", "正在压缩", "正在撤销", "正在重做", "正在取消"].contains(&self.label) }
+    pub fn bytes(&self) -> bool { [COPYING, MOVING, Tr("Extracting", "正在解压"), Tr("Compressing", "正在压缩"), Tr("Undoing", "正在撤销"), Tr("Redoing", "正在重做"), Tr("Canceling", "正在取消")].iter().any(|l| l.get() == self.label) }
 }
 
 impl Undo {
@@ -171,7 +176,7 @@ impl Undo {
                 let (near, mut far): (Vec<_>, Vec<_>) = v.into_iter().rev().partition(|m| m.0.parent() == m.1.parent());
                 for (from, to) in near {
                     let Some(name) = name(&from) else { continue };
-                    if there(&from) { errors.push(format!("{} 已存在，未移回", from.display())); continue; }
+                    if there(&from) { errors.push(trf!("{} already exists, not moved back", "{} 已存在，未移回", from.display())); continue; }
                     errors.extend(ops::rename(&to, &name).err().map(|e| e.to_string()));
                     if there(&from) { done.push((to, from)); }
                 }
@@ -180,7 +185,7 @@ impl Undo {
                     let some: Vec<_>;
                     (some, far) = far.into_iter().partition(|m| m.0.parent() == Some(&dir));
                     let (taken, some): (Vec<_>, Vec<_>) = some.into_iter().partition(|m| there(&m.0));
-                    errors.extend(taken.iter().map(|m| format!("{} 已存在，未移回", m.0.display())));
+                    errors.extend(taken.iter().map(|m| trf!("{} already exists, not moved back", "{} 已存在，未移回", m.0.display())));
                     if some.is_empty() { continue; }
                     let r = ops::transfer(Kind::Move, &some.iter().map(|m| m.1.clone()).collect::<Vec<_>>(), &dir, Conflict::KeepBoth, p);
                     errors.extend(r.errors);
@@ -618,7 +623,7 @@ impl App {
         Some(left)
     }
     /// The jobs worth waiting for. Reaching a server isn't: it may never answer, and nothing is lost.
-    pub fn at_work(&self) -> impl Iterator<Item = &Job> { self.jobs.iter().filter(|j| j.label != "正在连接") }
+    pub fn at_work(&self) -> impl Iterator<Item = &Job> { self.jobs.iter().filter(|j| j.label != CONNECTING.get()) }
     /// Closes the window, but asks first if something is still going on.
     pub fn ask_to_close(&mut self, tx: &mut Tx) {
         if self.at_work().next().is_none() { self.save_tabs(); return tx.close(); }
@@ -866,7 +871,7 @@ impl App {
         let Some(mut v) = self.menu.as_ref().and_then(|m| m.on.clone()) else { return true };
         let (ground, listed) = (v.is_empty(), matches!(self.tab().loc, Loc::Net(_)));
         v.retain(|e| listed || remote::is_remote(&e.path) || e.path.symlink_metadata().is_ok());
-        if v.is_empty() && !ground { self.menu = None; self.note("文件不存在"); return false; }
+        if v.is_empty() && !ground { self.menu = None; self.note(tr("File not found", "文件不存在")); return false; }
         (self.aim, self.beside) = (Some(v), self.menu.as_ref().is_some_and(|m| m.beside));
         true
     }
@@ -916,7 +921,7 @@ impl App {
     }
 
     /// Whether only a part of the folder is there yet, so "all" would mean something else.
-    fn unread(&mut self) -> bool { let r = self.tab().partial; if r { self.note("正在读取…"); } else { self.tab_mut().visual = None; } r }
+    fn unread(&mut self) -> bool { let r = self.tab().partial; if r { self.note(tr("Loading…", "正在读取…")); } else { self.tab_mut().visual = None; } r }
     pub fn select_all(&mut self) { if self.unread() { return; } if self.choose.as_ref().is_some_and(|c| !c.multiple()) { return; } let all = self.shown().map(|e| e.path.clone()).collect(); self.tab_mut().selected = all; self.keep_usable(); }
     /// Drops what the program asking can't have.
     pub fn keep_usable(&mut self) {
@@ -959,10 +964,10 @@ impl App {
     }
     /// Has the default program for its type open it. That's found by name too, so a link without one is opened as what it leads to.
     fn hand_over(&mut self, p: PathBuf, link: bool) {
-        const FAILED: &str = "打不开文件";
-        if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !link { return self.check(FAILED, apps::open(&[p])); }
+        let failed = tr("Couldn't open file", "打不开文件");
+        if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !link { return self.check(failed, apps::open(&[p])); }
         // Where it leads may be slow to answer.
-        self.spawn(move || apps::open(&[named(&p)]).err().map(|e| Msg::Error(FAILED.into(), e)));
+        self.spawn(move || apps::open(&[named(&p)]).err().map(|e| Msg::Error(failed.into(), e)));
     }
 
     /// Whether a double click runs it. What opens AppImages, such as an installer, comes first. The menu still runs one.
@@ -991,7 +996,7 @@ impl App {
             Target::Remote(u) => return self.connect(u, None, to),
             Target::Device(d) => {
                 if self.devices.iter().any(|p| p.target == *t && p.drive.as_ref().is_some_and(|d| self.leaving.iter().any(|l| l.0 == d.device))) { return; }
-                return self.spawn(move || Some(drives::mount(&d).map_or_else(|e| Msg::Error("挂载失败".into(), e), |p| Msg::Mounted(p, to))));
+                return self.spawn(move || Some(drives::mount(&d).map_or_else(|e| Msg::Error(tr("Couldn't mount", "挂载失败").into(), e), |p| Msg::Mounted(p, to))));
             }
         };
         self.open_at(loc, to);
@@ -1008,11 +1013,11 @@ impl App {
 
     /// A password in the address only goes to where gio asks for it.
     fn connect(&mut self, uri: String, login: Option<(String, String)>, to: Goes) {
-        let (id, _) = self.job("正在连接");
+        let (id, _) = self.job(CONNECTING.get());
         let remote::Address { uri, user, password, sound } = remote::address(&uri);
         let login = login.or_else(|| Some((user.unwrap_or_default(), password?)));
         self.spawn(move || {
-            let r = if sound { remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) } else { Err(Failed::Other("地址包含控制字符".into())) };
+            let r = if sound { remote::open(&uri, login.as_ref().map(|(u, p)| (u.as_str(), p.as_str()))) } else { Err(Failed::Other(tr("The address contains control characters", "地址包含控制字符").into())) };
             Some(Msg::Opened(id, uri, r.map(|o| match o { Opened::Dir(p) => Loc::Dir(p), Opened::Listing(u) => Loc::Net(u) }), to))
         });
     }
@@ -1023,15 +1028,15 @@ impl App {
         let (device, mounts) = match (drive.clone().filter(|_| out), &p.eject, &p.target) { (Some(d), ..) => (d.device, d.mounts), (None, Some(d), Target::Dir(m)) if !out => (d.clone(), vec![m.clone()]), _ => return };
         // Pressed twice, or it's a part of what's going already.
         if self.leaving.iter().any(|l| l.0 == device || l.1.iter().any(|m| mounts.contains(m))) { return; }
-        let fail = if out { "移除失败" } else { "卸载失败" };
-        if self.jobs.iter().flat_map(|j| &j.on).any(|p| mounts.iter().any(|m| p.starts_with(m) || m.starts_with(p))) { return self.fail(fail, format!("“{}”正在使用", p.label)); }
+        let fail = if out { tr("Couldn't remove", "移除失败") } else { tr("Couldn't unmount", "卸载失败") };
+        if self.jobs.iter().flat_map(|j| &j.on).any(|p| mounts.iter().any(|m| p.starts_with(m) || m.starts_with(p))) { return self.fail(fail, trf!("“{}” is in use", "“{}”正在使用", p.label)); }
         self.leave_drive(&mounts);
         self.leaving.push((device.clone(), mounts));
-        let (id, progress) = self.job(if out { "正在移除" } else { "正在卸载" });
+        let (id, progress) = self.job(if out { tr("Removing", "正在移除") } else { tr("Unmounting", "正在卸载") });
         let job = self.jobs.last_mut().unwrap();
         (job.what, job.stops) = (p.label.clone(), !device.contains("://"));
         let (label, going) = (p.label.clone(), drives::Going::new());
-        let say = out.then_some(if device.starts_with("/dev/sr") { "已弹出" } else { "可以拔出" });
+        let say = out.then_some(if device.starts_with("/dev/sr") { tr("Ejected", "已弹出") } else { tr("Safe to unplug", "可以拔出") });
         self.spawn(move || {
             let r = match &drive { Some(d) if out => drives::take_out(d, &label, &progress), d => drives::unmount(&device, &label, d.as_ref(), &progress) };
             drop(going);
@@ -1042,7 +1047,7 @@ impl App {
         let Some(j) = self.jobs.iter_mut().find(|j| j.id == id && !j.progress.settled.load(SeqCst)) else { return };
         j.progress.cancel.store(true, SeqCst);
         // What was unmounted by then is mounted again first.
-        if j.stops { (j.label, j.stops) = ("正在取消", false); }
+        if j.stops { (j.label, j.stops) = (tr("Canceling", "正在取消"), false); }
     }
     /// Whether it's on a drive that's being unmounted, so that nothing begins to read it.
     pub fn is_leaving(&self, p: &Path) -> bool { self.leaving.iter().any(|l| l.1.iter().any(|m| p.starts_with(m))) }
@@ -1078,8 +1083,8 @@ impl App {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
         } else if p.is_file() && self.choose.is_some() { self.point_at(&[p]); }
-        else if p.is_file() { self.check("打不开文件", apps::open(&[p])); self.show_path(); }
-        else { self.fail("位置不存在", s); }
+        else if p.is_file() { self.check(tr("Couldn't open file", "打不开文件"), apps::open(&[p])); self.show_path(); }
+        else { self.fail(tr("Location not found", "位置不存在"), s); }
     }
 
     pub fn copy(&mut self, cut: bool, tx: &mut Tx) {
@@ -1092,7 +1097,7 @@ impl App {
         tx.copy(f);
         self.spent(&v);
         self.cut = if cut { v.into_iter().collect() } else { HashSet::new() };
-        if self.columns() { self.note(if cut { "已剪切" } else { "已复制" }); }
+        if self.columns() { self.note(if cut { tr("Cut to clipboard", "已剪切") } else { tr("Copied", "已复制") }); }
     }
 
     /// Reads the first of these the clipboard has.
@@ -1116,9 +1121,9 @@ impl App {
             Read::Link(dir) => self.link_uris(&text(data), dir),
             Read::Text => return Some(text(data)),
             Read::Image(dir, ending) => {
-                let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail("粘贴失败", "无法读取剪贴板里的图片"); return None };
-                let name = format!("图片_{}.{ending}", qingqi::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
-                let (id, p) = self.job_for("正在粘贴", &[dir.join(&name)]);
+                let Some(d) = data.filter(|d| !d.is_empty()) else { self.fail(tr("Couldn't paste", "粘贴失败"), tr("Couldn't read the image on the clipboard", "无法读取剪贴板里的图片")); return None };
+                let name = trf!("Image_{}.{ending}", "图片_{}.{ending}", qingqi::local(std::time::SystemTime::now(), "_", true).replace(':', "-"));
+                let (id, p) = self.job_for(tr("Pasting", "正在粘贴"), &[dir.join(&name)]);
                 self.jobs.last_mut().unwrap().on.push(dir.clone());
                 self.spawn(move || {
                     let r = ops::save_new(&dir, &name, &d);
@@ -1185,7 +1190,7 @@ impl App {
 
     fn job_for(&mut self, label: &'static str, v: &[PathBuf]) -> (u64, Arc<Progress>) {
         let r = self.job(label);
-        self.jobs.last_mut().unwrap().what = if let [p] = v { p.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { format!("{} 项", v.len()) };
+        self.jobs.last_mut().unwrap().what = if let [p] = v { p.file_name().unwrap_or_default().to_string_lossy().into_owned() } else { count!(v.len(), "{} item", "{} items", "{} 项", v.len()) };
         self.jobs.last_mut().unwrap().on = v.to_vec();
         r
     }
@@ -1198,12 +1203,12 @@ impl App {
         let mut left = LEFT.lock().unwrap();
         left.retain(|p| p.strong_count() > 0);
         left.push(Arc::downgrade(&progress));
-        self.jobs.push(Job { began: Instant::now(), id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: matches!(label, "复制" | "移动").then(|| Pace::new(Instant::now())) });
+        self.jobs.push(Job { began: Instant::now(), id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: (label == COPYING.get() || label == MOVING.get()).then(|| Pace::new(Instant::now())) });
         (self.next, progress)
     }
 
     pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) {
-        let (id, p) = self.job_for(match kind { Kind::Copy => "复制", Kind::Move => "移动", Kind::Link => "正在创建链接" }, &sources);
+        let (id, p) = self.job_for(match kind { Kind::Copy => COPYING.get(), Kind::Move => MOVING.get(), Kind::Link => tr("Creating links", "正在创建链接") }, &sources);
         self.jobs.last_mut().unwrap().on.extend(sources.iter().filter_map(|p| p.file_name()).map(|n| dir.join(n)));
         self.spawn(move || Some(Msg::Done(id, kind, ops::transfer(kind, &sources, &dir, how, &p))));
     }
@@ -1211,7 +1216,7 @@ impl App {
     /// Copies files beside themselves. All of it is one step to undo.
     pub fn duplicate(&mut self, mut v: Vec<PathBuf>) {
         if v.is_empty() { return; }
-        let (id, p) = self.job_for("复制", &v);
+        let (id, p) = self.job_for(COPYING.get(), &v);
         self.spawn(move || {
             let mut all = Report::default();
             ops::plan(&v, &p);
@@ -1238,7 +1243,7 @@ impl App {
     pub fn trash(&mut self) { if let Some(v) = self.to_trash() { self.trash_these(v); } }
     pub fn ask_trash(&mut self) { if let Some(v) = self.to_trash() { self.dialog = Some(Dialog::Trash(v)); } }
     fn trash_these(&mut self, v: Vec<PathBuf>) {
-        let (id, p) = self.job_for("正在移到回收站", &v);
+        let (id, p) = self.job_for(tr("Moving to Trash", "正在移到回收站"), &v);
         self.step_off(&v);
         self.spent(&v);
         self.forget(v.clone());
@@ -1251,7 +1256,7 @@ impl App {
         self.forget(v.clone());
         let items = self.trash_items(&v);
         let in_trash = self.tab().loc == Loc::Trash;
-        let (id, p) = self.job_for("正在删除", &v);
+        let (id, p) = self.job_for(tr("Deleting", "正在删除"), &v);
         self.spawn(move || Some(Msg::Refresh(id, if in_trash { ops::purge(items, &p) } else { ops::delete(&v, &p) })));
     }
 
@@ -1261,13 +1266,13 @@ impl App {
 
     pub fn restore(&mut self) {
         let items = self.trash_items(&self.chosen_paths());
-        let (id, p) = self.job("正在还原");
+        let (id, p) = self.job(tr("Restoring", "正在还原"));
         self.jobs.last_mut().unwrap().on = vec!["/".into()];
         self.spawn(move || Some(Msg::Refresh(id, ops::restore(items, &p))));
     }
 
     pub fn empty_trash(&mut self) {
-        let (id, p) = self.job("正在清空回收站");
+        let (id, p) = self.job(tr("Emptying Trash", "正在清空回收站"));
         self.jobs.last_mut().unwrap().on = vec!["/".into()];
         self.spawn(move || Some(Msg::Refresh(id, ops::trash_list().map_or_else(|e| vec![e], |v| ops::purge(v, &p)))));
     }
@@ -1329,7 +1334,7 @@ impl App {
     pub fn undo(&mut self, back: bool) {
         let Some(u) = (if back { &mut self.undo } else { &mut self.redo }).pop() else { return };
         self.forget(u.touched());
-        let (id, p) = self.job(if back { "正在撤销" } else { "正在重做" });
+        let (id, p) = self.job(if back { tr("Undoing", "正在撤销") } else { tr("Redoing", "正在重做") });
         self.jobs.last_mut().unwrap().on = u.touched();
         self.spawn(move || {
             let mut errors = vec![];
@@ -1344,7 +1349,7 @@ impl App {
     /// Several with the same password are asked for once.
     pub fn extract(&mut self, v: Vec<PathBuf>, here: bool, password: Option<String>) {
         if v.is_empty() { return; }
-        let (id, p) = self.job_for("正在解压", &v);
+        let (id, p) = self.job_for(tr("Extracting", "正在解压"), &v);
         p.total.store(v.iter().filter_map(|f| f.metadata().ok()).map(|m| m.len()).sum::<u64>().max(1), Relaxed);
         self.spawn(move || {
             let (mut made, mut errors, mut locked, mut wrong) = (vec![], vec![], vec![], false);
@@ -1354,7 +1359,7 @@ impl App {
                 made.extend(m);
                 match e {
                     Some(archive::Failed::Password(w)) => { wrong |= w; locked.push(a); }
-                    Some(archive::Failed::Other(e)) => errors.push(format!("{}：{e}", a.file_name().unwrap_or_default().to_string_lossy())),
+                    Some(archive::Failed::Other(e)) => errors.push(about(a.file_name().unwrap_or_default().to_string_lossy(), e)),
                     None => {}
                 }
             }
@@ -1366,7 +1371,7 @@ impl App {
         let v = if self.columns() { columns::tops(self.chosen()) } else { self.chosen() };
         // They'd get the same place in the archive, and one would be lost.
         let mut names = HashSet::new();
-        if let Some(e) = v.iter().find(|e| !names.insert(e.path.file_name())) { let n = e.name.clone(); return self.fail("无法压缩", format!("不同文件夹里有同名的“{n}”")); }
+        if let Some(e) = v.iter().find(|e| !names.insert(e.path.file_name())) { let n = e.name.clone(); return self.fail(tr("Couldn't compress", "无法压缩"), trf!("“{n}” is in more than one of the folders", "不同文件夹里有同名的“{n}”")); }
         let (Some(first), Some(dir)) = (v.first(), self.place_for()) else { return };
         self.place = Some(dir.clone());
         let name = if v.len() > 1 { Loc::Dir(dir).title() } else if first.is_dir { first.name.clone() } else { first.path.file_stem().unwrap_or_default().to_string_lossy().into_owned() };
@@ -1395,9 +1400,9 @@ impl App {
                 let r = apps::spawn(if t == Tool::Code { let mut c = std::process::Command::new("code"); c.arg("--"); c } else { std::process::Command::new("winc") }.args(v));
                 self.report(r);
             }
-            Tool::Png => self.convert("正在转换图片", actions::to_png),
-            Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error("读取多媒体信息失败".into(), e) })); },
-            Tool::Own => { let (id, _) = self.job_for("正在更改所有者", &v); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
+            Tool::Png => self.convert(tr("Converting images", "正在转换图片"), actions::to_png),
+            Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error(tr("Couldn't read media information", "读取多媒体信息失败").into(), e) })); },
+            Tool::Own => { let (id, _) = self.job_for(tr("Changing owner", "正在更改所有者"), &v); self.spawn(move || Some(Msg::Refresh(id, actions::take_ownership(&v)))); }
             Tool::CopyPath | Tool::Compress | Tool::Gif | Tool::Upscale => {}
         }
     }
@@ -1407,12 +1412,12 @@ impl App {
     /// Every section with all it could show.
     pub fn sections(&self) -> [(&'static str, &'static str, Vec<Place>); 3] {
         let one = |label: &str, icon, target| Place { label: label.into(), icon, target, eject: None, drive: None };
-        let mut devices = vec![one("文件系统", "drive-harddisk-system-symbolic", Target::Dir("/".into()))];
+        let mut devices = vec![one(tr("File system", "文件系统"), "drive-harddisk-system-symbolic", Target::Dir("/".into()))];
         let places = self.places.iter().filter(|p| self.choose.is_none() || p.target != Target::Trash).cloned().collect();
         devices.extend(self.devices.iter().chain(&self.phones).cloned());
-        let mut net = vec![one("浏览网络", "network-workgroup-symbolic", Target::Remote("network:///".into()))];
+        let mut net = vec![one(tr("Browse network", "浏览网络"), "network-workgroup-symbolic", Target::Remote("network:///".into()))];
         net.extend(self.shares.iter().cloned());
-        [("位置", "folder-symbolic", places), ("设备", "drive-harddisk-symbolic", devices), ("网络", "network-workgroup-symbolic", net)]
+        [(tr("Places", "位置"), "folder-symbolic", places), (tr("Devices", "设备"), "drive-harddisk-symbolic", devices), (tr("Network", "网络"), "network-workgroup-symbolic", net)]
     }
 
     /// Those of the first section that aren't hidden.
@@ -1427,7 +1432,7 @@ impl App {
         let id = |i: usize| { let (k, n) = ids.get(i)?; all.iter().filter(|a| a.0 == *k).nth(*n) };
         let r = places::move_place(&self.special, what, to.checked_sub(1).and_then(id), id(to));
         self.places = places::places(&self.special);
-        if let Err(e) = r { self.fail("移动失败", e.to_string()); }
+        if let Err(e) = r { self.fail(tr("Couldn't move", "移动失败"), e.to_string()); }
     }
 
     pub fn show_place(&mut self, key: &str) {
@@ -1444,7 +1449,7 @@ impl App {
         self.custom = custom::load();
         if self.tab().search.as_ref().is_some_and(|q| !q.text.trim().is_empty()) { self.search(); } else { self.load(false); }
         self.refresh_devices();
-        self.note("已刷新");
+        self.note(tr("Refreshed", "已刷新"));
     }
 
     /// Says something in the status bar for a moment.
@@ -1510,7 +1515,7 @@ impl App {
         loop {
             let before = todo.len();
             errors.clear();
-            todo.retain(|(p, n)| match ops::rename(p, n) { Ok(to) => { done.push((p.clone(), to)); false } Err(e) => { errors.push(format!("{}：{e}", p.file_name().unwrap_or_default().to_string_lossy())); true } });
+            todo.retain(|(p, n)| match ops::rename(p, n) { Ok(to) => { done.push((p.clone(), to)); false } Err(e) => { errors.push(about(p.file_name().unwrap_or_default().to_string_lossy(), e)); true } });
             if todo.is_empty() || todo.len() == before { break; }
         }
         self.end_job(0, errors);
@@ -1520,7 +1525,7 @@ impl App {
     pub fn new_dialog(&mut self, template: Option<PathBuf>, dir: bool) {
         self.place = self.dir();
         if self.place.is_none() { return; }
-        let name = template.as_ref().and_then(|t| t.file_name()).map_or_else(|| if dir { "新建文件夹" } else { "新文件" }.to_owned(), |n| n.to_string_lossy().into_owned());
+        let name = template.as_ref().and_then(|t| t.file_name()).map_or_else(|| if dir { tr("New folder", "新建文件夹") } else { tr("New file", "新文件") }.to_owned(), |n| n.to_string_lossy().into_owned());
         let mut e = TextEdit::new(&name);
         e.focused = true;
         e.set_selection(0, if dir { name.len() } else { name.rfind('.').filter(|&i| i > 0).unwrap_or(name.len()) });
@@ -1534,7 +1539,7 @@ impl App {
         let made = match d {
             Dialog::Rename(p, e) => match ops::rename(&p, e.text.trim()) {
                 Ok(to) => return self.renamed(if to == p { vec![] } else { vec![(p, to)] }),
-                Err(x) => { self.fail("重命名失败", x.to_string()); return; }
+                Err(x) => { self.fail(tr("Couldn't rename", "重命名失败"), x.to_string()); return; }
             },
             Dialog::NewFile(e, None) if self.columns() && e.text.trim().ends_with('/') => self.place.take().map(|d| ops::new_dir(&d, e.text.trim().trim_end_matches('/'))).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
             Dialog::NewDir(e) => self.place.take().map(|d| ops::new_dir(&d, e.text.trim())).unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into())).inspect(|p| self.did(Undo::Made(vec![p.clone()]))),
@@ -1551,18 +1556,18 @@ impl App {
             Dialog::Archive { paths, name, format, password } => {
                 let Some(dir) = self.place.take() else { return };
                 let n = name.text.trim().to_owned();
-                if let Err(e) = ops::valid_name(&n) { self.fail("压缩失败", e.to_string()); return; }
+                if let Err(e) = ops::valid_name(&n) { self.fail(tr("Couldn't compress", "压缩失败"), e.to_string()); return; }
                 if self.prefs.format != format { self.prefs.format = format; self.prefs.save(); }
-                let (id, p) = self.job_for("正在压缩", &paths);
+                let (id, p) = self.job_for(tr("Compressing", "正在压缩"), &paths);
                 self.spawn(move || Some(Msg::Packed(id, archive::create(&paths, &dir, &n, format, if archive::FORMATS[format].2 { &password.text } else { "" }, &p))));
                 return;
             }
             Dialog::Unlock { paths, here, password, .. } => { self.extract(paths, here, Some(password.text.clone())); return; }
             Dialog::Select(e) => { if self.unread() { return; } let v = self.shown().filter(|f| custom::matches(&e.text, &f.name)).map(|f| f.path.clone()).collect(); self.tab_mut().selected = v; return; }
-            Dialog::NameBookmark(u, e) => { let r = places::rename_bookmark(&u, &e.text).map_err(|e| e.to_string()); self.check("书签保存失败", r); return; }
+            Dialog::NameBookmark(u, e) => { let r = places::rename_bookmark(&u, &e.text).map_err(|e| e.to_string()); self.check(tr("Couldn't save bookmarks", "书签保存失败"), r); return; }
             Dialog::EditAction { at, mut action, fields, .. } => {
                 let [name, command, patterns, range, submenu] = std::array::from_fn(|i| fields[i].text.trim().to_owned());
-                if name.is_empty() || command.is_empty() { self.dialog = Some(Dialog::EditAction { at, action, fields, error: "名称和命令不能为空" }); return; }
+                if name.is_empty() || command.is_empty() { self.dialog = Some(Dialog::EditAction { at, action, fields, error: tr("Name and command can't be empty", "名称和命令不能为空") }); return; }
                 (action.name, action.command, action.patterns, action.range, action.submenu) = (name, command, patterns, range, submenu);
                 match at.and_then(|i| self.custom.get_mut(i)) { Some(a) => *a = action, None => self.custom.push(action) }
                 self.dialog = Some(Dialog::Actions);
@@ -1577,7 +1582,7 @@ impl App {
         };
         match made {
             Ok(p) => { self.reveal_own(vec![p]); self.again(); }
-            Err(e) => self.fail("创建失败", e.to_string()),
+            Err(e) => self.fail(tr("Couldn't create", "创建失败"), e.to_string()),
         }
     }
 
@@ -1631,7 +1636,7 @@ impl App {
 
     pub fn properties(&mut self, entries: Vec<Entry>) { let trash = self.tab().loc == Loc::Trash; self.show_properties(entries, trash); }
     /// Of a place in the sidebar, whatever is on screen.
-    pub fn place_properties(&mut self, p: PathBuf) { self.spawn(move || Some(Entry::read(p).map_or_else(|e| Msg::Error("读取属性失败".into(), e.to_string()), Msg::Properties))); }
+    pub fn place_properties(&mut self, p: PathBuf) { self.spawn(move || Some(Entry::read(p).map_or_else(|e| Msg::Error(tr("Couldn't read properties", "读取属性失败").into(), e.to_string()), Msg::Properties))); }
     fn show_properties(&mut self, entries: Vec<Entry>, trash: bool) {
         let stop = Arc::<AtomicBool>::default();
         let (paths, st): (Vec<PathBuf>, _) = (entries.iter().map(|e| e.path.clone()).collect(), stop.clone());
@@ -1654,10 +1659,10 @@ impl App {
         let Some(Dialog::Properties { entries, .. }) = &mut self.dialog else { return };
         let [e] = &mut entries[..] else { return };
         let mode = change(e.mode);
-        match actions::set_mode(&e.path, mode) { Ok(()) => e.mode = mode, Err(x) => self.fail("更改权限失败", x.to_string()) }
+        match actions::set_mode(&e.path, mode) { Ok(()) => e.mode = mode, Err(x) => self.fail(tr("Couldn't change permissions", "更改权限失败"), x.to_string()) }
     }
 
-    pub fn save_actions(&mut self) { if let Err(e) = custom::save(&self.custom) { self.fail("自定义动作保存失败", e.to_string()); } }
+    pub fn save_actions(&mut self) { if let Err(e) = custom::save(&self.custom) { self.fail(tr("Couldn't save custom actions", "自定义动作保存失败"), e.to_string()); } }
     pub fn edit_action(&mut self, at: Option<usize>) {
         let a = at.and_then(|i| self.custom.get(i).cloned()).unwrap_or_else(|| custom::Action { patterns: "*".into(), types: [true; 6], ..Default::default() });
         let mut fields = [&a.name, &a.command, &a.patterns, &a.range, &a.submenu].map(|s| TextEdit::new(&s));
@@ -1667,9 +1672,9 @@ impl App {
 
     pub fn program(&mut self, name: &str, args: &[&std::ffi::OsStr]) {
         let r = apps::spawn(std::process::Command::new(name).args(args));
-        self.check("启动失败", r);
+        self.check(tr("Couldn't start", "启动失败"), r);
     }
-    pub fn report(&mut self, r: Result<(), String>) { self.check("启动失败", r); }
+    pub fn report(&mut self, r: Result<(), String>) { self.check(tr("Couldn't start", "启动失败"), r); }
 
     // View settings
 
@@ -1686,7 +1691,7 @@ impl App {
     /// Shows or hides the preview beside the files, where there can be one.
     pub fn toggle_preview(&mut self) {
         if self.prefs.view == View::Columns { return; }
-        if !self.ui.roomy { return self.note("窗口太窄"); }
+        if !self.ui.roomy { return self.note(tr("The window is too narrow", "窗口太窄")); }
         self.prefs.preview = !self.prefs.preview;
         self.prefs.save();
         // The files move over, and the one being looked at should stay in sight.
@@ -1965,7 +1970,7 @@ impl App {
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
         self.jobs.retain(|j| j.id != id);
         if !errors.is_empty() {
-            self.fail("部分文件处理失败", brief(errors));
+            self.fail(tr("Some files failed", "部分文件处理失败"), brief(errors));
         }
     }
 
@@ -2042,7 +2047,7 @@ impl App {
             }
             Msg::Packed(id, r) => match r {
                 Ok(p) => { let since = self.since(id); self.end_job(id, vec![]); self.made(p.into_iter().collect(), since); }
-                Err(e) => { self.end_job(id, vec![]); self.fail("压缩失败", e); }
+                Err(e) => { self.end_job(id, vec![]); self.fail(tr("Couldn't compress", "压缩失败"), e); }
             },
             Msg::Info(p, v) => self.dialog = Some(Dialog::Info(p.file_name().unwrap_or_default().to_string_lossy().into_owned(), v)),
             Msg::Sum(v, st) => { let mut s = self.sum.borrow_mut(); if Arc::ptr_eq(&s.stop, &st) { s.size = Some(v); } }
@@ -2053,7 +2058,7 @@ impl App {
                 if r.is_err() && self.dialog.is_some() { self.unsaid.push_back(Msg::Opened(id, uri, r, to)); return; }
                 match r {
                     Ok(l) => { self.open_at(l, to); self.refresh_devices(); }
-                    Err(Failed::Other(e)) => self.fail("连接失败", format!("{uri}\n{e}")),
+                    Err(Failed::Other(e)) => self.fail(tr("Couldn't connect", "连接失败"), format!("{uri}\n{e}")),
                     Err(Failed::Password(wrong)) => {
                         let mut user = TextEdit::new(&remote::address(&uri).user.unwrap_or_else(|| std::env::var("USER").unwrap_or_default()));
                         let n = user.text.len();
@@ -2171,9 +2176,9 @@ pub fn answers(d: &Dialog) -> Vec<Act> {
     }
 }
 /// Errors in a few lines. Those that say the same of many files become one.
-fn brief(errors: Vec<String>) -> String {
+pub(crate) fn brief(errors: Vec<String>) -> String {
     let mut v: Vec<(String, String, usize)> = vec![];
-    let split = |e: &str| e.rsplit_once('：').map_or((String::new(), e.to_owned()), |(a, b)| (a.to_owned(), b.to_owned()));
+    let split = |e: &str| e.rsplit_once(tr(": ", "：")).map_or((String::new(), e.to_owned()), |(a, b)| (a.to_owned(), b.to_owned()));
     let mut many: HashMap<String, usize> = HashMap::new();
     for e in &errors { *many.entry(split(e).1).or_default() += 1; }
     // A few are named one by one.
@@ -2182,8 +2187,8 @@ fn brief(errors: Vec<String>) -> String {
         match v.iter_mut().find(|x| x.1 == what && many[&what] > most) { Some(x) => x.2 += 1, None => v.push((of, what, 1)) }
     }
     let more: usize = v.iter().skip(8).map(|x| x.2).sum();
-    let mut s: Vec<String> = v.into_iter().take(8).map(|(of, what, n)| match (&of[..], n) { ("", _) => what, (_, 1) => format!("{of}：{what}"), _ => format!("{of} 等 {n} 项：{what}") }).collect();
-    if more > 0 { s.push(format!("还有 {more} 个错误")); }
+    let mut s: Vec<String> = v.into_iter().take(8).map(|(of, what, n)| match (&of[..], n) { ("", _) => what, (_, 1) => about(of, what), _ => { let more = n - 1; trf!("{of} and {more} more: {what}", "{of} 等 {n} 项：{what}") } }).collect();
+    if more > 0 { s.push(count!(more, "{more} more error", "{more} more errors", "还有 {more} 个错误")); }
     s.join("\n")
 }
 
@@ -2236,8 +2241,8 @@ pub mod tests {
     pub fn app(name: &str, files: &str) -> (App, PathBuf) {
         static OWN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let own = OWN.get_or_init(|| {
-            // Beside the test program. What the last run left goes first.
-            let d = std::env::current_exe().unwrap().with_file_name("bowu-app-tests");
+            // Beside the test program. What the last run left goes first. Those in English run at the same time, as a program of their own.
+            let d = std::env::current_exe().unwrap().with_file_name(if qingqi::lang::zh() { "bowu-app-tests" } else { "bowu-app-tests-english" });
             std::fs::remove_dir_all(&d).ok();
             std::fs::create_dir_all(&d).unwrap();
             // SAFETY: only tests, and nothing keeps what it got from the environment.

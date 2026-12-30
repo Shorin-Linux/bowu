@@ -10,6 +10,7 @@ use std::sync::{Mutex, PoisonError};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
+use qingqi_core::lang::{Tr, about, tr};
 use crate::apps::terminal;
 use crate::find_program;
 use crate::list::Entry;
@@ -30,24 +31,24 @@ pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
     let has = |p: &str| find_program(p).is_some();
     let mut v = vec![];
     let mut add = |on: bool, t, label, icon| if on { v.push((t, label, icon)); };
-    add(folders && files.len() <= 1 && terminal().is_some(), Tool::Terminal, "在此处打开终端", "utilities-terminal-symbolic");
-    add(true, Tool::CopyPath, "复制路径", "copy-path-symbolic");
-    add(folders && has("code"), Tool::Code, "在此处打开 VSCode", "format-text-code-symbolic");
-    add(folders && has("winc"), Tool::Winc, "在此处打开 Winc", "winc-symbolic");
-    add(png && place && has("magick"), Tool::Png, "图片转 PNG", "image-x-generic-symbolic");
-    add(files.iter().all(|f| STILL.contains(&f.mime)) && !files.is_empty() && place && has("realesrgan-ncnn-vulkan") && has("magick"), Tool::Upscale, "超分辨率", "view-fullscreen-symbolic");
+    add(folders && files.len() <= 1 && terminal().is_some(), Tool::Terminal, tr("Open terminal here", "在此处打开终端"), "utilities-terminal-symbolic");
+    add(true, Tool::CopyPath, tr("Copy path", "复制路径"), "copy-path-symbolic");
+    add(folders && has("code"), Tool::Code, tr("Open in VSCode", "在此处打开 VSCode"), "format-text-code-symbolic");
+    add(folders && has("winc"), Tool::Winc, tr("Open in Winc", "在此处打开 Winc"), "winc-symbolic");
+    add(png && place && has("magick"), Tool::Png, tr("Convert to PNG", "图片转 PNG"), "image-x-generic-symbolic");
+    add(files.iter().all(|f| STILL.contains(&f.mime)) && !files.is_empty() && place && has("realesrgan-ncnn-vulkan") && has("magick"), Tool::Upscale, tr("Upscale", "超分辨率"), "view-fullscreen-symbolic");
     let video = is("video/");
-    add(video && place && has("ffmpeg"), Tool::Gif, "视频转 GIF", "video-x-generic-symbolic");
-    add(video && place && has("ffmpeg"), Tool::Compress, "压缩视频", "view-restore-symbolic");
-    add(files.len() == 1 && (video || is("audio/")) && has("ffprobe"), Tool::Info, "多媒体信息", "dialog-information-symbolic");
-    add(!files.is_empty() && foreign(files) && has("pkexec"), Tool::Own, "获取所有权", "changes-prevent-symbolic");
+    add(video && place && has("ffmpeg"), Tool::Gif, tr("Convert to GIF", "视频转 GIF"), "video-x-generic-symbolic");
+    add(video && place && has("ffmpeg"), Tool::Compress, tr("Compress video", "压缩视频"), "view-restore-symbolic");
+    add(files.len() == 1 && (video || is("audio/")) && has("ffprobe"), Tool::Info, tr("Media information", "多媒体信息"), "dialog-information-symbolic");
+    add(!files.is_empty() && foreign(files) && has("pkexec"), Tool::Own, tr("Take ownership", "获取所有权"), "changes-prevent-symbolic");
     v
 }
 
 // Terminal
 
 pub fn open_terminal(dir: &Path) -> Result<(), String> {
-    let t = terminal().ok_or("没有找到终端程序")?;
+    let t = terminal().ok_or(tr("No terminal found", "没有找到终端程序"))?;
     let mut c = Command::new(&t);
     c.current_dir(dir);
     // A terminal that's already running may ignore the folder it's started from, so name it.
@@ -62,7 +63,7 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
 fn kind(f: &File) -> Result<&'static str, String> {
     let mut b = [0; 2052];
     let n = f.read_at(&mut b, 0).map_err(plain)?;
-    crate::mime::picture(&b[..n]).ok_or("无法读取图片".into())
+    crate::mime::picture(&b[..n]).ok_or(tr("Couldn't read the image", "无法读取图片").into())
 }
 
 const SRGB: &[u8] = include_bytes!("srgb.icc");
@@ -85,14 +86,14 @@ fn unpacked(f: File, most: u64) -> Result<File, String> {
     let mut c = Command::new(if b[0] == 0x1f { "gzip" } else { "bzip2" });
     c.arg("-dc");
     process::die_with_us(&mut c);
-    let mut c = c.stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| "无法读取图片")?;
+    let mut c = c.stdin(f).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| tr("Couldn't read the image", "无法读取图片"))?;
     let r = in_memory(b"").and_then(|mut to| Ok((io::copy(&mut c.stdout.take().unwrap().take(most + 1), &mut to)?, to)));
     // A few bytes can unpack to any number of them.
     let whole = r.as_ref().is_ok_and(|r| r.0 <= most);
     if !whole { c.kill().ok(); }
     let ok = c.wait().is_ok_and(|s| s.success());
     let (_, to) = r.map_err(plain)?;
-    if !whole { Err("图片太大".into()) } else if ok { Ok(to) } else { Err("无法读取图片".into()) }
+    if !whole { Err(tr("The image is too large", "图片太大").into()) } else if ok { Ok(to) } else { Err(tr("Couldn't read the image", "无法读取图片").into()) }
 }
 
 /// An open file for ImageMagick, which could read something into the file's own name. It stays readable when that's deleted.
@@ -102,10 +103,10 @@ fn named(kind: &str, f: &File) -> String { format!("{kind}:/proc/{}/fd/{}", std:
 fn plain(e: io::Error) -> String {
     use io::ErrorKind::*;
     match e.kind() {
-        StorageFull | QuotaExceeded => "磁盘空间不足", PermissionDenied | ReadOnlyFilesystem => "没有权限", InvalidFilename => "文件名太长", NotFound => "文件不存在",
+        StorageFull | QuotaExceeded => tr("Not enough disk space", "磁盘空间不足"), PermissionDenied | ReadOnlyFilesystem => tr("Permission denied", "没有权限"), InvalidFilename => tr("The file name is too long", "文件名太长"), NotFound => tr("File not found", "文件不存在"),
         // Those are our own words.
         _ if e.get_ref().is_some() => return e.to_string(),
-        _ => "读写失败",
+        _ => tr("Couldn't read or write", "读写失败"),
     }.into()
 }
 
@@ -124,14 +125,14 @@ pub fn to_png(files: &[PathBuf], p: &Progress) -> Report {
         let turn = icc.as_ref().map_or(vec![], |i| to_srgb(i));
         // PNG has no rotation tag, so turn the picture itself.
         let o = Command::new("magick").args(["-background", "none", &from, "-delete", "1--1", "-auto-orient"]).args(turn).arg("png:-").stdin(Stdio::null()).output().map_err(|e| e.to_string())?;
-        if !o.status.success() || o.stdout.is_empty() { return Err("转换失败".into()); }
+        if !o.status.success() || o.stdout.is_empty() { return Err(tr("Couldn't convert", "转换失败").into()); }
         ops::save_new(f.parent().unwrap_or(Path::new("/")), &format!("{}.png", stem(f)), &o.stdout).map_err(plain)
     };
     std::thread::scope(|s| for _ in 0..files.len().min(4) {
         s.spawn(|| while !p.cancel.load(Relaxed) && let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
             let x = one(f);
             let mut r = r.lock().unwrap();
-            match x { Ok(to) => r.made.push((f.clone(), to)), Err(e) => r.errors.push(format!("{}：{e}", f.display())) }
+            match x { Ok(to) => r.made.push((f.clone(), to)), Err(e) => r.errors.push(about(f.display(), e)) }
             p.done.fetch_add(1, Relaxed);
         });
     });
@@ -167,7 +168,7 @@ fn each(files: &[PathBuf], ending: &str, p: &Progress, make: impl Fn(&Path, &Pat
         });
         // Cancelled too late for this one, it's there and counts.
         let stop = p.cancel.load(Relaxed);
-        match x { Ok(to) => r.made.push((f.clone(), to)), Err(_) if stop => { r.cancelled = true; break; } Err(e) => r.errors.push(format!("{}：{e}", f.file_name().unwrap_or_default().to_string_lossy())) }
+        match x { Ok(to) => r.made.push((f.clone(), to)), Err(_) if stop => { r.cancelled = true; break; } Err(e) => r.errors.push(about(f.file_name().unwrap_or_default().to_string_lossy(), e)) }
         if stop { r.cancelled = i + 1 < files.len(); break; }
     }
     r
@@ -176,9 +177,9 @@ fn each(files: &[PathBuf], ending: &str, p: &Progress, make: impl Fn(&Path, &Pat
 fn seconds(f: &Path) -> f64 { probe(f).map_or(0.0, |i| i.seconds) }
 
 /// Name, width, frames a second and colours. GIF barely compresses, so these decide its size.
-pub const GIFS: [(&str, u32, u32, u32); 3] = [("小", 360, 10, 128), ("标准", 480, 15, 128), ("清晰", 720, 25, 256)];
+pub const GIFS: [(Tr, u32, u32, u32); 3] = [(Tr("Small", "小"), 360, 10, 128), (Tr("Standard", "标准"), 480, 15, 128), (Tr("Sharp", "清晰"), 720, 25, 256)];
 
-pub fn to_gif(files: &[PathBuf], (_, width, fps, colours): (&str, u32, u32, u32), p: &Progress) -> Report {
+pub fn to_gif(files: &[PathBuf], (_, width, fps, colours): (Tr, u32, u32, u32), p: &Progress) -> Report {
     each(files, ".gif", p, |f, tmp, base| {
         let seconds = seconds(f);
         let scale = format!("fps=min({fps}\\,source_fps),scale=min({width}\\,iw):-1:flags=lanczos");
@@ -191,7 +192,7 @@ pub fn to_gif(files: &[PathBuf], (_, width, fps, colours): (&str, u32, u32, u32)
 }
 
 /// Names and quality numbers for "compress video"; higher is smaller.
-pub const LEVELS: [(&str, u8); 3] = [("清晰", 26), ("均衡", 30), ("体积最小", 35)];
+pub const LEVELS: [(Tr, u8); 3] = [(Tr("High quality", "清晰"), 26), (Tr("Balanced", "均衡"), 30), (Tr("Smallest", "体积最小"), 35)];
 
 fn vaapi() -> Option<PathBuf> {
     fs::read_dir("/sys/class/drm").ok()?.flatten().filter(|e| e.file_name().to_string_lossy().starts_with("renderD")).find(|e| {
@@ -207,7 +208,7 @@ pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
         let q = level.to_string();
         const EVEN: &str = "scale=trunc(iw/2)*2:trunc(ih/2)*2";
         let gpu = vaapi();
-        let mut last = Err("没有可用的编码器".into());
+        let mut last = Err(tr("No usable encoder", "没有可用的编码器").into());
         for how in 0..3 {
             let mut c = ffmpeg();
             match (how, &gpu) {
@@ -222,7 +223,7 @@ pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
         }
         last?;
         let (new, old) = (out.metadata().map_or(0, |m| m.len()), f.metadata().map_or(0, |m| m.len()));
-        if new >= old { return Err(format!("压缩后没有变小（{} → {}），未保留", crate::human_size(old), crate::human_size(new))); }
+        if new >= old { return Err(trf!("It didn't get smaller ({} → {}), so it wasn't kept", "压缩后没有变小（{} → {}），未保留", crate::human_size(old), crate::human_size(new))); }
         Ok(out)
     })
 }
@@ -231,7 +232,7 @@ pub fn compress(files: &[PathBuf], level: u8, p: &Progress) -> Report {
 const STILL: [&str; 9] = ["image/jpeg", "image/png", "image/webp", "image/heif", "image/heic", "image/avif", "image/jxl", "image/bmp", "image/tiff"];
 
 /// Name, model and factor for "super resolution".
-pub const SCALES: [(&str, &str, u32); 4] = [("插画 2 倍", "realesrgan-x4plus-anime", 2), ("插画 4 倍", "realesrgan-x4plus-anime", 4), ("照片 2 倍", "realesrgan-x4plus", 2), ("照片 4 倍", "realesrgan-x4plus", 4)];
+pub const SCALES: [(Tr, &str, u32); 4] = [(Tr("Illustration, 2×", "插画 2 倍"), "realesrgan-x4plus-anime", 2), (Tr("Illustration, 4×", "插画 4 倍"), "realesrgan-x4plus-anime", 4), (Tr("Photo, 2×", "照片 2 倍"), "realesrgan-x4plus", 2), (Tr("Photo, 4×", "照片 4 倍"), "realesrgan-x4plus", 4)];
 
 /// The most pixels a picture may have, about what a camera makes. That's minutes and 4 GB of memory, and not much more fits the 2 GB the backend can count.
 const MOST: u64 = 27_000_000;
@@ -252,8 +253,8 @@ impl Turn {
 impl Drop for Turn { fn drop(&mut self) { LINE.lock().unwrap_or_else(PoisonError::into_inner).1.retain(|n| *n != self.0); } }
 
 /// Draws each picture larger, as a PNG beside it.
-pub fn upscale(files: &[PathBuf], how: (&str, &str, u32), p: &Progress) -> Report { enlarge(files, how, "realesrgan-ncnn-vulkan", p) }
-fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, p: &Progress) -> Report {
+pub fn upscale(files: &[PathBuf], how: (Tr, &str, u32), p: &Progress) -> Report { enlarge(files, how, "realesrgan-ncnn-vulkan", p) }
+fn enlarge(files: &[PathBuf], (_, model, by): (Tr, &str, u32), backend: &str, p: &Progress) -> Report {
     // One at a time, as each takes all of the graphics card and much memory. The total is what makes a waiting one show as at the start.
     p.total.store(files.len() as u64 * 1000, Relaxed);
     let turn = Turn::take();
@@ -264,19 +265,19 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
     each(files, &format!("_{by}x.png"), p, |f, tmp, base| {
         let bar = |n: f64| p.done.store(base + n as u64, Relaxed);
         // Working in there with plain names, no path can be taken for an option or a pattern, or show up in what's printed.
-        let run = |program: &str, args: &[&str], line: &(dyn Fn(&str) + Sync)| process::run(Command::new(program).current_dir(tmp).env("MAGICK_TEMPORARY_PATH", ".").args(args), "", p, |_| {}, line).map_err(|_| "处理失败".to_owned());
+        let run = |program: &str, args: &[&str], line: &(dyn Fn(&str) + Sync)| process::run(Command::new(program).current_dir(tmp).env("MAGICK_TEMPORARY_PATH", ".").args(args), "", p, |_| {}, line).map_err(|_| tr("Processing failed", "处理失败").to_owned());
         let space = || crate::free_space(tmp).map_or(u64::MAX, |s| s.0);
         // Whatever stops for want of space leaves next to none.
-        let failed = |why: &str| if space() < 16 << 20 { "磁盘空间不足".into() } else { why.to_owned() };
+        let failed = |why: &str| if space() < 16 << 20 { tr("Not enough disk space", "磁盘空间不足").into() } else { why.to_owned() };
         let open = File::open(f).map_err(plain)?;
-        let kind = kind(&open).ok().filter(|k| ["png", "jpeg", "webp", "avif", "heic", "jxl", "bmp", "tiff", "tiff64"].contains(k)).ok_or("无法读取图片")?;
+        let kind = kind(&open).ok().filter(|k| ["png", "jpeg", "webp", "avif", "heic", "jxl", "bmp", "tiff", "tiff64"].contains(k)).ok_or(tr("Couldn't read the image", "无法读取图片"))?;
         let from = named(kind, &open);
         let (_, about) = run("magick", &["identify", "-ping", "-format", "%w %h %n %A %[colorspace]\n", &from], &|_| {})?;
         let about: Vec<&str> = about.lines().next().unwrap_or("").split(' ').collect();
-        let &[w, h, frames, alpha, colours] = &about[..] else { return Err("无法读取图片".into()) };
-        let (Ok(w), Ok(h)) = (w.parse::<u64>(), h.parse::<u64>()) else { return Err("无法读取图片".into()) };
-        if kind == "webp" && frames != "1" { return Err("不支持动态图片".into()); }
-        if w * h > MOST { return Err("图片太大".into()); }
+        let &[w, h, frames, alpha, colours] = &about[..] else { return Err(tr("Couldn't read the image", "无法读取图片").into()) };
+        let (Ok(w), Ok(h)) = (w.parse::<u64>(), h.parse::<u64>()) else { return Err(tr("Couldn't read the image", "无法读取图片").into()) };
+        if kind == "webp" && frames != "1" { return Err(tr("Animated images are not supported", "不支持动态图片").into()); }
+        if w * h > MOST { return Err(tr("The image is too large", "图片太大").into()); }
         // No more channels than needed. A TIFF doesn't tell before it's read.
         let clear = alpha != "Undefined" || kind.starts_with("tiff");
         let to = if clear { "PNG32" } else { "PNG24" };
@@ -286,7 +287,7 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
         let (limit, over) = share();
         // PNGs of photos take about 2 bytes a pixel; noise can take more, and then it stops half-way. The last one is there twice for a moment if it has a colour profile.
         let files = w * h * if by == 4 { 4 + 32 + 32 } else { 4 + 32 + 8 + 8 };
-        if space() < files + over { return Err("磁盘空间不足".into()); }
+        if space() < files + over { return Err(tr("Not enough disk space", "磁盘空间不足").into()); }
         let mut args = vec!["-limit".into(), "memory".into(), limit.to_string(), format!("{from}[0]"), "-auto-orient".into()];
         // Its own profile says what the colours are, and it can't go with the RGB they become.
         if colours != "sRGB" {
@@ -296,7 +297,7 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
         // Upright, as PNG has no rotation tag.
         args.extend(["-depth".into(), "8".into(), format!("{to}:in.png")]);
         let (ok, _) = run("magick", &args.iter().map(String::as_str).collect::<Vec<_>>(), &|_| {})?;
-        let Some((w, h)) = png_size(&tmp.join("in.png")).filter(|_| ok) else { return Err(failed("无法读取图片")) };
+        let Some((w, h)) = png_size(&tmp.join("in.png")).filter(|_| ok) else { return Err(failed(tr("Couldn't read the image", "无法读取图片"))) };
         bar(20.0);
         // The backend takes the graphics card down with a side this short, and there's nothing to see in there anyway.
         let tiny = w.min(h) <= 10;
@@ -305,7 +306,7 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
             let (ok, said) = run(backend, &["-i", "in.png", "-o", "big.png", "-n", model, "-s", "4"], &|l| if let Some(n) = l.trim().strip_suffix('%').and_then(|n| n.parse::<f64>().ok()) { bar(20.0 + 9.3 * n.clamp(0.0, 100.0)); })?;
             // It also ends well after drawing nothing at all.
             if !ok || said.contains("failed") || png_size(&tmp.join("big.png")) != Some((w * 4, h * 4)) {
-                return Err(failed(if said.contains("invalid gpu") { "没有可用的显卡" } else if said.contains("vkAllocateMemory failed") { "显存不足" } else { "处理失败" }));
+                return Err(failed(if said.contains("invalid gpu") { tr("No usable GPU", "没有可用的显卡") } else if said.contains("vkAllocateMemory failed") { tr("Not enough video memory", "显存不足") } else { tr("Processing failed", "处理失败") }));
             }
         }
         bar(950.0);
@@ -313,10 +314,10 @@ fn enlarge(files: &[PathBuf], (_, model, by): (&str, &str, u32), backend: &str, 
         if by != 4 || tiny {
             // Minutes may have passed, and other programs taken their part.
             let (limit, over) = share();
-            if !tiny && space() < over { return Err("磁盘空间不足".into()); }
+            if !tiny && space() < over { return Err(tr("Not enough disk space", "磁盘空间不足").into()); }
             let (w, h) = (w * by, h * by);
             let (ok, _) = run("magick", &["-limit", "memory", &limit.to_string(), if tiny { "png:in.png" } else { "png:big.png" }, "-filter", "Lanczos", "-resize", &format!("{w}x{h}!"), "-quality", "45", "-define", "png:exclude-chunks=all", &format!("{to}:small.png")], &|_| {})?;
-            if !ok || png_size(&tmp.join("small.png")) != Some((w, h)) { return Err(failed("处理失败")); }
+            if !ok || png_size(&tmp.join("small.png")) != Some((w, h)) { return Err(failed(tr("Processing failed", "处理失败"))); }
             out = "small.png";
         }
         same_colours(&tmp.join("in.png"), tmp.join(out)).map_err(plain)
@@ -379,22 +380,22 @@ fn parse_probe(s: &str) -> Info {
         let codec = get("codec_name").map(str::to_uppercase);
         if part.contains("[FORMAT]") {
             seconds = get("duration").and_then(|d| d.parse().ok()).unwrap_or(0.0);
-            for (k, t) in [("标题", "title"), ("艺术家", "artist"), ("专辑", "album")] { if let Some(v) = get(&format!("TAG:{t}")).or_else(|| get(&format!("TAG:{}", t.to_uppercase()))) { head.push((k, v.to_owned())); } }
-            if seconds > 0.0 { let t = seconds.round() as u64; head.push(("时长", if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) })); }
-            if let Some(r) = rate(get("bit_rate")) { head.push(("总码率", r)); }
+            for (k, t) in [(tr("Title", "标题"), "title"), (tr("Artist", "艺术家"), "artist"), (tr("Album", "专辑"), "album")] { if let Some(v) = get(&format!("TAG:{t}")).or_else(|| get(&format!("TAG:{}", t.to_uppercase()))) { head.push((k, v.to_owned())); } }
+            if seconds > 0.0 { let t = seconds.round() as u64; head.push((tr("Duration", "时长"), if t >= 3600 { format!("{}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60) } else { format!("{}:{:02}", t / 60, t % 60) })); }
+            if let Some(r) = rate(get("bit_rate")) { head.push((tr("Bit rate", "总码率"), r)); }
         } else { match get("codec_type") {
             Some("video") => {
                 let size = get("width").zip(get("height")).map(|(w, h)| format!("{w}×{h}"));
                 let cover = get("DISPOSITION:attached_pic") == Some("1");
                 let fps = get("avg_frame_rate").and_then(|f| f.split_once('/')).and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).filter(|f| f.is_finite() && *f > 0.0 && !cover).map(|f| format!("{} fps", (f * 100.0).round() / 100.0));
                 let hdr = matches!(get("color_transfer"), Some("smpte2084" | "arib-std-b67")).then(|| "HDR".to_owned());
-                lines.push((if cover { "封面" } else { "视频" }, join(vec![codec, size, fps, rate(get("bit_rate")).filter(|_| !cover), hdr])));
+                lines.push((if cover { tr("Cover", "封面") } else { tr("Video", "视频") }, join(vec![codec, size, fps, rate(get("bit_rate")).filter(|_| !cover), hdr])));
             }
             Some("audio") => {
-                let ch = get("channels").map(|c| match c { "1" => "单声道".into(), "2" => "双声道".into(), "6" => "5.1 声道".into(), "8" => "7.1 声道".into(), c => format!("{c} 声道") });
-                lines.push(("音频", join(vec![codec, get("sample_rate").and_then(|r| r.parse::<f64>().ok()).map(|r| format!("{} kHz", r / 1e3)), ch, rate(get("bit_rate")), lang])));
+                let ch = get("channels").map(|c| match c { "1" => tr("Mono", "单声道").into(), "2" => tr("Stereo", "双声道").into(), "6" => tr("5.1", "5.1 声道").into(), "8" => tr("7.1", "7.1 声道").into(), c => trf!("{c} channels", "{c} 声道") });
+                lines.push((tr("Audio", "音频"), join(vec![codec, get("sample_rate").and_then(|r| r.parse::<f64>().ok()).map(|r| format!("{} kHz", r / 1e3)), ch, rate(get("bit_rate")), lang])));
             }
-            Some("subtitle") => lines.push(("字幕", join(vec![codec, lang, get("TAG:title").map(str::to_owned)]))),
+            Some("subtitle") => lines.push((tr("Subtitles", "字幕"), join(vec![codec, lang, get("TAG:title").map(str::to_owned)]))),
             _ => {}
         } }
     }
@@ -420,7 +421,7 @@ fn foreign(files: &[Entry]) -> bool {
 
 /// Asks for the administrator's password through polkit.
 pub fn take_ownership(files: &[PathBuf]) -> Vec<String> {
-    if let Some(f) = files.iter().find(|f| protected(f)) { return vec![format!("{} 是系统文件夹，不能更改所有者", f.display())]; }
+    if let Some(f) = files.iter().find(|f| protected(f)) { return vec![trf!("{} is a system folder, its owner can't be changed", "{} 是系统文件夹，不能更改所有者", f.display())]; }
     let who = format!("{}:{}", rustix::process::getuid().as_raw(), rustix::process::getgid().as_raw());
     match Command::new("pkexec").args(["/usr/bin/chown", "-hR", &who, "--"]).args(files).stdin(Stdio::null()).output() {
         // 126: the password window was closed.
@@ -451,7 +452,7 @@ pub fn set_mode(f: &Path, mode: u32) -> std::io::Result<()> { fs::set_permission
 pub fn owner(f: &Path) -> String {
     let Ok(m) = f.metadata() else { return String::new() };
     let name = |file: &str, id: u32| fs::read_to_string(file).ok().and_then(|s| s.lines().find(|l| l.split(':').nth(2) == Some(&id.to_string())).and_then(|l| l.split(':').next()).map(str::to_owned)).unwrap_or_else(|| id.to_string());
-    format!("{}，群组 {}", name("/etc/passwd", m.uid()), name("/etc/group", m.gid()))
+    trf!("{}, group {}", "{}，群组 {}", name("/etc/passwd", m.uid()), name("/etc/group", m.gid()))
 }
 
 #[cfg(test)]

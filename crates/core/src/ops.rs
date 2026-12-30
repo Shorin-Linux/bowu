@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 
+use qingqi_core::lang::{Tr, about, tr};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 
@@ -35,7 +36,7 @@ impl std::ops::Deref for Progress { type Target = crate::process::Progress; fn d
 
 impl Progress {
     pub(crate) fn check(&self) -> io::Result<()> {
-        if self.cancel.load(Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, "已取消")) } else { Ok(()) }
+        if self.cancel.load(Relaxed) { Err(io::Error::new(io::ErrorKind::Interrupted, tr("Canceled", "已取消"))) } else { Ok(()) }
     }
 }
 
@@ -76,7 +77,7 @@ fn claim<T>(dir: &Path, name: &str, is_dir: bool, make: impl Fn(&Path) -> io::Re
             Ok(t) => return Ok((to, t)),
         }
     }
-    Err(io::Error::other("重名的文件太多"))
+    Err(io::Error::other(tr("Too many files with the same name", "重名的文件太多")))
 }
 
 /// Whether `claim` will find a name like this one, asked before there's anything to put there. The disk says which are too long.
@@ -124,7 +125,7 @@ pub fn save_new(dir: &Path, name: &str, data: &[u8]) -> io::Result<PathBuf> {
 
 pub fn valid_name(name: &str) -> io::Result<()> {
     if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "名称不能为空，也不能包含 /"));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, tr("The name can't be empty or contain /", "名称不能为空，也不能包含 /")));
     }
     Ok(())
 }
@@ -133,7 +134,7 @@ pub fn rename(from: &Path, name: &str) -> io::Result<PathBuf> {
     valid_name(name)?;
     let to = from.with_file_name(name);
     if to == from { return Ok(to); }
-    rename_new(from, &to).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), format!("“{name}”已存在")) } else { e })?;
+    rename_new(from, &to).map_err(|e| if e.kind() == io::ErrorKind::AlreadyExists { io::Error::new(e.kind(), trf!("“{name}” already exists", "“{name}”已存在")) } else { e })?;
     Ok(to)
 }
 
@@ -313,7 +314,7 @@ fn copy_tree(from: &Path, to: &Path, d: &mut Disk, copied: &mut Vec<Seen>) -> io
     } else if kind.is_file() {
         copy_data(from, to, d)?
     } else {
-        return Err(io::Error::other("不是普通文件，不能复制"));
+        return Err(io::Error::other(tr("Not a regular file, can't be copied", "不是普通文件，不能复制")));
     };
     copied.push(seen);
     Ok(())
@@ -322,7 +323,7 @@ fn copy_tree(from: &Path, to: &Path, d: &mut Disk, copied: &mut Vec<Seen>) -> io
 fn with_path(e: io::Error, p: &Path) -> io::Error {
     let s = e.to_string();
     // "Input/output error" isn't one.
-    if s.starts_with('/') || s.contains("：/") || s.starts_with("写入失败") { e } else { io::Error::new(e.kind(), format!("{}：{s}", p.display())) }
+    if s.starts_with('/') || s.contains(tr(": /", "：/")) || s.starts_with(crate::UNWRITTEN.get()) { e } else { io::Error::new(e.kind(), about(p.display(), s)) }
 }
 
 /// What a transfer brings and what it has made, by path and by what's there: a linked folder gives a file a second path,
@@ -355,15 +356,15 @@ fn holds(p: &Path, id: (u64, u64), d: &Disk) -> io::Result<bool> {
 fn aside(from: &Path, target: &Path, d: &Disk) -> io::Result<Option<TrashItem>> {
     if Ours::id(from) == Ours::id(target) { return Ok(None); }
     if from.canonicalize()?.starts_with(target.canonicalize().unwrap_or_else(|_| target.to_owned())) {
-        return Err(io::Error::other("要替换的文件夹里包含正在操作的文件"));
+        return Err(io::Error::other(tr("The folder to replace contains the files being copied or moved", "要替换的文件夹里包含正在操作的文件")));
     }
-    crate::trash::delete(target, d.progress()).map(Some).map_err(|e| io::Error::other(format!("旧文件无法移到回收站，未替换：{e}")))
+    crate::trash::delete(target, d.progress()).map(Some).map_err(|e| io::Error::other(trf!("The old file couldn't be moved to Trash, nothing was replaced: {e}", "旧文件无法移到回收站，未替换：{e}")))
 }
 
 /// Brings one thing. If it was copied, there's a list of what was, and nothing says yet that it's on the disk.
 fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, d: &mut Disk, ours: impl Fn(&Path) -> bool, old: &mut Option<TrashItem>) -> io::Result<Option<(PathBuf, Option<Vec<Seen>>)>> {
-    let name = from.file_name().ok_or_else(|| io::Error::other("不能操作这个位置"))?;
-    let name = name.to_str().ok_or_else(|| io::Error::other("文件名不是有效的 UTF-8"))?;
+    let name = from.file_name().ok_or_else(|| io::Error::other(tr("This location can't be changed", "不能操作这个位置")))?;
+    let name = name.to_str().ok_or_else(|| io::Error::other(tr("The file name isn't valid UTF-8", "文件名不是有效的 UTF-8")))?;
     let m = from.symlink_metadata()?;
     let same_dir = from.parent() == Some(dir);
     if kind == Kind::Move && same_dir { return Ok(None); }
@@ -371,7 +372,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, d: &mut Disk, ours: i
         let (src, dst) = (from.canonicalize()?, dir.canonicalize()?);
         let id = |m: &fs::Metadata| (m.dev(), m.ino());
         // Another mount may show the folder at a second place, or just something inside it.
-        if dst.starts_with(&src) || dst.ancestors().any(|a| a.metadata().is_ok_and(|a| id(&a) == id(&m))) || crate::disk::twice(&src, &dst) && holds(&src, id(&dst.metadata()?), d)? { return Err(io::Error::other("不能把文件夹放进自身")); }
+        if dst.starts_with(&src) || dst.ancestors().any(|a| a.metadata().is_ok_and(|a| id(&a) == id(&m))) || crate::disk::twice(&src, &dst) && holds(&src, id(&dst.metadata()?), d)? { return Err(io::Error::other(tr("A folder can't be put into itself", "不能把文件夹放进自身"))); }
     }
     let target = dir.join(name);
     if !same_dir && exists(&target) {
@@ -422,12 +423,12 @@ fn remove(copied: &[Seen], d: &mut Disk) -> io::Result<Vec<PathBuf>> {
             Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => if !kept.iter().any(|k| k.starts_with(&c.path)) { kept.insert(&c.path); },
             // Someone else was faster.
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            r => r.map_err(|e| io::Error::new(e.kind(), format!("已复制，但无法删除原文件：{}：{e}", c.path.display())))?,
+            r => r.map_err(|e| io::Error::new(e.kind(), trf!("Copied, but the original couldn't be deleted: {}: {e}", "已复制，但无法删除原文件：{}：{e}", c.path.display())))?,
         }
     }
     Ok(copied.iter().filter(|c| kept.contains(&*c.path)).map(|c| c.path.clone()).collect())
 }
-const KEPT: &str = "移动时有改动，原文件已保留";
+const KEPT: Tr = Tr("It changed while being moved, so the original was kept", "移动时有改动，原文件已保留");
 /// Says how much `remove` has to look at, if that takes long enough to be told.
 fn weigh<'a>(all: impl Iterator<Item = &'a Seen>, d: &Disk) {
     let n = all.filter(|c| c.path.symlink_metadata().is_ok_and(|m| c.is(&m, &d.cut).is_none())).map(|c| c.size).sum::<u64>();
@@ -464,7 +465,7 @@ fn copy_new(from: &Path, dir: &Path, name: &str, m: &fs::Metadata, instead: bool
             Ok(()) => return Ok((to, copied)),
         }
     }
-    Err(io::Error::other("重名的文件太多"))
+    Err(io::Error::other(tr("Too many files with the same name", "重名的文件太多")))
 }
 
 /// Copied, but maybe not on the disk yet.
@@ -487,7 +488,7 @@ fn settle(due: &mut Vec<Due>, disk: &mut Disk, kind: Kind, r: &mut Report, back:
             // As if it had been cancelled while it was copied.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => { give_up(&d.copied, disk); let half = d.half(); back.put(d.old, half, r); continue; }
             Ok(v) if v.is_empty() => r.made.push((d.from, d.to)),
-            Ok(v) => { back.of += 1; back.kept.extend(v.iter().map(|p| format!("{}：{KEPT}", p.display()))); }
+            Ok(v) => { back.of += 1; back.kept.extend(v.iter().map(|p| about(p.display(), KEPT))); }
             Err(e) => { back.of += 1; back.kept.push(with_path(e, &d.from).to_string()); }
         }
         r.replaced.extend(d.old);
@@ -502,7 +503,7 @@ impl Back {
     fn put(&mut self, old: Option<TrashItem>, half: Option<Rc<Made>>, r: &mut Report) {
         let Some(i) = old else { return };
         if let Some(h) = half.filter(|h| h.stands()) && let (Some(d), Some(n)) = (h.path().parent(), h.path().file_name().and_then(|n| n.to_str())) && let Ok((to, ())) = claim(d, n, true, |to| rename_new(h.path(), to)) {
-            self.kept.push(format!("{}：不完整", to.display()));
+            self.kept.push(trf!("{}: incomplete", "{}：不完整", to.display()));
         }
         if crate::trash::restore(&i, &Progress::default()).is_ok() { self.put += 1; } else { self.stuck += 1; r.replaced.push(i); }
     }
@@ -568,11 +569,11 @@ pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &
     let mut said = vec![];
     if let Some(e) = failed && !r.cancelled {
         let s = e.to_string();
-        said.push(if s.starts_with("写入失败") { s } else { format!("写入失败：{s}") });
+        said.push(if s.starts_with(crate::UNWRITTEN.get()) { s } else { crate::unwritten(s) });
         let rest = sources.len() - r.made.len() - skipped;
-        if rest > 0 && sources.len() > 1 { let v = if kind == Kind::Move { "移动" } else { "复制" }; said.push(format!("已{v} {} 项，{rest} 项未{v}", r.made.len())); }
+        if rest > 0 && sources.len() > 1 { let n = r.made.len(); said.push(if kind == Kind::Move { trf!("{n} moved, {rest} not moved", "已移动 {n} 项，{rest} 项未移动") } else { trf!("{n} copied, {rest} not copied", "已复制 {n} 项，{rest} 项未复制") }); }
     }
-    match back.left(&d) { 0 => {} n => said.push(format!("{n} 个旧文件可能还在回收站里")) }
+    match back.left(&d) { 0 => {} n => said.push(count!(n, "{n} old file may still be in Trash", "{n} old files may still be in Trash", "{n} 个旧文件可能还在回收站里")) }
     // Nor does what may have to be looked after get lost among many others.
     said.append(&mut back.kept);
     r.errors.splice(0..0, said);
@@ -581,7 +582,7 @@ pub fn transfer(kind: Kind, sources: &[PathBuf], dir: &Path, how: Conflict, p: &
 
 pub fn to_trash(paths: &[PathBuf], p: &Progress) -> (Vec<TrashItem>, Vec<String>) {
     let (mut gone, mut errors) = (vec![], vec![]);
-    for f in paths { if p.cancel.load(Relaxed) { break; } match crate::trash::delete(f, p) { Ok(i) => gone.push(i), Err(_) if p.cancel.load(Relaxed) => break, Err(e) => errors.push(format!("{}：{e}", f.display())) } }
+    for f in paths { if p.cancel.load(Relaxed) { break; } match crate::trash::delete(f, p) { Ok(i) => gone.push(i), Err(_) if p.cancel.load(Relaxed) => break, Err(e) => errors.push(about(f.display(), e)) } }
     (gone, errors)
 }
 
@@ -589,7 +590,7 @@ pub fn to_trash(paths: &[PathBuf], p: &Progress) -> (Vec<TrashItem>, Vec<String>
 pub fn delete(paths: &[PathBuf], p: &Progress) -> Vec<String> {
     paths.iter().take_while(|_| !p.cancel.load(Relaxed)).filter_map(|p| {
         let r = p.symlink_metadata().and_then(|m| if m.is_dir() { fs::remove_dir_all(p) } else { fs::remove_file(p) });
-        r.err().map(|e| format!("{}：{e}", p.display()))
+        r.err().map(|e| about(p.display(), e))
     }).collect()
 }
 
@@ -598,7 +599,7 @@ pub use crate::trash::TrashItem;
 pub fn trash_list() -> Result<Vec<TrashItem>, String> { Ok(crate::trash::list()) }
 pub fn trash_file(i: &TrashItem) -> Option<PathBuf> { i.file() }
 fn each(v: Vec<TrashItem>, p: &Progress, f: impl Fn(&TrashItem) -> io::Result<()>) -> Vec<String> {
-    v.iter().take_while(|_| !p.cancel.load(Relaxed)).filter_map(|i| f(i).err().map(|e| format!("{}：{e}", i.name.to_string_lossy()))).collect()
+    v.iter().take_while(|_| !p.cancel.load(Relaxed)).filter_map(|i| f(i).err().map(|e| about(i.name.to_string_lossy(), e))).collect()
 }
 pub fn restore(items: Vec<TrashItem>, p: &Progress) -> Vec<String> { each(items, p, |i| crate::trash::restore(i, p)) }
 pub fn purge(items: Vec<TrashItem>, p: &Progress) -> Vec<String> { each(items, p, crate::trash::purge) }
@@ -613,7 +614,7 @@ pub(crate) fn move_new(from: &Path, to: &Path, p: &Progress) -> io::Result<()> {
     let r = remove(&copied, &mut d);
     p.to_look.store(0, Relaxed);
     match r {
-        Ok(v) => match &v[..] { [] => Ok(()), [k] => Err(io::Error::other(format!("{}：{KEPT}", k.display()))), [k, ..] => Err(io::Error::other(format!("{} 等 {} 项：{KEPT}", k.display(), v.len()))) },
+        Ok(v) => match &v[..] { [] => Ok(()), [k] => Err(io::Error::other(about(k.display(), KEPT))), [k, ..] => Err(io::Error::other({ let (k, n, more) = (k.display(), v.len(), v.len() - 1); trf!("{k} and {more} more: {KEPT}", "{k} 等 {n} 项：{KEPT}") })) },
         Err(e) => { if e.kind() == io::ErrorKind::Interrupted { give_up(&copied, &mut d); } Err(e) }
     }
 }
@@ -626,6 +627,12 @@ mod tests {
     fn r(p: PathBuf) -> String { fs::read_to_string(p).unwrap() }
     fn go(k: Kind, s: &[PathBuf], d: &Path, c: Conflict) -> Report { transfer(k, s, d, c, &Progress::default()) }
 
+    #[test]
+    fn errors_name_their_file_once_in_english() {
+        if !qingqi_core::lang::in_english("ops::tests::errors_name_their_file_once_in_english") { return; }
+        let of = |s: &str| with_path(io::Error::other(s), Path::new("/d/x")).to_string();
+        assert_eq!(["No space", "/a: No space", "“b”: /c", "Couldn't write: No space", "Couldn't write to “b”"].map(of), ["/d/x: No space", "/a: No space", "“b”: /c", "Couldn't write: No space", "/d/x: Couldn't write to “b”"]);
+    }
     #[test]
     fn numbers_go_before_the_ending() {
         assert_eq!(numbered("a.txt", 1, false), "a (1).txt");

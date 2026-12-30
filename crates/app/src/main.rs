@@ -1,3 +1,6 @@
+#[macro_use]
+extern crate qingqi;
+
 mod choose;
 mod cli;
 mod columns;
@@ -20,6 +23,8 @@ mod state;
 mod view;
 
 use qingqi::fade;
+
+qingqi::tests_in_chinese!();
 
 fn main() {
     qingqi::set_name("bowu");

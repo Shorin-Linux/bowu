@@ -4,6 +4,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use qingqi_core::lang::Tr;
 use crate::list::Entry;
 
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -21,7 +22,7 @@ pub struct Action {
     pub types: [bool; 6],
 }
 
-pub const TYPES: [(&str, &str); 6] = [("directories", "文件夹"), ("audio-files", "音频"), ("image-files", "图片"), ("text-files", "文本"), ("video-files", "视频"), ("other-files", "其他文件")];
+pub const TYPES: [(&str, Tr); 6] = [("directories", Tr("Folders", "文件夹")), ("audio-files", Tr("Audio", "音频")), ("image-files", Tr("Images", "图片")), ("text-files", Tr("Text", "文本")), ("video-files", Tr("Video", "视频")), ("other-files", Tr("Other files", "其他文件"))];
 
 fn file() -> PathBuf { crate::config_dir().join("bowu/actions.xml") }
 

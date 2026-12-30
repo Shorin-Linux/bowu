@@ -11,6 +11,7 @@ use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex, TryLockError};
 use std::time::{Duration, Instant, SystemTime};
 
+use qingqi::lang::tr;
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::mime::{describe, is_a};
 use bowu_core::office::{End, kind as office_kind};
@@ -117,7 +118,7 @@ struct Ask { entry: Entry, room: [u32; 2], order: (SortBy, bool, bool), eyes: Ey
 
 fn why(e: std::io::Error) -> &'static str {
     use std::io::ErrorKind::*;
-    match e.kind() { PermissionDenied => "没有权限读取", NotFound => "文件不存在", _ => "读取失败" }
+    match e.kind() { PermissionDenied => tr("No permission to read", "没有权限读取"), NotFound => tr("File not found", "文件不存在"), _ => tr("Couldn't read", "读取失败") }
 }
 
 /// A program is started for each, and some take seconds. So no more than two at once.
@@ -145,15 +146,15 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
         let (by, down, hidden) = q.order;
         return match peek::folder(&e.path, by, down, hidden, MOST, stop) { Ok(f) => one(Loaded::Folder(f?)), Err(x) => one(Loaded::Shut(x.to_string())) };
     }
-    match kind(&e) { FILE => {} LINK => return one(Loaded::Note("链接目标不存在")), _ => return one(Loaded::Plain) }
+    match kind(&e) { FILE => {} LINK => return one(Loaded::Note(tr("The link target doesn't exist", "链接目标不存在"))), _ => return one(Loaded::Plain) }
     // Closed again at once: the picture may take a while, and is read by someone else.
     if let Err(x) = peek::open(&e.path) { return one(Loaded::Note(why(x))); }
     let image = e.mime.starts_with("image/");
     if e.size > 0 {
         if let Some((id, s)) = &q.had && Stamp::of(&e.path).as_ref() == Some(s) { return one(Loaded::Kept(*id)); }
-        if !far && let Some(k) = office_kind(e.mime) { match office::look(&e, k, stop)? { Ok(t) => return one(Loaded::Text(t)), Err(End::Locked) => return one(Loaded::Note("已加密")), Err(End::Missing) => {} Err(_) => return one(Loaded::Note("无法读取")) } }
+        if !far && let Some(k) = office_kind(e.mime) { match office::look(&e, k, stop)? { Ok(t) => return one(Loaded::Text(t)), Err(End::Locked) => return one(Loaded::Note(tr("Encrypted", "已加密"))), Err(End::Missing) => {} Err(_) => return one(Loaded::Note(tr("Couldn't read", "无法读取"))) } }
         if !far && (archive::is_archive(e.mime) || archive::is_package(e.mime)) {
-            match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => return one(Loaded::Folder(f)), Seen::Locked => return one(Loaded::Note("已加密")), Seen::Failed => return one(Loaded::Note("无法读取")), Seen::Missing => {} }
+            match inside::list(&e, (q.order.0, q.order.1), stop)? { Seen::List(f) => return one(Loaded::Folder(f)), Seen::Locked => return one(Loaded::Note(tr("Encrypted", "已加密"))), Seen::Failed => return one(Loaded::Note(tr("Couldn't read", "无法读取"))), Seen::Missing => {} }
         }
         // What would play has to be read from end to end. Not all that's called ".ts" is a film, nor is a playlist.
         if q.live && !far && let Some(s) = live::sort(e.mime) && (s == Sort::Pages || !peek::open(&e.path).and_then(|f| peek::text(f, false)).is_ok_and(|t| t.is_some())) { return one(Loaded::Live(s)); }
@@ -170,7 +171,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
 }
 
 /// What's said of one without anything in it.
-pub fn nothing(f: &Folder) -> &'static str { if f.pack.is_some() { "压缩包是空的" } else { crate::view::EMPTY } }
+pub fn nothing(f: &Folder) -> &'static str { if f.pack.is_some() { tr("The archive is empty", "压缩包是空的") } else { crate::view::EMPTY.get() } }
 
 const FILE: u32 = 0o100000;
 const LINK: u32 = 0o120000;
@@ -349,9 +350,9 @@ fn wrap(s: &str, room: f32, one: f32, two: f32, flat: bool) -> Vec<(u32, u32)> {
 }
 
 /// The line after what's listed of a folder.
-pub fn rest(f: &Folder) -> Option<String> { if f.pack.as_ref().is_some_and(|p| p.cut) { Some("…".into()) } else { (f.more > 0).then(|| format!("还有 {} 项", f.more)) } }
+pub fn rest(f: &Folder) -> Option<String> { if f.pack.as_ref().is_some_and(|p| p.cut) { Some("…".into()) } else { (f.more > 0).then(|| trf!("{} more", "还有 {} 项", f.more)) } }
 /// How many files are in an archive, and how large they are, if all of it was read.
-pub fn sums(p: &Pack) -> Option<String> { (!p.cut).then(|| format!("{} 个文件{}", p.files, p.size.map_or(String::new(), |s| format!("：{}", human_size(s))))) }
+pub fn sums(p: &Pack) -> Option<String> { (!p.cut).then(|| match p.size.map(human_size) { Some(s) => count!(p.files, "{} file, {s}", "{} files, {s}", "{} 个文件：{s}", p.files), None => count!(p.files, "{} file", "{} files", "{} 个文件", p.files) }) }
 /// How large something in a list is, if it says so.
 pub fn size_of(e: &Entry) -> String { if e.is_dir || e.size == UNSIZED { String::new() } else { human_size(e.size) } }
 
@@ -373,15 +374,15 @@ fn fact_line(l: &Look) -> f32 { (l.small * 1.6).round() }
 
 fn facts(s: &Shown) -> Vec<(&'static str, String)> {
     let e = &s.entry;
-    let mut v = vec![("类型", match kind(e) { 0o010000 => "管道", 0o140000 => "套接字", 0o020000 | 0o060000 => "设备", _ => describe(e.mime) }.to_owned())];
+    let mut v = vec![(tr("Type", "类型"), match kind(e) { 0o010000 => tr("Pipe", "管道"), 0o140000 => tr("Socket", "套接字"), 0o020000 | 0o060000 => tr("Device", "设备"), _ => describe(e.mime) }.to_owned())];
     match &s.content {
-        Content::Folder(Folder { pack: Some(p), .. }) => { v.push(("大小", human_size(e.size))); v.extend(sums(p).map(|t| ("内容", t))); }
-        Content::Folder(f) => v.push(("内容", format!("{} 项", f.entries.len() + f.more))),
+        Content::Folder(Folder { pack: Some(p), .. }) => { v.push((tr("Size", "大小"), human_size(e.size))); v.extend(sums(p).map(|t| (tr("Contents", "内容"), t))); }
+        Content::Folder(f) => v.push((tr("Contents", "内容"), { let n = f.entries.len() + f.more; count!(n, "{n} item", "{n} items", "{n} 项") })),
         _ if e.is_dir || e.modified.is_none() => {}
-        _ => v.push(("大小", human_size(e.size))),
+        _ => v.push((tr("Size", "大小"), human_size(e.size))),
     }
-    if let Content::Picture(_, (w, h), _) = s.content && w > 0 { v.push(("尺寸", format!("{w} × {h}"))); }
-    if e.modified.is_some() { v.push(("修改", when(e))); }
+    if let Content::Picture(_, (w, h), _) = s.content && w > 0 { v.push((tr("Dimensions", "尺寸"), format!("{w} × {h}"))); }
+    if e.modified.is_some() { v.push((tr("Modified", "修改"), when(e))); }
     v
 }
 
@@ -417,7 +418,7 @@ fn fit(s: &App, p: &Pixels, w: f32) -> f32 { s.scale.get().max((p.w as f32 / (w 
 
 /// The preview `App::look_at` was asked for, in the same space. It has no ground of its own.
 pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
-    let all = col().key("preview").label("预览").size(w, h);
+    let all = col().key("preview").label(tr("Preview", "预览")).size(w, h);
     let Some(v) = &s.preview.shown else { return all };
     let e = &v.entry;
     let high = (h - v.foot).max(0.0);
@@ -435,10 +436,10 @@ pub fn draw(s: &App, l: &Look, [w, h]: [f32; 2]) -> El {
     let body = match &v.content {
         Content::Wait | Content::Plain | Content::Live(_) => plain(""),
         Content::Note(t) => plain(t),
-        Content::Text { text, .. } if text.text.is_empty() => plain("空文件"),
+        Content::Text { text, .. } if text.text.is_empty() => plain(tr("Empty file", "空文件")),
         Content::Text { text: t, rows: r, line, .. } => rows(key, at, high, r.len() + t.more as usize, *line, EDGE, |i| match r.get(i) {
             Some(&at) => written(l, t, at, *line),
-            None => quiet(i, *line, "仅显示开头".into()),
+            None => quiet(i, *line, tr("Only the beginning is shown", "仅显示开头").into()),
         }),
         Content::Shut(e) => words(&shut(e)),
         Content::Folder(f) if f.entries.is_empty() => words(nothing(f)),

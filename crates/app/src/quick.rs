@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant, SystemTime};
 
+use qingqi::lang::tr;
 use bowu_core::list::Entry;
 use bowu_core::mime::describe;
 use qingqi::human_size;
@@ -297,11 +298,11 @@ impl App {
         let id = self.ui.next_id();
         let Some(q) = self.large.as_mut().filter(|q| q.serial == serial) else { return };
         let poor = match (&m, &q.live) {
-            (Said::Lacks, Some(Live::Film(_))) => Some("需要安装 mpv"),
-            (Said::Lacks, _) => Some("需要安装 poppler-glib"),
-            (Said::Failed, Some(Live::Film(_))) => Some("无法打开"),
-            (Said::Failed, _) => Some("无法打开"),
-            (Said::Locked, _) => Some("已加密"),
+            (Said::Lacks, Some(Live::Film(_))) => Some(tr("mpv is not installed", "需要安装 mpv")),
+            (Said::Lacks, _) => Some(tr("poppler-glib is not installed", "需要安装 poppler-glib")),
+            (Said::Failed, Some(Live::Film(_))) => Some(tr("Couldn't open", "无法打开")),
+            (Said::Failed, _) => Some(tr("Couldn't open", "无法打开")),
+            (Said::Locked, _) => Some(tr("Encrypted", "已加密")),
             _ => None,
         };
         if poor.is_some() {
@@ -379,7 +380,7 @@ impl App {
         });
         let q = self.large.as_mut().unwrap();
         (q.live, q.of, q.serial, q.frame) = (live, want.map(|w| w.0), serial, None);
-        if failed { self.over.settle_for(Some("无法打开")); }
+        if failed { self.over.settle_for(Some(tr("Couldn't open", "无法打开"))); }
     }
     /// Has a film come in the size it's shown in.
     fn size_film(&mut self, room: [f32; 2], k: f32) {
@@ -394,7 +395,7 @@ impl App {
         let size: [f32; 2];
         let (mut total, mut dims) = (0.0, None);
         let mut key = String::new();
-        let show = if q.gone { size = [240.0, 210.0]; Show::Icon("已删除".into()) } else if ready {
+        let show = if q.gone { size = [240.0, 210.0]; Show::Icon(tr("Deleted", "已删除").into()) } else if ready {
             let s = self.over.shown.as_ref().unwrap();
             key = format!("over-{}", s.turn);
             let at = self.ui.scrolls.get(&key).copied().unwrap_or(0.0);
@@ -410,10 +411,10 @@ impl App {
                     if let Some(Live::Moves(m)) = live { m.next([p.w, p.h]); }
                     Show::Picture(pic)
                 }
-                (Content::Text { text, .. }, _) if text.text.is_empty() => { size = [240.0, 210.0]; Show::Icon("空文件".into()) }
+                (Content::Text { text, .. }, _) if text.text.is_empty() => { size = [240.0, 210.0]; Show::Icon(tr("Empty file", "空文件").into()) }
                 (Content::Text { text, rows, line, .. }, _) => { total = (rows.len() + text.more as usize) as f32 * line + EDGE * 2.0; size = [wide, total.min(room[1])]; Show::Text }
                 (Content::Folder(f), _) if f.entries.is_empty() => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(nothing(f).into()) }
-                (Content::Folder(f), _) => { dims = match &f.pack { Some(p) => sums(p), None => Some(format!("{} 项", f.entries.len() + f.more)) }; total = (f.entries.len() + rest(f).is_some() as usize) as f32 * ROW + EDGE * 2.0; size = [LIST.min(room[0]), total.min(room[1])]; Show::Folder }
+                (Content::Folder(f), _) => { dims = match &f.pack { Some(p) => sums(p), None => Some({ let n = f.entries.len() + f.more; count!(n, "{n} item", "{n} items", "{n} 项") }) }; total = (f.entries.len() + rest(f).is_some() as usize) as f32 * ROW + EDGE * 2.0; size = [LIST.min(room[0]), total.min(room[1])]; Show::Folder }
                 (Content::Shut(e), _) => { size = [LIST.min(room[0]), 200f32.min(room[1])]; Show::Words(shut(e)) }
                 (Content::Live(_), Some(Live::Pages(d))) => {
                     let widest = (0..d.count.min(d.sizes.len())).map(|i| d.size(i)[0]).fold(1.0, f32::max);
@@ -431,7 +432,7 @@ impl App {
                     d.want(v.iter().map(|(i, _, s)| (*i, s.map(|v| (v * k).round().max(1.0) as u32))).collect());
                     // The one in the middle, or at the end the last.
                     let on = if at + size[1] >= total - 1.0 { d.count } else { tops[..d.count].partition_point(|y| *y <= at + size[1] / 2.0).max(1) };
-                    dims = Some(format!("{on} / {}{} 页", d.count, if d.count == PAGES { "+" } else { "" }));
+                    dims = Some(trf!("Page {on} of {}{}", "{on} / {}{} 页", d.count, if d.count == PAGES { "+" } else { "" }));
                    
                     Show::Pages(v.into_iter().map(|(i, y, s)| (y, s, d.page(i))).collect())
                 }
@@ -467,7 +468,7 @@ impl App {
         let size = [size[0].min(room[0]), size[1].min(room[1])];
         let panel = size[0].max(NARROW.min(room[0]));
         let e = &q.entry;
-        let special = match kind(e) { 0o010000 => Some("管道"), 0o140000 => Some("套接字"), 0o020000 | 0o060000 => Some("设备"), _ => None };
+        let special = match kind(e) { 0o010000 => Some(tr("Pipe", "管道")), 0o140000 => Some(tr("Socket", "套接字")), 0o020000 | 0o060000 => Some(tr("Device", "设备")), _ => None };
         let sort = special.map(str::to_owned).or_else(|| matches!(show, Show::Icon(_)).then(|| describe(e.mime).to_owned()));
         let bytes = if e.is_dir || e.modified.is_none() || special.is_some() { None } else { Some(human_size(e.size)) };
         let count = q.among.as_ref().map(|v| format!("{}/{}", q.at + 1, v.len()));
@@ -502,7 +503,7 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
         (Show::Words(t), _) => ground(col()).h(h).center().px(20.0).child(text(t.clone(), l.size, l.dim).text_center().cut(Cut::Wrap(5))),
         (Show::Text, Some(Content::Text { text: t, rows: r, line, .. })) => ground(rows(f.key.clone(), at, h, r.len() + t.more as usize, *line, EDGE, |i| match r.get(i) {
             Some(&at) => written(l, t, at, *line),
-            None => quiet(*line, "已截断".into()),
+            None => quiet(*line, tr("Truncated", "已截断").into()),
         })),
         (Show::Folder, Some(Content::Folder(d))) => ground(rows(f.key.clone(), at, h, d.entries.len() + rest(d).is_some() as usize, ROW, EDGE, |i| match d.entries.get(i) {
             Some(e) => row().h(ROW).w_full().px(EDGE).gap(9.0).center_y().child(row_picture(s, e, if d.pack.is_some() { Turn::Never } else { Turn::Later })).child(l.t(e.name.clone()).grow(1.0).cut(crate::preview::shorten(&e.name))).child(l.s(size_of(e))),
@@ -513,14 +514,14 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
             let mut y = 0.0;
             for (top, [pw, ph], p) in v {
                 let paper = row().size(*pw, *ph).fill([255; 4]).center();
-                c = c.child(el().h(top - y)).child(row().w_full().center_x().child(match p { Some(Some(p)) => paper.child(pic(p, *pw, *ph)), Some(None) => paper.child(text("无法显示", l.size, [0, 0, 0, 140])), None => paper }));
+                c = c.child(el().h(top - y)).child(row().w_full().center_x().child(match p { Some(Some(p)) => paper.child(pic(p, *pw, *ph)), Some(None) => paper.child(text(tr("Couldn't display", "无法显示"), l.size, [0, 0, 0, 140])), None => paper }));
                 y = top + ph;
             }
             c.child(el().h((f.total - y).max(0.0)))
         }
         (Show::Film(p, t), _) => {
             let high = h - BAR;
-            let film = if t.music { col().size(w, high).center().child(icon(128.0)) } else { let c = col().key("look-film").label("画面").size(w, high).center().on_press(Act::Pause); match p { Some(p) => c.child(pic(p, w, high)), None => c } };
+            let film = if t.music { col().size(w, high).center().child(icon(128.0)) } else { let c = col().key("look-film").label(tr("Picture", "画面")).size(w, high).center().on_press(Act::Pause); match p { Some(p) => c.child(pic(p, w, high)), None => c } };
             let at = if t.long > 0.0 { (t.at / t.long).clamp(0.0, 1.0) as f32 } else { 0.0 };
             let wide = f.wide;
             let button = |key: &str, icon: &str, label: &str, act: Act| row().key(key).label(label).size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(act).child(glyph(s, icon, 16.0, l.text));
@@ -528,10 +529,10 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
             // As wide as it'll ever be, so nothing moves while it counts.
             let room = 16.0 + l.small * 0.62 * if t.long > 0.0 { clock(t.long).len() * 2 + 3 } else { 6 } as f32;
             let line = wide - 28.0 - 10.0 * 2.0 - room - if t.sound { 38.0 } else { 0.0 };
-            let bar = row().key("look-seek").label("进度").size(line, 28.0).center_y().on_press(Act::Seek)
+            let bar = row().key("look-seek").label(tr("Position", "进度")).size(line, 28.0).center_y().on_press(Act::Seek)
                 .child(el().size(line, 5.0).radius(2.5).fill(l.field).child(el().size(((line - KNOB) * at + KNOB / 2.0).max(5.0), 5.0).radius(2.5).fill(l.accent)))
                 .child(el().key("look-knob").size(KNOB, KNOB).radius(KNOB / 2.0).fill(l.accent).pin(Some(((line - KNOB) * at).max(0.0)), Some(7.5), None, None));
-            let bar = row().w(wide).h(BAR).pt(8.0).gap(10.0).center_y().child(button("look-pause", if t.paused { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, if t.paused { "播放" } else { "暂停" }, Act::Pause)).child(bar)
+            let bar = row().w(wide).h(BAR).pt(8.0).gap(10.0).center_y().child(button("look-pause", if t.paused { "media-playback-start-symbolic" } else { "media-playback-pause-symbolic" }, if t.paused { tr("Play", "播放") } else { tr("Pause", "暂停") }, Act::Pause)).child(bar)
                 .child(l.s(times).w(room - 10.0).text_center());
             // Themes may have fewer of these.
             const ICONS: [&str; 4] = ["audio-volume-low-symbolic", "audio-volume-medium-symbolic", "audio-volume-high-symbolic", "audio-volume-muted-symbolic"];
@@ -542,13 +543,13 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
                 let long = LOUD[1].min(high + PAD - 4.0).max(EDGES * 2.0 + KNOB);
                 let (line, v) = (long - EDGES * 2.0, s.loud() as f32 / 100.0);
                 let down = (line - KNOB) * (1.0 - v);
-                el().key("look-volume").label("音量").size(LOUD[0], long).radius(12.0).fill(l.menu).border(l.border).shadow(16.0).on_press(Act::Volume)
+                el().key("look-volume").label(tr("Volume", "音量")).size(LOUD[0], long).radius(12.0).fill(l.menu).border(l.border).shadow(16.0).on_press(Act::Volume)
                     .child(el().size(5.0, line).radius(2.5).fill(l.field).pin(Some((LOUD[0] - 5.0) / 2.0), Some(EDGES), None, None))
                     .child(el().size(5.0, line - down - KNOB / 2.0).radius(2.5).fill(l.accent).pin(Some((LOUD[0] - 5.0) / 2.0), Some(EDGES + down + KNOB / 2.0), None, None))
                     .child(el().key("look-level").size(KNOB, KNOB).radius(KNOB / 2.0).fill(l.accent).pin(Some((LOUD[0] - KNOB) / 2.0), Some(EDGES + down), None, None))
                     .pin(Some((28.0 - LOUD[0]) / 2.0), None, None, Some(28.0 + ABOVE))
             };
-            let speaker = || row().key("look-sound").label(if s.prefs.sound { "静音" } else { "打开声音" }).size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Sound).child(picture(level(s.loud()), 16.0, l.text));
+            let speaker = || row().key("look-sound").label(if s.prefs.sound { tr("Mute", "静音") } else { tr("Unmute", "打开声音") }).size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Sound).child(picture(level(s.loud()), 16.0, l.text));
             let fade = &s.ui.fades.loud;
             let speaker = || el().size(28.0, 28.0).child(speaker()).children(fade.old()).children(s.ui.loud.then(|| slider().shown(fade.shown())));
             col().center_x().child(film).child(if t.sound { bar.child(speaker()) } else { bar })
@@ -558,7 +559,7 @@ pub fn draw(s: &App, l: &Look) -> Option<El> {
     let strip = (f.total > f.h).then(|| scroll_bar(l, Strip::Over.key(), Act::Bar(Strip::Over), handle(at, h, f.total), s.ui.bar_of(Strip::Over).shown()));
     let wide = f.wide;
     let foot = row().w_full().h(FOOT).gap(14.0).center_y().child(l.t(f.name.clone()).bold().grow(1.0).cut(Cut::Middle)).child(l.s(f.facts.clone()));
-    Some(col().key("look").label("预览").w(wide + PAD * 2.0).px(PAD).pt(PAD).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Look)
+    Some(col().key("look").label(tr("Preview", "预览")).w(wide + PAD * 2.0).px(PAD).pt(PAD).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Look)
         .child(row().w_full().center_x().child(el().size(w.max(if matches!(f.show, Show::Film(..)) { wide } else { 0.0 }), h).center_x().child(body).children(strip))).child(foot))
 }
 
