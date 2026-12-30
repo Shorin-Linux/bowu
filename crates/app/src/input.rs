@@ -78,7 +78,7 @@ pub struct Ui {
     pub scrolls: HashMap<String, f32>,
     pub grid: Grid, /** What the grid was worked out for. */ pub grid_of: (u64, u64, [u32; 3], usize, View),
     /// The arrangement the rows on screen are from.
-    drawn: u64,
+    /** Which field had the keys in the last frame. */ keys_in: Option<Field>, drawn: u64,
     /// The folders beside the files in the last frame.
     beside: [Option<PathBuf>; 2],
     pub area: [f32; 4],
@@ -101,7 +101,7 @@ pub struct Ui {
 }
 /// How long the search takes to come and to go.
 const FIND: f32 = 0.18;
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -656,6 +656,15 @@ impl App {
 }
 
 /// Remembers how far things are scrolled.
+/// How far a dialog has to be scrolled to have the field `key` in sight. None if it's there.
+fn reach(e: &El<Act>, key: &str) -> Option<f32> {
+    fn find<'a>(e: &'a El<Act>, key: &str) -> Option<&'a El<Act>> { if e.key == key { Some(e) } else { e.kids.iter().find_map(|c| find(c, key)) } }
+    let body = find(e, view::BODY)?;
+    let (at, r, f) = (body.scroll?, body.rect, find(body, key)?.rect);
+    // With the box around it.
+    let to = at + if f[1] - 12.0 < r[1] { f[1] - 12.0 - r[1] } else { (f[1] + f[3] + 12.0 - r[1] - r[3]).max(0.0) };
+    (to != at).then_some(to)
+}
 fn keep(e: &El<Act>, out: &mut HashMap<String, f32>) { if let Some(s) = e.scroll { out.insert(e.key.clone(), s); } for c in &e.kids { keep(c, out); } }
 
 impl Program for App {
@@ -739,6 +748,9 @@ impl Program for App {
         // Asking about devices runs other programs, which would only slow the first frame down.
         if self.frame == 1 { self.setup(); }
         tree.layout(p, k, [0.0, 0.0, pw, ph]);
+        // The keys may have gone to a field of a dialog that's out of sight.
+        let field = self.focused().filter(|f| matches!(f, Field::Dialog(_)));
+        if std::mem::replace(&mut self.ui.keys_in, field) != field && let Some(f) = field && let Some(to) = reach(&tree, &format!("{f:?}")) { self.ui.scrolls.insert(view::BODY.into(), to); tree = view::view(self, p, pw, ph); tree.layout(p, k, [0.0, 0.0, pw, ph]); }
         self.ui.scrolls.retain(|k, _| ["menu", "sub"].contains(&&**k) && self.menu.is_some());
         keep(&tree, &mut self.ui.scrolls);
         // Things may have moved under a pointer that didn't.

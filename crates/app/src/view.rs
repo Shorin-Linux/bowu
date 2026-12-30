@@ -100,7 +100,7 @@ pub fn view(s: &mut App, p: &mut Painter, w: f32, h: f32) -> El {
     let veil = if s.dialog.is_some() { f.veil.shown().max(f.veil.left()) } else { f.veil.left() };
     if veil > 0.0 { root = root.child(whole().key("veil").fill([0, 0, 0, (89.0 * veil) as u8])); }
     if let Some(e) = f.dialog.old() { root = root.child(whole().center().child(e)); }
-    if let Some(d) = &s.dialog { root = root.child(whole().key("scrim").center().on_press(Act::Cancel).child(dialog(s, &l, d, w).shown(f.dialog.shown()))); }
+    if let Some(d) = &s.dialog { root = root.child(whole().key("scrim").center().on_press(Act::Cancel).child(dialog(s, &l, p, d, w, h).shown(f.dialog.shown()))); }
     root
 }
 
@@ -699,7 +699,9 @@ fn check(s: &App, l: &Look, key: String, label: &str, on: bool, act: Act) -> El 
     row().key(key).label(label).gap(10.0).center_y().on_press(act).child(if on { mark.child(glyph(s, "object-select-symbolic", 14.0, l.accent_text)) } else { mark }).child(l.t(label))
 }
 
-fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
+/// What's between a dialog's title and its buttons.
+pub const BODY: &str = "dialog-body";
+fn dialog(s: &App, l: &Look, p: &mut Painter, d: &Dialog, room: f32, high: f32) -> El {
     let push = |key: &str, label: &str, main: bool, act: Act| row().key(key).label(label).h(36.0).px(18.0).center().radius(10.0).fill(if main { l.accent } else { l.field }).hover(if main { a(l.view, 0.15) } else { a(l.text, 0.07) }).on_press(act).child(text(label, l.size, if main { l.accent_text } else { l.text }));
     let para = |t: String| text(t, l.size, a(l.text, 0.8)).cut(Cut::Wrap(20));
     let field = |e: &TextEdit, i: usize, hint: &str| row().w_full().h(38.0).px(12.0).center_y().radius(10.0).fill(l.field).child(input(l, e, Field::Dialog(i), hint));
@@ -769,7 +771,7 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         }
         Dialog::Actions => {
             let n = s.custom.len();
-            let body = if n == 0 { col().w_full().h(140.0).center().radius(10.0).fill(a(l.text, 0.04)).child(l.s(tr("No custom actions", "无自定义动作"))) } else { list("actions", 360.0).gap(2.0).children(s.custom.iter().enumerate().map(|(i, x)| {
+            let body = if n == 0 { col().w_full().h(140.0).center().radius(10.0).fill(a(l.text, 0.04)).child(l.s(tr("No custom actions", "无自定义动作"))) } else { list("actions", (high - 146.0).clamp(96.0, 360.0)).gap(2.0).children(s.custom.iter().enumerate().map(|(i, x)| {
                 row().key(format!("action-{i}")).label(x.name.clone()).w_full().h(46.0).pl(10.0).pr(4.0).gap(4.0).center_y().radius(8.0).hover(l.hover).on_press(Act::Action(Some(i)))
                     .child(col().grow(1.0).child(l.t(x.name.clone()).w_full().cut(Cut::End)).child(l.s(x.command.clone()).w_full().cut(Cut::End)))
                     .child(button(s, l, format!("up-{i}"), "go-up-symbolic", tr("Move up", "上移"), i > 0, Act::MoveAction(i, i.saturating_sub(1))))
@@ -810,13 +812,14 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
             // Half a row at the end shows there's more.
             let found: Vec<_> = s.apps.iter().enumerate().filter(|(_, a)| a.name.to_lowercase().contains(&q) || a.id.to_lowercase().contains(&q)).collect();
             // Finding icons and measuring names takes a while for all of them, so only rows in sight get theirs.
-            let top = s.ui.scrolls.get("apps").copied().unwrap_or(0.0).clamp(0.0, (found.len() as f32 * 38.0 - 323.0).max(0.0));
+            let tall = (high - 198.0).clamp(95.0, 323.0);
+            let top = s.ui.scrolls.get("apps").copied().unwrap_or(0.0).clamp(0.0, (found.len() as f32 * 38.0 - tall).max(0.0));
             let rows: Vec<El> = found.into_iter().enumerate().map(|(n, (i, x))| {
                 let e = row().key(format!("app-{i}")).label(x.name.clone()).h(38.0).w_full().px(10.0).gap(10.0).center_y().radius(8.0).hover(l.hover).on_press(Act::App(i));
                 let y = n as f32 * 38.0 - top;
-                if y > -38.0 && y < 323.0 { e.child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End)) } else { e }
+                if y > -38.0 && y < tall { e.child(app_icon(s, l, &x.icon)).child(l.t(x.name.clone()).grow(1.0).cut(Cut::End)) } else { e }
             }).collect();
-            let v = if rows.is_empty() { col().w_full().h(323.0).center().child(l.s(tr("Not found", "没有找到"))) } else { list("apps", 323.0).h(323.0).children(rows) };
+            let v = if rows.is_empty() { col().w_full().h(tall).center().child(l.s(tr("Not found", "没有找到"))) } else { list("apps", tall).h(tall).children(rows) };
             left = check(s, l, "default".into(), &{ let (d, wide) = (describe(mime), |c: char| !c.is_ascii()); let (a, b) = (if d.starts_with(wide) { "" } else { " " }, if d.ends_with(wide) { "" } else { " " }); trf!("Set as default for “{d}”", "设为{a}{d}{b}的默认程序") }, *default, Act::Default).grow(1.0);
             (tr("Choose application", "选择程序").into(), vec![field(filter, 0, tr("Search applications", "搜索程序")), v], vec![cancel()])
         }
@@ -950,8 +953,14 @@ fn dialog(s: &App, l: &Look, d: &Dialog, room: f32) -> El {
         let (n, all) = (buttons.len(), answers(d).len());
         buttons = buttons.into_iter().enumerate().map(|(i, e)| lit(i + all - n, e)).collect();
     }
-    col().key("dialog").label(title.clone()).w(dw.min(room - 16.0)).padding(22.0).gap(if body.is_empty() { 20.0 } else { 14.0 }).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
-        .child(l.t(title).bold().cut(Cut::Wrap(3))).children(body).child(row().w_full().gap(8.0).center_y().child(left).children(buttons))
+    let (dw, k, none) = (dw.min(room - 16.0), s.scale.get(), body.is_empty());
+    let (head, foot) = (l.t(title.clone()).bold().cut(Cut::Wrap(3)), row().w_full().gap(8.0).center_y().child(left).children(buttons));
+    // In a low window what's between the title and the buttons scrolls.
+    let mut body = col().key(BODY).w_full().gap(14.0).children(body);
+    let most = (high - 16.0 - 44.0 - 28.0 - head.high(p, k, dw - 44.0) - foot.high(p, k, dw - 44.0)).max(40.0);
+    if body.high(p, k, dw - 44.0) > most { body = body.max_h(most).scroll(s.ui.scrolls.get(BODY).copied().unwrap_or(0.0)); }
+    col().key("dialog").label(title).w(dw).padding(22.0).gap(if none { 20.0 } else { 14.0 }).radius(16.0).fill(l.menu).border(l.border).shadow(40.0).on_press(Act::Nothing)
+        .child(head).children((!none).then_some(body)).child(foot)
 }
 
 fn mode(m: u32) -> String {
@@ -1046,6 +1055,26 @@ mod tests {
         // The path can still be typed in a narrow window.
         s.path.focused = true;
         assert_eq!([has(&mut s, 900.0), has(&mut s, 480.0)], [[1, 1, 1], [1, 0, 1]]);
+    }
+
+    #[test]
+    fn a_dialog_keeps_its_buttons_in_a_low_window() {
+        let (s, d) = crate::state::tests::app("low", "a");
+        let (l, mut p) = (look(&s), Painter::new("sans-serif"));
+        fn at<'a>(e: &'a El, k: &str) -> Option<&'a El> { if e.key == k { Some(e) } else { e.kids.iter().find_map(|e| at(e, k)) } }
+        let mut see = |s: &App, d: &Dialog, h: f32| { let mut e = dialog(s, &l, &mut p, d, 600.0, h); let high = e.high(&mut p, 1.0, 460.0); e.layout(&mut p, 1.0, [0.0, 0.0, 460.0, high]); let ok = at(&e, "ok").or(at(&e, "cancel")).unwrap().rect; (high, ok[1] + ok[3] <= high && ok[3] == 36.0, at(&e, BODY).unwrap().scroll) };
+        s.scale.set(1.0);
+        let e = Entry::read(d.join("a")).unwrap();
+        let v = [Dialog::Properties { entries: vec![e], size: None, free: None, of: Default::default(), trash: false, stop: Default::default() }, Dialog::EditAction { at: None, action: Default::default(), fields: Default::default(), error: "" }, Dialog::Shortcuts];
+        for d in &v {
+            let (high, ..) = see(&s, d, 2000.0);
+            for h in [2000.0, high + 16.0, high, 320.0] {
+                let (now, whole, scrolls) = see(&s, d, h);
+                assert!(whole && now <= h - 15.9, "{h}: {now}");
+                // Only as low as it has to be.
+                if h >= high + 16.0 { assert!(now == high && scrolls.is_none()); }
+            }
+        }
     }
 
     #[test]
