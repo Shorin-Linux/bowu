@@ -3427,7 +3427,7 @@ pub mod tests {
     /// bowu is registered for archives, and documents are archives too.
     #[test]
     fn no_file_comes_back() {
-        let (mut s, d) = app("back", "a.zip");
+        let (mut s, d) = app("came-back", "a.zip");
         for n in ["b.docx", "c.docx", "d.txt"] { std::fs::write(d.join(n), "").unwrap(); }
         let one = |id: &str, m: &[&'static str]| Program { id: id.into(), name: id.into(), icon: String::new(), file: PathBuf::new(), mimes: m.iter().map(|m| m.to_string()).collect() };
         let (zip, docx) = (of_name("a.zip"), of_name("b.docx"));
