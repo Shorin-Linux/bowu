@@ -1,6 +1,6 @@
 [Desktop Entry]
 Type=Application
-Name=bowu
+Name=Choose files
 Name[zh_CN]=选择文件
 Name[zh_TW]=選擇檔案
 Exec=bowu
