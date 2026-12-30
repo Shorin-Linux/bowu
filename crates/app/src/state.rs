@@ -1954,10 +1954,14 @@ impl App {
 
     // Messages
 
+    /// What the window is called: the place its tab shows. One to choose in has what the program asking calls it.
+    pub fn title(&self) -> Option<String> { self.choose.is_none().then(|| self.tab().loc.title()) }
+
     pub fn poll(&mut self, tx: &mut Tx) -> bool {
         let (mut any, listed) = (!self.jobs.is_empty(), self.listed);
         while let Ok(m) = self.rx.try_recv() { self.handle(m); any = true; }
         if self.dialog.is_none() && let Some(m) = self.unsaid.pop_front() { self.handle(m); any = true; }
+        if let Some(t) = self.title() { tx.set_title(&t); }
         // What was in the way of closing is done.
         if self.gone || matches!(self.dialog, Some(Dialog::Quit)) && self.at_work().next().is_none() { self.save_tabs(); tx.close(); return false; }
         let (cur, now) = (self.cur, Instant::now());
@@ -3427,6 +3431,28 @@ pub mod tests {
         wait(&mut s);
         (s.band, s.drop_on) = (Some([0.0; 4]), Some("x".into()));
         assert!(s.open_quick() && s.band.is_none() && s.drop_on.is_none());
+    }
+
+    #[test]
+    fn the_window_is_called_like_its_tab() {
+        let (mut s, d) = app("called", "a");
+        std::fs::create_dir_all(d.join("下载")).unwrap();
+        s.go(Loc::Dir(d.join("下载")));
+        assert_eq!(s.title().as_deref(), Some("下载"));
+        s.open_tab(Loc::Trash);
+        s.switch(0);
+        s.switch(1);
+        assert_eq!(s.title().as_deref(), Some(tr("Trash", "回收站")));
+        s.switch(0);
+        std::fs::rename(d.join("下载"), d.join("new")).unwrap();
+        s.renamed(vec![(d.join("下载"), d.join("new"))]);
+        assert_eq!((s.title().as_deref(), s.tabs[0].loc.title()), (Some("new"), "new".into()));
+        s.go(Loc::Dir("/".into()));
+        assert_eq!(s.title().as_deref(), Some(tr("File system", "文件系统")));
+        // The program asking says what this one is called.
+        s.choose = Some(Choose::new(Default::default()));
+        assert_eq!(s.title(), None);
+        std::fs::remove_dir_all(&d).ok();
     }
 
     /// Files without a program are asked about one kind after the other, whether the user chooses or not.
