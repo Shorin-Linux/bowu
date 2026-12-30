@@ -955,12 +955,12 @@ impl App {
             filter.focused = true;
             self.dialog = Some(Dialog::OpenWith { mime: e.mime, paths: vec![e.path.clone()], filter, default: false });
         }
-        else { self.hand_over(e.path.clone()); }
+        else { self.hand_over(e.path.clone(), e.is_link); }
     }
     /// Has the default program for its type open it. That's found by name too, so a link without one is opened as what it leads to.
-    fn hand_over(&mut self, p: PathBuf) {
+    fn hand_over(&mut self, p: PathBuf, link: bool) {
         const FAILED: &str = "打不开文件";
-        if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !p.is_symlink() { return self.check(FAILED, apps::open(&[p])); }
+        if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !link { return self.check(FAILED, apps::open(&[p])); }
         // Where it leads may be slow to answer.
         self.spawn(move || apps::open(&[named(&p)]).err().map(|e| Msg::Error(FAILED.into(), e)));
     }
@@ -978,7 +978,7 @@ impl App {
         // Each opens in the default app for its own type.
         let (packed, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| !launch && archive::is_archive(f.mime));
         self.extract(packed.into_iter().map(|f| f.path).collect(), false, None);
-        for f in files { self.hand_over(f.path); }
+        for f in files { self.hand_over(f.path, f.is_link); }
     }
 
     pub fn open_place(&mut self, t: &Target, to: Goes) {
@@ -1816,13 +1816,13 @@ impl App {
                     if rough.is_some() { self.finer.borrow_mut().push(key); } else { let id = self.ask_pic(key, 1); self.bare.borrow_mut().insert(id); }
                     return rough;
                 }
-                if ask == Turn::Later && self.rests() && (key.0 != e.path && !e.is_link || !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
+                if ask == Turn::Later && self.rests() && (key.0 != e.path && !e.is_link || !e.far && !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
                 return rough;
             }
             _ => {}
         }
         let job = (e.path.clone(), e.modified, e.mime);
-        if ask != Turn::Now { if ask == Turn::Later && self.rests() && !self.far(&e.path) { self.wishes.borrow_mut().0.push(job); } return None; }
+        if ask != Turn::Now { if ask == Turn::Later && self.rests() && !e.far && !self.far(&e.path) { self.wishes.borrow_mut().0.push(job); } return None; }
         let mut work = self.thumb_queue.lock().unwrap();
         if work.doing.contains(&e.path) { return None; }
         self.thumbs.borrow_mut().insert(e.path.clone(), (e.modified, Thumb::Wait));
