@@ -16,7 +16,8 @@ use bowu_core::places::{self, Place, Target};
 use qingqi::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
-use bowu_core::mime::{UNKNOWN, is_a, named, of_name};
+use bowu_core::mime::of_name;
+use bowu_core::opening;
 use bowu_core::{archive, custom, drives};
 use crate::cover;
 use qingqi::watch;
@@ -268,6 +269,8 @@ pub enum Msg {
     Left { id: u64, device: String, fail: &'static str, r: Result<bool, String>, say: Option<&'static str> },
     Properties(Entry),
     Error(String, String),
+    /// Files of a type no program but bowu opens.
+    Choose(&'static str, Vec<PathBuf>),
     Done(u64, Kind, Report),
     Trashed(u64, Vec<ops::TrashItem>, Vec<String>),
     Refresh(u64, Vec<String>),
@@ -955,29 +958,28 @@ impl App {
         else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
         else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
         else if self.runs(e) { let r = actions::start(&e.path); self.report(r); }
-        else { self.hand_over(e.path.clone(), e.is_link, e.mime); }
+        else { self.hand_over([(e.path.clone(), e.is_link, e.mime)]); }
     }
-    /// Whether the system would hand such a file back to bowu. A type without a program goes to the one for what it's a kind of: a document to the one for zip.
-    fn comes_back(&self, mime: &str) -> bool {
-        let first = |m: &str| apps::for_mime(&self.apps, m).first().map(|a| a.id == OWN);
-        first(mime).unwrap_or_else(|| archive::types().any(|t| is_a(mime, t) && first(t) == Some(true)))
+    /// Has the default program for its type open each file.
+    fn hand_over(&mut self, files: impl IntoIterator<Item = (PathBuf, bool, &'static str)>) {
+        let failed = tr("Couldn't open file", "打不开文件");
+        let (plain, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, link, mime)| opening::plain(p, *link, mime));
+        for (p, ..) in plain { self.check(failed, apps::open(&[p])); }
+        if rest.is_empty() { return; }
+        let (apps, send) = (self.apps.clone(), self.sender());
+        std::thread::spawn(move || opening::open(rest.into_iter().map(|f| f.0).collect(), &apps, |r| send(match r { Ok((p, mime)) => Msg::Choose(mime, vec![p]), Err(e) => Msg::Error(failed.into(), e) })));
     }
-    /// Has the default program for its type open it. That's found by name too, so a link without one is opened as what it leads to.
-    fn hand_over(&mut self, p: PathBuf, link: bool, mime: &'static str) {
-        let other = apps::for_mime(&self.apps, mime).into_iter().find(|a| a.id != OWN).cloned();
-        if self.comes_back(mime) && let Some(a) = other { let r = apps::open_with(&a, &[p]); return self.report(r); }
-        if self.comes_back(mime) || archive::is_archive(mime) && !self.apps.is_empty() && other.is_none() {
-            // Several of a kind are asked about once.
-            if let Some(Dialog::OpenWith { mime: m, paths, .. }) = &mut self.dialog { if *m == mime { paths.push(p); } return; }
-            let mut filter = TextEdit::new("");
-            filter.focused = true;
-            self.dialog = Some(Dialog::OpenWith { mime, paths: vec![p], filter, default: false });
+    /// Asks which program opens files of a type. Several of a kind are asked about once, and other kinds after that.
+    fn choose_app(&mut self, mime: &'static str, files: Vec<PathBuf>) {
+        if let Some(Dialog::OpenWith { mime: m, paths, .. }) = &mut self.dialog && *m == mime { return paths.extend(files); }
+        if self.dialog.is_some() {
+            let waits = self.unsaid.iter_mut().find_map(|u| match u { Msg::Choose(m, v) if *m == mime => Some(v), _ => None });
+            match waits { Some(v) => v.extend(files), None => self.unsaid.push_back(Msg::Choose(mime, files)) }
             return;
         }
-        let failed = tr("Couldn't open file", "打不开文件");
-        if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !link { return self.check(failed, apps::open(&[p])); }
-        // Where it leads may be slow to answer.
-        self.spawn(move || apps::open(&[named(&p)]).err().map(|e| Msg::Error(failed.into(), e)));
+        let mut filter = TextEdit::new("");
+        filter.focused = true;
+        self.dialog = Some(Dialog::OpenWith { mime, paths: files, filter, default: false });
     }
 
     /// Whether a double click runs it. What opens AppImages, such as an installer, comes first. The menu still runs one.
@@ -993,7 +995,7 @@ impl App {
         // Each opens in the default app for its own type.
         let (packed, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| !launch && archive::is_archive(f.mime));
         self.extract(packed.into_iter().map(|f| f.path).collect(), false, None);
-        for f in files { self.hand_over(f.path, f.is_link, f.mime); }
+        self.hand_over(files.into_iter().map(|f| (f.path, f.is_link, f.mime)));
     }
 
     pub fn open_place(&mut self, t: &Target, to: Goes) {
@@ -1093,7 +1095,7 @@ impl App {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
         } else if p.is_file() && self.choose.is_some() { self.point_at(&[p]); }
-        else if p.is_file() { let mime = of_name(&p.file_name().unwrap_or_default().to_string_lossy()); self.hand_over(p, false, mime); self.show_path(); }
+        else if p.is_file() { let mime = of_name(&p.file_name().unwrap_or_default().to_string_lossy()); let link = p.is_symlink(); self.hand_over([(p, link, mime)]); self.show_path(); }
         else { self.fail(tr("Location not found", "位置不存在"), s); }
     }
 
@@ -2116,7 +2118,10 @@ impl App {
                 }
             }
             Msg::Properties(e) => if self.dialog.is_none() { self.show_properties(vec![e], false); },
+            // Files waiting for a program stay.
+            m @ Msg::Error(..) if matches!(self.dialog, Some(Dialog::OpenWith { .. })) => self.unsaid.push_back(m),
             Msg::Error(t, b) => self.fail(&t, b),
+            Msg::Choose(mime, v) => self.choose_app(mime, v),
             Msg::Done(id, kind, r) => {
                 let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
                 if kind == Kind::Move { self.move_along(&r.made); }
@@ -2225,8 +2230,6 @@ pub(crate) fn brief(errors: Vec<String>) -> String {
     s.join("\n")
 }
 
-/// What the system calls bowu among the programs.
-pub const OWN: &str = "bowu.desktop";
 pub const REPO: &str = "https://github.com/Shorin-Linux/bowu";
 
 pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
@@ -2288,9 +2291,11 @@ pub mod tests {
             let alone = std::env::var("BOWU_TEST_ALONE").map(|t| format!("-{t}")).unwrap_or_default();
             let d = std::env::current_exe().unwrap().with_file_name(format!("bowu-app-tests{}{alone}", if qingqi::lang::zh() { "" } else { "-english" }));
             std::fs::remove_dir_all(&d).ok();
-            std::fs::create_dir_all(&d).unwrap();
+            std::fs::create_dir_all(d.join("share")).unwrap();
+            // All of the system but its programs, so that no test starts one.
+            for e in std::fs::read_dir("/usr/share").unwrap().flatten().filter(|e| e.file_name() != "applications") { std::os::unix::fs::symlink(e.path(), d.join("share").join(e.file_name())).unwrap(); }
             // SAFETY: only tests, and nothing keeps what it got from the environment.
-            unsafe { for (k, n) in [("HOME", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("XDG_CONFIG_DIRS", "system")] { std::env::set_var(k, d.join(n)); } }
+            unsafe { for (k, n) in [("XDG_DATA_DIRS", "share"), ("HOME", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("XDG_CONFIG_DIRS", "system")] { std::env::set_var(k, d.join(n)); } }
             d
         });
         let d = own.join(name);
@@ -3424,23 +3429,37 @@ pub mod tests {
         assert!(s.open_quick() && s.band.is_none() && s.drop_on.is_none());
     }
 
-    /// bowu is registered for archives, and documents are archives too.
+    /// Files without a program are asked about one kind after the other, whether the user chooses or not.
     #[test]
-    fn no_file_comes_back() {
-        let (mut s, d) = app("came-back", "a.zip");
-        for n in ["b.docx", "c.docx", "d.txt"] { std::fs::write(d.join(n), "").unwrap(); }
-        let one = |id: &str, m: &[&'static str]| Program { id: id.into(), name: id.into(), icon: String::new(), file: PathBuf::new(), mimes: m.iter().map(|m| m.to_string()).collect() };
-        let (zip, docx) = (of_name("a.zip"), of_name("b.docx"));
-        s.apps = vec![one(OWN, &["inode/directory", zip]), one("x.desktop", &["text/plain"])].into();
-        assert!(s.comes_back(zip) && s.comes_back(docx) && !s.comes_back(of_name("d.txt")));
-        for n in ["b.docx", "c.docx"] { s.hand_over(d.join(n), false, docx); }
-        assert!(matches!(&s.dialog, Some(Dialog::OpenWith { mime, paths, .. }) if *mime == docx && paths.len() == 2));
+    fn each_kind_is_asked_about() {
+        let (mut s, d) = app("kinds", "a.zip");
+        let (zip, docx, odt) = (of_name("a.zip"), of_name("a.docx"), of_name("a.odt"));
+        s.handle(Msg::Choose(docx, vec!["a.docx".into()]));
+        s.handle(Msg::Choose(odt, vec!["a.odt".into()]));
+        s.handle(Msg::Error("title".into(), "body".into()));
+        s.handle(Msg::Choose(docx, vec!["b.docx".into()]));
+        s.handle(Msg::Choose(zip, vec!["a.zip".into()]));
+        s.handle(Msg::Choose(odt, vec!["b.odt".into()]));
+        let asks = |s: &App, m: &str, v: &[&str]| matches!(&s.dialog, Some(Dialog::OpenWith { mime, paths, filter, .. }) if *mime == m && filter.focused && *paths == v.iter().map(PathBuf::from).collect::<Vec<_>>());
+        // As `poll` does.
+        let next = |s: &mut App| if s.dialog.is_none() && let Some(m) = s.unsaid.pop_front() { s.handle(m); };
+        next(&mut s);
+        assert!(asks(&s, docx, &["a.docx", "b.docx"]));
+        // One was chosen, which takes the dialog.
         s.dialog = None;
-        s.apps = vec![one(OWN, &[zip]), one("office.desktop", &[docx])].into();
-        assert!(!s.comes_back(docx));
-        // Another program has archives, and the system gives it documents as well.
-        s.apps = vec![one("a.desktop", &[zip]), one(OWN, &[zip])].into();
-        assert!(!s.comes_back(zip) && !s.comes_back(docx));
+        next(&mut s);
+        assert!(asks(&s, odt, &["a.odt", "b.odt"]));
+        // Another folder changes nothing about it.
+        s.go(Loc::Dir(d.parent().unwrap().into()));
+        s.cancel();
+        next(&mut s);
+        assert!(matches!(&s.dialog, Some(Dialog::Message(t, _)) if t == "title"));
+        s.cancel();
+        next(&mut s);
+        assert!(asks(&s, zip, &["a.zip"]));
+        s.dialog_key(&Key::Escape, Default::default(), false);
+        next(&mut s);
+        assert!(s.dialog.is_none() && s.unsaid.is_empty());
         std::fs::remove_dir_all(&d).ok();
     }
 
@@ -3455,6 +3474,7 @@ pub mod tests {
         s.quick_key(&Key::Text("l".into()), Default::default(), false);
         assert!(s.dialog.is_none() && s.large.is_some());
         s.quick_key(&Key::Text("o".into()), Default::default(), false);
+        while s.dialog.is_none() { let m = s.rx.recv_timeout(Duration::from_secs(30)).expect("it takes too long"); s.handle(m); }
         assert!(matches!(s.dialog, Some(Dialog::OpenWith { .. })) && s.large.is_none());
         s.dialog = None;
         std::fs::remove_file(d.join("a.zip")).unwrap();

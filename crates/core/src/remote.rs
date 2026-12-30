@@ -1,5 +1,6 @@
 //! Network shares and phones, through gvfs. Everything here can be slow, so call it off the UI thread.
 
+use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -10,12 +11,12 @@ use crate::list::Entry;
 use crate::places::{Place, Target};
 
 /// `gio` with output that doesn't depend on the user's language, and that can't hang for good.
-fn gio(args: &[&str]) -> Command {
+fn gio(args: impl IntoIterator<Item: AsRef<OsStr>>) -> Command {
     let mut c = Command::new("timeout");
     c.args(["30", "gio"]).args(args).env("LC_ALL", "C.UTF-8").env_remove("LANGUAGE").stdin(Stdio::null());
     c
 }
-fn out(args: &[&str]) -> Result<String, String> {
+pub(crate) fn out(args: impl IntoIterator<Item: AsRef<OsStr>>) -> Result<String, String> {
     let o = gio(args).output().map_err(|e| e.to_string())?;
     if o.status.success() { Ok(String::from_utf8_lossy(&o.stdout).into_owned()) } else { Err(String::from_utf8_lossy(&o.stderr).trim().to_owned()) }
 }
