@@ -53,6 +53,15 @@ pub(crate) fn unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Undoes the kernel's `\040`, which it writes for spaces and the like in a list of mounts.
+pub(crate) fn octal(s: &str) -> std::path::PathBuf {
+    let (b, mut out, mut i) = (s.as_bytes(), Vec::new(), 0);
+    while i < b.len() {
+        if b[i] == b'\\' && let Some(c) = s.get(i + 1..i + 4).and_then(|o| u8::from_str_radix(o, 8).ok()) { out.push(c); i += 4; } else { out.push(b[i]); i += 1; }
+    }
+    <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(out).into()
+}
+
 /// The drives there are, and what the kernel knows of them.
 pub(crate) fn listing() -> Vec<Row> { call(&LSBLK).map(|r| listed(&r.1, Path::new("/"))).unwrap_or_default() }
 fn listed(s: &str, root: &Path) -> Vec<Row> {

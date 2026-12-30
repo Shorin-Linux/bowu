@@ -1436,14 +1436,13 @@ impl App {
     }
 
     pub fn show_place(&mut self, key: &str) {
-        let h = &mut self.prefs.hide;
-        if h.iter().any(|k| k == key) { h.retain(|k| k != key); } else { h.push(key.into()); }
-        self.prefs.save();
+        let hidden = self.prefs.hide.iter().any(|k| k == key);
+        self.prefs.hide_place(key, !hidden);
     }
 
     /// Adds a folder to the sidebar. One that's only hidden there needs no bookmark.
     pub fn bookmark(&mut self, p: &Path) {
-        let uri = qingqi::to_uri(p);
+        let uri = places::uri(p);
         if self.prefs.hide.contains(&uri) {
             self.show_place(&uri);
             if self.places.iter().any(|p| p.key() == uri) { return; }
@@ -1455,8 +1454,11 @@ impl App {
     }
     /// Takes a bookmark out of it. One of the user's folders would still be there without one, so it's hidden then.
     pub fn unbookmark(&mut self, uri: &str) {
+        // First, or other windows would show it for a moment.
+        let hides = !self.prefs.hide.iter().any(|k| k == uri) && places::has_folder(&self.special, &self.prefs.places, uri);
+        if hides { self.prefs.hide_place(uri, true); }
         let r = places::remove_bookmark(uri).map_err(|e| e.to_string());
-        if r.is_ok() && !self.prefs.hide.iter().any(|k| k == uri) && places::has_folder(&self.special, &self.prefs.places, uri) { self.show_place(uri); }
+        if hides && r.is_err() { self.prefs.hide_place(uri, false); }
         self.places = places::places(&self.special, &self.prefs.places);
         self.check(tr("Couldn't save bookmarks", "书签保存失败"), r);
     }
@@ -2017,6 +2019,7 @@ impl App {
                 if self.own_watch == Some(wd) {
                     self.places = places::places(&self.special, &self.prefs.places);
                     // Another window may have changed them.
+                    self.prefs.reload_hide();
                     if self.orders.reload() { self.arrange_all(); }
                 }
                 if self.theme_watch.contains(&Some(wd)) {
@@ -2258,11 +2261,20 @@ pub mod tests {
     use super::*;
 
     /// A window's state without the window, in columns, on a new folder with these files. Settings and trash are the test's own.
+    /// The files with the settings are the same for all tests. One that says what's in them runs once more by itself, with files of its own: true in there.
+    pub fn alone(test: &str) -> bool {
+        if std::env::var_os("BOWU_TEST_ALONE").is_some() { return true; }
+        let o = std::process::Command::new(std::env::current_exe().unwrap()).args([test, "--exact"]).env("BOWU_TEST_ALONE", test.replace("::", "-")).output().unwrap();
+        let said = String::from_utf8_lossy(&o.stdout);
+        assert!(o.status.success() && said.contains("1 passed"), "{said}{}", String::from_utf8_lossy(&o.stderr));
+        false
+    }
     pub fn app(name: &str, files: &str) -> (App, PathBuf) {
         static OWN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         let own = OWN.get_or_init(|| {
             // Beside the test program. What the last run left goes first. Those in English run at the same time, as a program of their own.
-            let d = std::env::current_exe().unwrap().with_file_name(if qingqi::lang::zh() { "bowu-app-tests" } else { "bowu-app-tests-english" });
+            let alone = std::env::var("BOWU_TEST_ALONE").map(|t| format!("-{t}")).unwrap_or_default();
+            let d = std::env::current_exe().unwrap().with_file_name(format!("bowu-app-tests{}{alone}", if qingqi::lang::zh() { "" } else { "-english" }));
             std::fs::remove_dir_all(&d).ok();
             std::fs::create_dir_all(&d).unwrap();
             // SAFETY: only tests, and nothing keeps what it got from the environment.
@@ -2702,6 +2714,7 @@ pub mod tests {
     }
     #[test]
     fn places_move_past_hidden_ones() {
+        if !alone("state::tests::places_move_past_hidden_ones") { return; }
         let (mut s, _) = app("sorting", "a");
         let f = places::bookmarks_file();
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -2731,6 +2744,7 @@ pub mod tests {
     /// Out with the bookmark means out of the sidebar, and back in means back.
     #[test]
     fn a_folder_that_was_a_bookmark_goes_with_it() {
+        if !alone("state::tests::a_folder_that_was_a_bookmark_goes_with_it") { return; }
         let (mut s, d) = app("folders", "docs/x other/y");
         let f = places::bookmarks_file();
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -2750,6 +2764,32 @@ pub mod tests {
         assert_eq!((seen(&mut s).as_str(), std::fs::read_to_string(&f).unwrap().as_str()), ("docs", ""));
         std::fs::remove_file(&f).unwrap();
         assert_eq!(seen(&mut s), "docs");
+        // A slash at the end makes no other folder of it, wherever it is.
+        s.special = vec![(d.join("docs/"), "folder-documents", "folder-documents-symbolic")];
+        for l in ["", "/", "/"] {
+            std::fs::write(&f, format!("{}{l} mine\n", qingqi::to_uri(&docs))).unwrap();
+            assert_eq!(seen(&mut s), "mine");
+            let key = s.shown_places().iter().find(|p| p.label == "mine").unwrap().key();
+            assert!(places::is_bookmark(&key));
+            s.unbookmark(&key);
+            assert_eq!((seen(&mut s), std::fs::read_to_string(&f).unwrap()), (String::new(), String::new()));
+            s.bookmark(&docs);
+            assert_eq!(seen(&mut s), "docs");
+        }
+        // The chooser has another window hear of it.
+        let mut w = App::new(s.theme.clone(), s.waker.clone(), None, vec![]);
+        w.special = s.special.clone();
+        s.choose = Some(Choose::new(crate::request::Request::default()));
+        s.prefs = Prefs::load_chooser();
+        std::fs::write(&f, format!("{}\n", qingqi::to_uri(&docs))).unwrap();
+        s.unbookmark(&qingqi::to_uri(&docs));
+        w.handle(Msg::Changed(w.own_watch.unwrap()));
+        assert_eq!((seen(&mut s), seen(&mut w)), (String::new(), String::new()));
+        assert!(Prefs::load().hide.contains(&qingqi::to_uri(&docs)));
+        w.bookmark(&docs);
+        s.handle(Msg::Changed(s.own_watch.unwrap()));
+        assert_eq!((seen(&mut s), seen(&mut w)), ("docs".into(), "docs".into()));
+        std::fs::remove_file(&f).unwrap();
     }
     #[test]
     fn menus_of_places() {

@@ -36,6 +36,37 @@ fn far_mount(mounts: &str, dev: &str) -> bool {
         .any(|t| ["nfs", "nfs4", "cifs", "smb3", "smbfs", "ceph", "afs", "9p", "fuse"].contains(&t) || t.strip_prefix("fuse.").is_some_and(|t| !NEAR.contains(&t)))
 }
 
+/// Tells whether folders are there without waiting for a network that may be gone.
+pub struct Near { /** Where something far away begins, or what's mounted once somebody looks. */ far: Vec<PathBuf> }
+impl Near {
+    pub fn now() -> Self { Self::of(&std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default(), &crate::home()) }
+    fn of(mounts: &str, home: &Path) -> Self {
+        let far = |l: &&str| { let dev = l.split(' ').nth(2).unwrap_or(""); far_mount(l, dev) || l.contains(" - autofs ") };
+        let n = Near { far: mounts.lines().filter(far).filter_map(|l| Some(crate::drives::octal(l.split(' ').nth(4)?))).collect() };
+        // With a home that's far away itself nothing works without it.
+        if n.is_far(home) { Near { far: vec![] } } else { n }
+    }
+    /// Follows the links by hand, and stops before anything far away is touched.
+    fn is_far(&self, p: &Path) -> bool {
+        if self.far.is_empty() { return false; }
+        let mut left: Vec<std::ffi::OsString> = p.components().rev().map(|c| c.as_os_str().into()).collect();
+        let (mut at, mut links) = (PathBuf::new(), 0);
+        while let Some(c) = left.pop() {
+            if c == ".." { at.pop(); continue; }
+            at.push(c);
+            if self.far.contains(&at) { return true; }
+            let Ok(to) = std::fs::read_link(&at) else { continue };
+            links += 1;
+            if links > 40 { return false; }
+            at.pop();
+            left.extend(to.components().rev().map(|c| c.as_os_str().to_owned()));
+        }
+        false
+    }
+    /// One that's far away counts as there, as bookmarks do.
+    pub fn there(&self, dir: &Path) -> bool { self.is_far(dir) || dir.is_dir() }
+}
+
 /// An address the way it's kept and shown: the scheme in small letters, and no password.
 #[derive(Debug, PartialEq)]
 pub struct Address { pub uri: String, pub user: Option<String>, pub password: Option<String>, /** False with a control character in it, which is left out of `uri`. */ pub sound: bool }
@@ -186,6 +217,21 @@ fn parse_phones(s: &str) -> Vec<(String, String, bool)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nothing_far_away_is_looked_at() {
+        let d = tempfile::tempdir().unwrap();
+        let d = d.path().canonicalize().unwrap();
+        for n in ["near", "na s"] { std::fs::create_dir(d.join(n)).unwrap(); }
+        for (to, l) in [("na s/films", "link"), ("link", "again"), ("round", "round"), ("../x", "near/up"), ("/", "root")] { std::os::unix::fs::symlink(to, d.join(l)).unwrap(); }
+        let at = |n: &str| format!("{}/{n}", d.display()).replace(' ', "\\040");
+        let m = format!("1 0 0:1 / / rw - btrfs a rw\n2 1 0:2 / {} rw - cifs //h/x rw\n3 1 0:3 / {} rw - autofs s rw\n4 1 0:4 / {} rw - tmpfs t rw\n", at("na s"), at("auto"), at("near"));
+        let n = Near::of(&m, &d.join("near"));
+        // None of these is there, but the first ones may be.
+        assert_eq!(["na s", "na s/films", "link/x", "again", "auto/x", "near/../na s", "near/none", "none", "round", "near/up", "root", "near"].map(|p| (n.is_far(&d.join(p)), n.there(&d.join(p)))),
+            [(true, true), (true, true), (true, true), (true, true), (true, true), (true, true), (false, false), (false, false), (false, false), (false, false), (false, true), (false, true)]);
+        // With such a home it's asked for as ever.
+        assert!(!Near::of(&m, &d.join("na s/me")).there(&d.join("auto/x")));
+    }
     #[test]
     fn phones_and_shares_are_found() {
         let s = "Drive(0): Disk\n  Type: X\n  Volume(0): CD      \n    Type: Y\nVolume(0): 荣耀Power2\n  Type: GProxyVolume\n  activation_root=mtp://HONOR_1/\n  Mount(0): 荣耀Power2 -> mtp://HONOR_1/\n    Type: Z\nVolume(1): Cam\n  activation_root=gphoto2://c/\nMount(2): g -> smb://h/g/\n";

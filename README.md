@@ -54,6 +54,8 @@ place=PROJECTS
 place=~/.config
 ```
 
+只写一行空的 `place=` 表示都不显示。
+
 ## 许可证
 
 [MIT](LICENSE)

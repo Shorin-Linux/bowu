@@ -13,7 +13,7 @@ impl View {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, /** How loud, from 1 to 100. */ pub volume: u8, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** The user's folders in the sidebar, by their names in user-dirs.dirs or from `~/` on. */ pub places: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String, /** The corners of menus. */ pub menu_radius: f32, /** What the files say, or are to say once there's something to write. */ said: Said }
+pub struct Prefs { pub view: View, /** Whether the sidebar on the right shows the selected file. */ pub preview: bool, /** Whether films and music are heard in the large preview. */ pub sound: bool, /** How loud, from 1 to 100. */ pub volume: u8, pub zoom: usize, pub hidden: bool, pub sort: SortBy, pub desc: bool, /** Sidebar places left out, by `Place::key`. */ pub hide: Vec<String>, /** The user's folders in the sidebar, by their names in user-dirs.dirs or from `~/` on. */ pub places: Vec<String>, /** Last archive format used. */ pub format: usize, /** These are the file chooser's, kept apart. */ pub chooser: bool, /** Where the chooser was last, as an address. */ pub folder: String, /** The corners of menus. */ pub menu_radius: f32, /** What the files say, or are to say once there's something to write. */ said: Said, /** What was hidden according to them when they were last looked at. */ seen: Vec<String> }
 
 /// Names and values, where one may have several.
 type Said = Vec<(&'static str, Vec<String>)>;
@@ -57,17 +57,39 @@ impl Prefs {
         }
     }
 
-    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, volume: 100, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec!["computer:///".into(), "recent:///".into(), qingqi::to_uri(&qingqi::home())], places: places::FOLDERS.map(str::to_owned).into(), format: 0, chooser: false, folder: String::new(), menu_radius: 16.0, said: vec![] } }
+    fn fresh() -> Self { Prefs { view: View::Icons, preview: false, sound: false, volume: 100, zoom: 4, hidden: false, sort: SortBy::Name, desc: false, hide: vec!["computer:///".into(), "recent:///".into(), places::uri(&qingqi::home())], places: places::FOLDERS.map(str::to_owned).into(), format: 0, chooser: false, folder: String::new(), menu_radius: 16.0, said: vec![], seen: vec![] } }
 
-    pub fn load() -> Self { Self::from(&Settings::read(Self::FILE), std::fs::read_to_string(qingqi::config_dir().join("xfce4/xfconf/xfce-perchannel-xml/thunar.xml")).ok().as_deref()) }
+    pub fn load() -> Self { Self::from(&Settings::read(Self::FILE), thunar().as_deref()) }
+    fn hidden_in(s: &Settings, thunar: Option<&str>) -> Vec<String> {
+        // Until something is hidden or shown here, the sidebar has what Thunar's has.
+        let theirs = || Some(thunar?.split_once("\"hidden-bookmarks\"")?.1.split("</property>").next()?.split("value=\"").skip(1).filter_map(|v| v.split('"').next()).collect());
+        let own = s.group("hide").filter(|_| s.user().any(|x| x.0 == "hide"));
+        let Some(v) = own.or_else(theirs).or_else(|| s.system_group("hide")) else { return Self::fresh().hide };
+        v.into_iter().map(|u| qingqi::from_uri(u).map_or_else(|| u.into(), |p| places::uri(&p))).collect()
+    }
+    /// What's hidden by now, whichever window did it.
+    fn hidden_now() -> Vec<String> { Self::hidden_in(&Settings::read(Self::FILE), thunar().as_deref()) }
+    /// Another window may have hidden something or shown it. What couldn't be written down here stays until then.
+    pub fn reload_hide(&mut self) {
+        let now = Self::hidden_now();
+        if now != self.seen { self.hide.clone_from(&now); self.seen = now; }
+    }
+    /// Has the sidebar leave out one of the places, or not any more. That's the same for windows and choosers, and all others keep what they've changed.
+    pub fn hide_place(&mut self, key: &str, hide: bool) {
+        // The first file has what's taken along from Thunar too, which isn't looked at any more then.
+        if self.chooser { Self::load().save(); } else { self.save(); }
+        self.reload_hide();
+        self.hide.retain(|k| k != key);
+        if hide { self.hide.push(key.into()); }
+        // The empty one says so even if that's nothing.
+        if write(Self::FILE, &[("hide", std::iter::once(String::new()).chain(self.hide.iter().cloned()).collect())]) { self.seen.clone_from(&self.hide); }
+    }
     fn from(s: &Settings, thunar: Option<&str>) -> Self {
         let mut p = Self::fresh();
         let all = |v: Vec<&str>| v.into_iter().map(str::to_owned).collect::<Vec<_>>();
         p.read(s.system());
-        if let Some(v) = s.system_group("hide") { p.hide = all(v); }
-        // Until something is hidden or shown here, the sidebar has what Thunar's has.
-        if let Some(a) = thunar.and_then(|s| s.split_once("\"hidden-bookmarks\"")?.1.split("</property>").next()) { p.hide = a.split("value=\"").skip(1).filter_map(|v| v.split('"').next()).map(str::to_owned).collect(); }
-        if let Some(v) = s.group("hide").filter(|_| s.user().any(|x| x.0 == "hide")) { p.hide = all(v); }
+        p.hide = Self::hidden_in(s, thunar);
+        p.seen.clone_from(&p.hide);
         if let Some(v) = s.group("place") {
             p.places = all(v);
             p.places.retain(|n| places::is_folder(n) || { qingqi::config::tell(&[trf!("{}: “{n}” isn’t a folder for the sidebar", "{}：“{n}”不是侧栏文件夹", Self::FILE)]); false });
@@ -85,26 +107,29 @@ impl Prefs {
         p
     }
 
-    /// All that's written down when it changes.
+    /// All that's written down when it changes, but for what's hidden: that's written at once.
     fn now(&self) -> Said {
         let on = |b: bool| (b as u8).to_string();
         let mut v = vec![("view", self.view.key().into()), ("preview", on(self.preview)), ("sound", on(self.sound)), ("volume", self.volume.to_string()), ("zoom", self.zoom.to_string()), ("hidden", on(self.hidden)), ("sort", self.sort.key().into()), ("desc", on(self.desc))];
         v.push(if self.chooser { ("folder", self.folder.clone()) } else { ("format", self.format.to_string()) });
-        let mut v: Said = v.into_iter().map(|(k, v)| (k, vec![v])).collect();
-        // What the sidebar leaves out is the window's to say. The empty one says so even if that's nothing.
-        if !self.chooser { v.push(("hide", std::iter::once(String::new()).chain(self.hide.iter().cloned()).collect())); }
-        v
+        v.into_iter().map(|(k, v)| (k, vec![v])).collect()
     }
 
     /// Writes down what has changed since it was read or written. What the user never changed goes on being as the system says.
     pub fn save(&mut self) {
         let now = self.now();
         let new: Said = now.iter().filter(|x| !self.said.contains(x)).cloned().collect();
-        if new.is_empty() { return; }
-        let f = qingqi::config_dir().join(if self.chooser { Self::CHOOSER } else { Self::FILE });
-        let old = match std::fs::read(&f) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]), r => r };
-        match old.and_then(|old| { std::fs::create_dir_all(f.parent().unwrap())?; places::replace_soon(&f, &qingqi::config::edit(&old, &new)) }) { Ok(()) => self.said = now, Err(e) => eprintln!("bowu: {}: {e}", f.display()) }
+        if !new.is_empty() && write(if self.chooser { Self::CHOOSER } else { Self::FILE }, &new) { self.said = now; }
     }
+}
+
+fn thunar() -> Option<String> { std::fs::read_to_string(qingqi::config_dir().join("xfce4/xfconf/xfce-perchannel-xml/thunar.xml")).ok() }
+
+/// Puts these into one of the user's files as it is by now. False if that can't be done, which is told.
+fn write(file: &str, new: &[(&str, Vec<String>)]) -> bool {
+    let f = qingqi::config_dir().join(file);
+    let old = match std::fs::read(&f) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(vec![]), r => r };
+    old.and_then(|old| { std::fs::create_dir_all(f.parent().unwrap())?; places::replace_soon(&f, &qingqi::config::edit(&old, new)) }).inspect_err(|e| eprintln!("bowu: {}: {e}", f.display())).is_ok()
 }
 
 #[cfg(test)]
@@ -141,11 +166,11 @@ mod tests {
     /// The system's file, the user's and Thunar's, and what's in the user's after a change.
     #[test]
     fn the_file_only_gets_what_the_user_changed() {
+        if !crate::state::tests::alone("prefs::tests::the_file_only_gets_what_the_user_changed") { return; }
         let (_s, d) = crate::state::tests::app("prefs", "");
         let own = qingqi::config_dir().join("bowu/config");
         let sys = d.parent().unwrap().join("system/bowu/config");
         std::fs::create_dir_all(sys.parent().unwrap()).unwrap();
-        let old = std::fs::read(&own).ok();
         let put = |p: &std::path::Path, s: Option<&str>| match s { Some(s) => std::fs::write(p, s).unwrap(), None => { std::fs::remove_file(p).ok(); } };
         let said = || std::fs::read_to_string(&own).ok();
         let change = |f: &dyn Fn(&mut Prefs)| { let mut p = Prefs::load(); f(&mut p); p.save(); said() };
@@ -159,7 +184,7 @@ mod tests {
         // As the program has it, but the system hasn't.
         assert_eq!(change(&|p| p.preview = false).as_deref(), Some("preview=0\n"));
         assert_eq!((Prefs::load().preview, Prefs::load().sort), (false, SortBy::Modified));
-        assert_eq!(change(&|p| p.hide.clear()).as_deref(), Some("preview=0\nhide=\n"));
+        assert_eq!(change(&|p| p.hide_place("recent:///", false)).as_deref(), Some("preview=0\nhide=\n"));
         assert!(Prefs::load().hide.is_empty());
         // The system's changes count for what the user never changed.
         put(&sys, Some("preview=1\nsort=size\nhide=x\n"));
@@ -179,18 +204,35 @@ mod tests {
         let p = Prefs::load();
         assert_eq!((p.view, p.sort, p.format, p.menu_radius, p.hide.join(" ")), (View::Icons, SortBy::Modified, 1, 9.0, "computer:///".into()));
         assert_eq!(change(&|_| {}).as_deref(), Some(full));
-        assert_eq!(change(&|p| { p.zoom = 5; p.hide.push("trash:///".into()); }).unwrap(), full.replace("zoom=4", "zoom=5") + "hide=trash:///\n");
+        assert_eq!(change(&|p| { p.zoom = 5; p.hide_place("trash:///", true); }).unwrap(), full.replace("zoom=4", "zoom=5") + "hide=trash:///\n");
         // The chooser has what it changes to itself, and the window's otherwise.
         let f = qingqi::config_dir().join("bowu/chooser");
         put(&f, None);
         let mut c = Prefs::load_chooser();
         assert_eq!((c.view, c.sort, c.zoom, c.hide.len()), (View::Icons, SortBy::Modified, 5, 2));
         c.folder = "file:///x".into();
-        c.hide.clear();
         c.save();
         assert_eq!(std::fs::read_to_string(&f).unwrap(), "folder=file:///x\n");
+        // What's hidden is the same for both, and each only changes its own part of it.
+        let mut w = Prefs::load();
+        c.hide_place("a:///", true);
+        w.hide_place("trash:///", false);
+        assert_eq!((w.hide.join(" "), Prefs::load().hide, Prefs::load_chooser().hide), ("computer:/// a:///".into(), w.hide.clone(), w.hide.clone()));
+        assert_eq!((c.hide.len(), { c.reload_hide(); c.hide.clone() }), (3, w.hide.clone()));
+        assert_eq!(std::fs::read_to_string(&f).unwrap(), "folder=file:///x\n");
+        // A link to a file that isn't there yet stays one. In a folder that isn't there nothing can be written, but it counts until another window says something.
+        let real = own.with_file_name("elsewhere");
+        for (to, ok) in [("elsewhere", true), ("none/x", false)] {
+            put(&own, None);
+            std::os::unix::fs::symlink(to, &own).unwrap();
+            let mut p = Prefs::load();
+            for k in ["b:///", "c:///"] { p.hide_place(k, true); }
+            p.reload_hide();
+            assert!(own.is_symlink() && real.exists() == ok && p.hide.ends_with(&["b:///".into(), "c:///".into()]) && Prefs::load().hide.contains(&"c:///".into()) == ok, "{to}");
+            std::fs::remove_file(&real).ok();
+        }
+        put(&own, None);
         for p in [&f, &sys] { std::fs::remove_file(p).unwrap(); }
-        match old { Some(o) => std::fs::write(&own, o).unwrap(), None => put(&own, None) }
     }
     /// Thunar's are the user's own. They count until there's a file, and then they're in it.
     #[test]
@@ -200,6 +242,9 @@ mod tests {
         assert_eq!((p.view, p.sort, p.desc, p.hide.join(" ")), (View::List, SortBy::Size, false, "trash:///".into()));
         let new: Vec<&str> = p.now().iter().filter(|n| !p.said.contains(n)).map(|n| n.0).collect();
         assert_eq!(new, ["view", "sort"]);
+        // An address with a slash too many is the same place.
+        let s = |s: &str| Prefs::from(&Settings::default(), Some(&x.replace("trash:///", s))).hide.concat();
+        assert_eq!([s("file:///a%20b/"), s("smb://x/")], ["file:///a%20b", "smb://x/"]);
         assert_eq!(Prefs::from(&Settings::default(), None).now(), Prefs::fresh().now());
     }
 }

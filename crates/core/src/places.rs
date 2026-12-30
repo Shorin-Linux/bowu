@@ -36,7 +36,7 @@ impl Place {
             // /dev/sdb1 is another stick tomorrow.
             (Some(d), _) | (_, Target::Device(d)) if d.starts_with("/dev/") => format!("drive:{}", drives::lasting(&self.label)),
             (Some(d), _) => d.clone(),
-            (_, Target::Dir(p)) => crate::to_uri(p),
+            (_, Target::Dir(p)) => uri(p),
             (_, Target::Trash) => "trash:///".into(),
             (_, Target::Recent) => "recent:///".into(),
             (_, Target::Remote(u)) => crate::remote::address(u).uri,
@@ -105,6 +105,7 @@ pub fn is_folder(name: &str) -> bool { name.starts_with("~/") || USER_DIRS.iter(
 /// Those there are, with their icon, each once. One that's gone or turned off isn't there.
 fn folders(special: &[(PathBuf, &'static str, &'static str)], names: &[String]) -> Vec<(PathBuf, &'static str)> {
     let mut v: Vec<(PathBuf, &'static str)> = vec![];
+    let near = crate::remote::Near::now();
     for n in names {
         let p = match n.strip_prefix("~/") {
             Some(r) => crate::home().join(r.trim_matches('/')),
@@ -112,14 +113,14 @@ fn folders(special: &[(PathBuf, &'static str, &'static str)], names: &[String]) 
         };
         let known = special.iter().find(|s| s.0 == p);
         // Home and the desktop are there anyway.
-        if p == crate::home() || known.is_some_and(|s| s.1 == "user-desktop") || v.iter().any(|o| o.0 == p) || !p.is_dir() { continue; }
+        if p == crate::home() || known.is_some_and(|s| s.1 == "user-desktop") || v.iter().any(|o| o.0 == p) || !near.there(&p) { continue; }
         let icon = known.map_or("folder-symbolic", |s| s.2);
         v.push((p, icon));
     }
     v
 }
 /// Whether the sidebar has this folder without a bookmark too.
-pub fn has_folder(special: &[(PathBuf, &'static str, &'static str)], names: &[String], uri: &str) -> bool { folders(special, names).iter().any(|f| crate::to_uri(&f.0) == uri) }
+pub fn has_folder(special: &[(PathBuf, &'static str, &'static str)], names: &[String], uri: &str) -> bool { folders(special, names).iter().any(|f| self::uri(&f.0) == uri) }
 
 pub fn bookmarks_file() -> PathBuf { crate::config_dir().join("gtk-3.0/bookmarks") }
 
@@ -138,7 +139,7 @@ type Lined = (Place, Option<usize>);
 fn plain(special: &[(PathBuf, &'static str, &'static str)], folders: &[(PathBuf, &'static str)], bookmarks: &str) -> Vec<Lined> {
     let home = crate::home();
     let mut v = vec![place(tr("Computer", "计算机"), "computer-symbolic", Target::Remote("computer:///".into())), place(home.file_name().unwrap_or_default().to_string_lossy(), "user-home-symbolic", Target::Dir(home.clone()))];
-    if let Some((p, _, icon)) = special.iter().find(|d| d.1 == "user-desktop").filter(|d| d.0.is_dir()) {
+    if let Some((p, _, icon)) = special.iter().find(|d| d.1 == "user-desktop").filter(|d| crate::remote::Near::now().there(&d.0)) {
         let name = p.file_name().unwrap_or_default().to_string_lossy();
         v.push(place(called(&name).unwrap_or_else(|| name.into_owned()), icon, Target::Dir(p.clone())));
     }
@@ -166,6 +167,9 @@ fn plain(special: &[(PathBuf, &'static str, &'static str)], folders: &[(PathBuf,
     }
     v
 }
+
+/// A folder's address the way places are told apart: a slash at the end makes no other folder of it.
+pub fn uri(p: &Path) -> String { crate::to_uri(p.components().as_path()) }
 
 /// What the order calls it. A folder can be a bookmark besides being there anyway.
 fn name(p: &Lined) -> String { format!("{}{}", if p.1.is_none() { "*" } else { "" }, p.0.key()) }
@@ -250,8 +254,9 @@ pub(crate) fn replace(f: &Path, s: &str) -> std::io::Result<()> { put(f, s.as_by
 pub fn replace_soon(f: &Path, s: &[u8]) -> std::io::Result<()> { put(f, s, false) }
 fn put(f: &Path, s: &[u8], wait: bool) -> std::io::Result<()> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-    // A link stays one.
-    let f = f.canonicalize().unwrap_or_else(|_| f.to_owned());
+    // A link stays one, even if there's nothing yet where it leads.
+    let mut f = f.canonicalize().unwrap_or_else(|_| f.to_owned());
+    for _ in 0..40 { let Ok(to) = std::fs::read_link(&f) else { break }; f = f.parent().unwrap_or(Path::new("")).join(to); }
     let mode = match std::fs::OpenOptions::new().write(true).open(&f) { Ok(o) => Some(o.metadata()?.permissions()), Err(e) if e.kind() == std::io::ErrorKind::NotFound => None, Err(e) => return Err(e) };
     let part = f.with_file_name(format!(".{}.{}", f.file_name().unwrap_or_default().to_string_lossy(), std::process::id()));
     let write = || { let mut o = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(mode.as_ref().map_or(0o666, |m| m.mode() & 0o777)).open(&part)?; o.write_all(s)?; if let Some(m) = mode { o.set_permissions(m)?; } if wait { o.sync_all() } else { Ok(()) } };
@@ -288,11 +293,11 @@ fn write_bookmarks(s: &str) -> std::io::Result<()> {
 }
 
 /// Whether this bookmark is for `uri`, which has no password. Another program may have put one in the bookmark.
-fn is_for(line: &str, uri: &str) -> bool { line.split(' ').next().is_some_and(|u| u == uri || u.contains('@') && crate::remote::address(u).uri == uri) }
+fn is_for(line: &str, uri: &str) -> bool { line.split(' ').next().is_some_and(|u| u == uri || crate::from_uri(u).is_some_and(|p| self::uri(&p) == uri) || u.contains('@') && crate::remote::address(u).uri == uri) }
 
 pub fn add_bookmark(p: &Path) -> std::io::Result<()> {
     let mut s = match std::fs::read_to_string(bookmarks_file()) { Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(), r => r? };
-    let uri = crate::to_uri(p);
+    let uri = uri(p);
     if s.lines().any(|l| is_for(l, &uri)) { return Ok(()); }
     if !s.is_empty() && !s.ends_with('\n') { s.push('\n'); }
     s.push_str(&uri);
@@ -481,6 +486,11 @@ mod tests {
         for s in ["much longer than before", "short", ""] { replace(&l, s).unwrap(); assert_eq!(std::fs::read_to_string(&f).unwrap(), s); }
         assert!(replace(&d.path().join("real/none"), "x").is_err());
         dir(0o700);
+        // A link to where nothing is yet, by way of another one, and to a folder that isn't there.
+        for (l, to) in [("one", "real/two"), ("real/two", "new"), ("lost", "nowhere/f")] { std::os::unix::fs::symlink(to, d.path().join(l)).unwrap(); }
+        replace(&d.path().join("one"), "x").unwrap();
+        assert!(d.path().join("one").is_symlink() && f.with_file_name("two").is_symlink() && std::fs::read_to_string(f.with_file_name("new")).unwrap() == "x");
+        assert!(replace(&d.path().join("lost"), "x").is_err() && d.path().join("lost").is_symlink());
         assert_eq!([filled(b"a\n", 5), filled(b"abc", 2), filled(b"", 1)], [&b"a\n\n\n\n"[..], b"abc", b"\n"]);
         // One that can't be written after all: what's there stays.
         std::fs::write(&f, "old").unwrap();
