@@ -965,7 +965,7 @@ mod tests {
             let p = Progress::default();
             let mut disk = Disk::new(&dir, &p);
             let mut old = aside(&d, &dir.join("d"), &disk).unwrap();
-            if refused { fs::set_permissions(d.join("3"), fs::Permissions::from_mode(0)).unwrap(); }
+            if refused { fs::set_permissions(d.join("3"), fs::Permissions::from_mode(0o0)).unwrap(); }
             let (mut r, mut back) = (Report::default(), Back::default());
             let done = one(Kind::Copy, &d, &dir, Conflict::Replace, &mut disk, |_| false, &mut old);
             if refused { assert!(done.is_err()); back.put(old, disk.half.take(), &mut r); fs::set_permissions(d.join("3"), fs::Permissions::from_mode(0o600)).unwrap(); }
@@ -992,7 +992,7 @@ mod tests {
             assert!(d.target::<()>(Err(io::Error::from_raw_os_error(n))).is_err());
             assert_eq!((d.lost, d.full), (lost, full));
         }
-        fs::set_permissions(a.path().join("003"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(a.path().join("003"), fs::Permissions::from_mode(0o0)).unwrap();
         let all: Vec<PathBuf> = (0..6).map(|i| a.path().join(if i == 1 { "missing".into() } else { format!("{i:03}") })).collect();
         if rustix::process::getuid().is_root() { return; }
         let rep = go(Kind::Move, &all, &b.path().join("in"), Conflict::KeepBoth);

@@ -388,6 +388,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::approx_constant)] // As the examples have it, with just these digits.
     fn dates_are_dates() {
         for (code, v, want) in [
             (usual(14), 45321.0, "2024/1/30"), (usual(31), 46384.0, "2026年12月28日"), (usual(57), 46384.0, "2026年12月"), (usual(58), 46384.0, "12月28日"), (usual(22), 46384.5, "2026/12/28 12:00"), (usual(20), 0.375, "9:00"), (usual(46), 1.5, "36:00:00"), (usual(45), 0.001, "01:26"),
