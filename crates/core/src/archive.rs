@@ -222,7 +222,7 @@ fn entry(name: String, mode: u32, size: u64, time: Option<i64>, sort: bool) -> E
     // Every link may be run, which says nothing about what it leads to.
     let mode = if is_link { 0o120644 } else { mode };
     let mime = if is_dir { "inode/directory" } else if sort { crate::mime::of_name(name.rsplit('/').next().unwrap_or_default()) } else { "" };
-    Entry { path: PathBuf::new(), is_dir, is_link, size, modified: time.filter(|t| *t > 0).and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t as u64))), mode, mime, name }
+    Entry { path: PathBuf::new(), is_dir, is_link, far: false, size, modified: time.filter(|t| *t > 0).and_then(|t| SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(t as u64))), mode, mime, name }
 }
 impl Folder {
     /// What `Found::pack` made, for the archive at `at`. None if it isn't that.
@@ -255,7 +255,9 @@ fn reason(out: &str) -> String {
 /// folder. Never writes over anything. Returns what it made, which can be something even on failure.
 pub fn extract(a: &Path, here: bool, password: Option<&str>, p: &Progress) -> (Vec<PathBuf>, Option<Failed>) {
     let other = |e: String| (vec![], Some(Failed::Other(e)));
-    let (Some(dir), Some(name)) = (a.parent(), a.file_name()) else { return other("不能解压这个位置".into()) };
+    // What a link without a name of its own leads to: how it's unpacked goes by that, and so does what comes of it.
+    let from = crate::mime::named(a);
+    let (Some(dir), Some(name), a) = (a.parent(), from.file_name(), &*from) else { return other("不能解压这个位置".into()) };
     let name = name.to_string_lossy().into_owned();
     let mime = crate::mime::of_name(&name);
     let single = SINGLE.contains(&mime);
@@ -521,6 +523,19 @@ mod tests {
         assert_eq!((l.entries[0].name.as_str(), l.entries[1].name.as_str(), l.more), ("/usr/bin/last", "/usr/share/d0/0", 199_992));
     }
 
+    #[test]
+    fn a_link_unpacks_as_what_it_leads_to() {
+        if seven().is_none() && bsdtar().is_none() { return; }
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path().canonicalize().unwrap();
+        for f in ["away/资料/a.txt", "here/x"] { let f = d.join(f); fs::create_dir_all(f.parent().unwrap()).unwrap(); fs::write(f, "x").unwrap(); }
+        if !Command::new("tar").arg("-czf").arg(d.join("away/new.tar.gz")).arg("-C").arg(d.join("away")).arg("资料").status().is_ok_and(|s| s.success()) { return; }
+        std::os::unix::fs::symlink("../away/new.tar.gz", d.join("here/latest")).unwrap();
+        // All the way, not only to the tar, next to the link and named after the archive.
+        let (made, e) = extract(&d.join("here/latest"), false, None, &Progress::default());
+        assert!(e.is_none() && made == [d.join("here/new")] && d.join("here/new/资料/a.txt").is_file(), "{made:?}");
+        assert!(d.join("here/latest").is_symlink());
+    }
     #[test]
     fn what_a_package_says_fills_the_gaps() {
         let h = "0123456789abcdef0123456789abcdef";

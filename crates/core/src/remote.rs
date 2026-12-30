@@ -135,7 +135,7 @@ fn parse_list(s: &str) -> Vec<Entry> {
     s.lines().filter_map(|l| {
         let (_, attrs) = l.split_once("standard::display-name=")?;
         let (name, target) = attrs.split_once(" standard::target-uri=")?;
-        Some(Entry { name: name.into(), path: target.trim().into(), is_dir: true, is_link: false, size: 0, modified: None, mode: 0, mime: "inode/directory" })
+        Some(Entry { name: name.into(), path: target.trim().into(), is_dir: true, is_link: false, far: true, size: 0, modified: None, mode: 0, mime: "inode/directory" })
     }).collect()
 }
 

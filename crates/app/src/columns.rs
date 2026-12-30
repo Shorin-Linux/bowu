@@ -489,7 +489,7 @@ impl App {
 
     /// How many things a folder has, once that's known. Asking starts counting.
     fn count(&self, e: &Entry) -> Option<usize> {
-        if is_remote(&e.path) || !self.tab().loc.real() { return None; }
+        if e.far || !self.tab().loc.real() { return None; }
         let mut known = self.counts.known.borrow_mut();
         let old = known.get(&e.path).copied();
         let pick = |n: (usize, usize)| if self.prefs.hidden { n.1 } else { n.0 };
@@ -683,7 +683,7 @@ pub fn status(s: &App) -> String {
 mod tests {
     use super::*;
 
-    fn entry(p: &str) -> Entry { let p = PathBuf::from(p); Entry { name: p.file_name().unwrap().to_string_lossy().into_owned(), is_dir: p.extension().is_none(), path: p, is_link: false, size: 1, modified: None, mode: 0, mime: "" } }
+    fn entry(p: &str) -> Entry { let p = PathBuf::from(p); Entry { name: p.file_name().unwrap().to_string_lossy().into_owned(), is_dir: p.extension().is_none(), path: p, is_link: false, far: false, size: 1, modified: None, mode: 0, mime: "" } }
     /// A tab showing these names in a folder.
     fn list(t: &mut Tab, dir: &str, names: &str) {
         t.loc = Loc::Dir(dir.into());

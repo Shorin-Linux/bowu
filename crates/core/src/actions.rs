@@ -58,28 +58,11 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
 
 // Pictures and video
 
-/// Which pictures ImageMagick may read, by where it says so inside. Left to find out itself, it would run whatever is in there,
-/// so that PostScript named .png starts Ghostscript. Nothing that ends up there is listed.
-const KINDS: [(usize, &[u8], &str); 80] = [
-    (0, b"\x89PNG\r\n\x1a\n", "png"), (0, b"\xff\xd8\xff", "jpeg"), (8, b"WEBP", "webp"), (0, b"GIF8", "gif"),
-    (4, b"ftypavif", "avif"), (4, b"ftypavis", "avif"), (4, b"ftypavci", "avci"), (4, b"ftypheic", "heic"), (4, b"ftypheix", "heic"), (4, b"ftyphevc", "heic"), (4, b"ftypheim", "heic"), (4, b"ftypheis", "heic"), (4, b"ftyphevm", "heic"), (4, b"ftyphevs", "heic"), (4, b"ftypmif1", "heic"), (4, b"ftypmsf1", "heic"),
-    (0, b"\0\0\0\x0cJXL \r\n\x87\n", "jxl"), (0, b"\xff\x0a", "jxl"), (0, b"BM", "bmp"), (0, b"BA", "bmp"), (0, b"CI", "bmp"), (0, b"CP", "bmp"), (0, b"IC", "bmp"), (0, b"PT", "bmp"),
-    // Raw photos first, as some of them begin like a TIFF. Canon's CR2 goes as one: that gives the finished picture in there.
-    (4, b"ftypcrx ", "cr3"), (0, b"II\x1a\0\0\0HEAPCCDR", "crw"), (0, b"\0MRM", "mrw"), (0, b"IIRO\x08\0\0\0", "orf"), (0, b"FUJIFILMCCD-RAW ", "raf"), (0, b"IIU\0\x18\0\0\0", "rw2"), (0, b"IIU\0\x08\0\0\0", "raw"), (0, b"MM\0*\0\0\0\x12APPLEDNG", "raw"),
-    (0, b"II*\0", "tiff"), (0, b"MM\0*", "tiff"), (0, b"II+\0\x08\0\0\0", "tiff64"), (0, b"MM\0+\0\x08\0\0", "tiff64"),
-    (1, b"?xml", "svg"), (1, b"?XML", "svg"), (1, b"svg", "svg"), (1, b"SVG", "svg"),
-    (0, b"8BPS", "psd"), (0, b"8BPB", "psb"), (0, b"gimp xcf", "xcf"), (0, b"\0\0\0\x0cjP  \r\n\x87\n", "jp2"), (0, b"\xff\x4f\xff\x51", "j2k"), (0, b"\r\n\x87\n", "jpc"),
-    (0, b"v/1\x01", "exr"), (0, b"#?RADIANCE", "hdr"), (0, b"#?RGBE", "hdr"), (0, b"DDS ", "dds"), (0, b"qoif", "qoi"), (0, b"farbfeld", "farbfeld"),
-    (0, b"P1", "pbm"), (0, b"P4", "pbm"), (0, b"P2", "pgm"), (0, b"P5", "pgm"), (0, b"P3", "ppm"), (0, b"P6", "ppm"), (0, b"P7", "pam"), (0, b"PF", "pfm"), (0, b"Pf", "pfm"), (0, b"PH", "phm"), (0, b"Ph", "phm"),
-    (0, b"\n\x02", "pcx"), (0, b"\n\x05", "pcx"), (0, b"\x01\xda", "sgi"), (0, b"\x59\xa6\x6a\x95", "sun"), (0, b"R\xcc", "rle"), (0, b"#define", "xbm"), (1, b"* XPM *", "xpm"),
-    (0, b"SDPX", "dpx"), (0, b"XPDS", "dpx"), (0, b"\x80\x2a\x5f\xd7", "cin"), (0, b"SIMPLE", "fits"), (0, b"\xab\x01", "viff"), (0, b"\x8bJNG\r\n\x1a\n", "jng"), (0, b"\x8aMNG\r\n\x1a\n", "mng"), (0, b"AT&TFORM", "djvu"), (2048, b"PCD_", "pcd"), (8, b"ILBM", "ilbm"),
-];
-
 /// What a picture really is, whatever its name says.
 fn kind(f: &File) -> Result<&'static str, String> {
     let mut b = [0; 2052];
     let n = f.read_at(&mut b, 0).map_err(plain)?;
-    KINDS.iter().find(|(at, m, _)| b[..n].get(*at..).is_some_and(|b| b.starts_with(m))).map(|k| k.2).ok_or("无法读取图片".into())
+    crate::mime::picture(&b[..n]).ok_or("无法读取图片".into())
 }
 
 const SRGB: &[u8] = include_bytes!("srgb.icc");

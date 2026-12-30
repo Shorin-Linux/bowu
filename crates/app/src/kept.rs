@@ -9,7 +9,6 @@ use bowu_core::archive;
 use bowu_core::list::{Entry, SortBy};
 use bowu_core::mime::is_a;
 use bowu_core::office::kind as office_kind;
-use bowu_core::remote::is_remote;
 
 use crate::preview::{Content, Spot};
 
@@ -30,7 +29,7 @@ impl Stamp {
     /// What nothing is kept of isn't asked for one, as each is a trip over the network where the file is far away.
     pub fn for_entry(e: &Entry) -> Option<Self> {
         let image = e.mime.starts_with("image/");
-        let worth = !e.is_dir && (image || !is_remote(&e.path) && (office_kind(e.mime).is_some() || !is_a(e.mime, "text/plain")));
+        let worth = !e.is_dir && (image || !e.far && (office_kind(e.mime).is_some() || !is_a(e.mime, "text/plain")));
         worth.then(|| Self::of(&e.path)).flatten()
     }
     /// None where one file doesn't say it all. Not to be called where waiting matters.

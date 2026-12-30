@@ -218,7 +218,7 @@ fn status_text(s: &App) -> String {
     let sel: Vec<&Entry> = if t.selected.is_empty() { vec![] } else { s.shown().filter(|e| t.selected.contains(&e.path)).collect() };
     let (dirs, size) = (sel.iter().any(|e| e.is_dir), sel.iter().filter(|e| !e.is_dir).map(|e| e.size).sum::<u64>());
     // Counting over the network would take ages.
-    let local = t.loc.real() && !sel.iter().any(|e| bowu_core::remote::is_remote(&e.path));
+    let local = t.loc.real() && !sel.iter().any(|e| e.far);
     let mut p = vec![];
     if let Some(n) = s.said() { p.push(n.to_owned()); }
     if let [e] = &sel[..] {
@@ -488,7 +488,7 @@ fn many_text(s: &App) -> String {
     let t = s.tab();
     if s.ui.pane.is_none() || s.columns() || t.selected.len() < 2 || matches!(t.loc, Loc::Net(_)) { return String::new(); }
     let (mut size, mut dirs, mut far) = (0, false, false);
-    for e in s.shown().filter(|e| t.selected.contains(&e.path)) { if e.is_dir { dirs = true; far |= bowu_core::remote::is_remote(&e.path); } else { size += e.size; } }
+    for e in s.shown().filter(|e| t.selected.contains(&e.path)) { if e.is_dir { dirs = true; far |= e.far; } else { size += e.size; } }
     // Counting over the network would take ages.
     if far { return String::new(); }
     match if dirs { s.folder_size() } else { Some((0, 0)) } { Some((b, _)) => format!("共 {}", qingqi::human_size(b + size)), None => "正在计算大小…".into() }

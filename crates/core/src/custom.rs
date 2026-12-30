@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn shown_only_where_it_fits() {
-        let e = |name: &str, mime: &'static str| Entry { name: name.into(), path: format!("/x/{name}").into(), is_dir: mime == "inode/directory", is_link: false, size: 0, modified: None, mode: 0, mime };
+        let e = |name: &str, mime: &'static str| Entry { name: name.into(), path: format!("/x/{name}").into(), is_dir: mime == "inode/directory", is_link: false, far: false, size: 0, modified: None, mode: 0, mime };
         let mut a = Action { command: "x %f".into(), patterns: "*.TXT; r?.md".into(), types: [false, false, false, true, false, false], ..Default::default() };
         let (t, m, d) = (e("a.txt", "text/plain"), e("r1.md", "text/markdown"), e("a.txt", "inode/directory"));
         assert!(a.fits(&[t.clone()]) && a.fits(&[m.clone()]) && !a.fits(&[d]) && !a.fits(&[e("a.c", "text/x-c")]) && !a.fits(&[]));

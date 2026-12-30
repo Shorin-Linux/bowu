@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::LazyLock;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::time::SystemTime;
 
 struct Maker { exec: Vec<String>, mimes: Vec<String> }
@@ -32,8 +33,9 @@ pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large
     let f = dir.join(if large { format!("512-{name}") } else { name.into() });
     if let Some(f) = ["large", "x-large", "xx-large"][large as usize..].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([f.clone()]).find(|f| current(f)) { return Some(f); }
     std::fs::create_dir_all(&dir).ok()?;
-    // Written aside first, so a half-made preview is never picked up.
-    let part = dir.join(format!("{name}.{}{}.png", std::process::id(), if large { "-512" } else { "" }));
+    // Written aside first, so a half-made preview is never picked up. Two links to one file may have it made at the same time.
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let part = dir.join(format!("{name}.{}-{}.png", std::process::id(), NEXT.fetch_add(1, Relaxed)));
     let made = MAKERS.iter().filter(|m| m.mimes.iter().any(|x| x == mime)).any(|m| {
         let mut c = Command::new("timeout");
         c.args(["20", &m.exec[0]]);

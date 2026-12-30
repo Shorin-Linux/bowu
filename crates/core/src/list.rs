@@ -8,6 +8,8 @@ pub struct Entry {
     pub path: PathBuf,
     pub is_dir: bool,
     pub is_link: bool,
+    /// Reading it means a trip over the network, also where that's only what a link leads to.
+    pub far: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
     pub mode: u32,
@@ -22,11 +24,18 @@ impl Entry {
         let own = fs::symlink_metadata(&path)?;
         let is_link = own.file_type().is_symlink();
         // A link to a folder opens as one; a broken link still shows up as a file.
-        let m = if is_link { fs::metadata(&path).unwrap_or(own) } else { own };
+        let (m, real) = if is_link { follow(&path).unwrap_or((own, None)) } else { (own, None) };
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned();
-        let mime = if m.is_dir() { "inode/directory" } else { crate::mime::of_file(&path, &name, &m) };
-        Ok(Entry { is_dir: m.is_dir(), is_link, size: m.len(), modified: m.modified().ok(), mode: m.permissions().mode(), mime, name, path })
+        let mime = if m.is_dir() { "inode/directory" } else { crate::mime::of_file(&path, &name, real.as_deref(), &m) };
+        Ok(Entry { is_dir: m.is_dir(), is_link, far: crate::remote::is_remote(real.as_deref().unwrap_or(&path)), size: m.len(), modified: m.modified().ok(), mode: m.permissions().mode(), mime, name, path })
     }
+}
+
+/// What a link leads to in the end, and where that is. The kernel goes there once and nothing gets opened, so it takes no longer than asking for the first alone.
+pub(crate) fn follow(p: &Path) -> io::Result<(fs::Metadata, Option<PathBuf>)> {
+    use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
+    let f = fs::File::options().read(true).custom_flags(rustix::fs::OFlags::PATH.bits() as i32).open(p)?;
+    Ok((f.metadata()?, fs::read_link(format!("/proc/self/fd/{}", f.as_raw_fd())).ok()))
 }
 
 /// Every entry of `dir`, hidden ones too, unsorted.
@@ -90,6 +99,32 @@ pub fn natural(a: &str, b: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_link_is_what_it_leads_to() {
+        use crate::mime::{UNKNOWN, named, of_name};
+        let t = tempfile::tempdir().unwrap();
+        // Where that really is, as the kernel says it.
+        let d = t.path().canonicalize().unwrap();
+        let film = b"\0\0\0\x20ftypisom\0\0\x02\0";
+        fs::create_dir(d.join("dir.mp4")).unwrap();
+        fs::create_dir(d.join("away")).unwrap();
+        for (n, b) in [("a.mp4", &b"no film"[..]), ("away/b.md", b"# x"), ("bare", film), ("odd.zzz", b"\0\x01"), ("empty.mp3", b""), ("nothing", b"")] { fs::write(d.join(n), b).unwrap(); }
+        rustix::fs::mkfifoat(rustix::fs::CWD, d.join("pipe.mp4"), rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR).unwrap();
+        let link = |to: &str, n: &str| std::os::unix::fs::symlink(to, d.join(n)).unwrap();
+        for (to, n) in [("a.mp4", "one"), ("one", "two"), ("away/b.md", "three"), ("a.mp4", "own.txt"), ("own.txt", "past"), ("bare", "inside"), ("odd.zzz", "odd"), ("empty.mp3", "empty"), ("nothing", "none"), ("gone.mp4", "broken"), ("loop", "loop"), ("dir.mp4", "folder"), ("pipe.mp4", "pipe"), ("/dev/null", "device")] { link(to, n); }
+        let of = |n: &str| Entry::read(d.join(n)).unwrap();
+        for (n, like) in [("one", "a.mp4"), ("two", "a.mp4"), ("three", "a.md"), ("own.txt", "a.txt"), ("past", "a.mp4"), ("inside", "a.mp4"), ("bare", "a.mp4"), ("empty", "a.mp3")] { assert_eq!((n, of(n).mime), (n, of_name(like))); }
+        for n in ["odd", "none", "broken", "loop", "pipe", "device"] { assert_eq!((n, of(n).mime), (n, UNKNOWN)); }
+        assert!(of("folder").is_dir && of("folder").mime == "inode/directory" && of("one").is_link && !of("one").is_dir && of("broken").is_link);
+        assert_eq!([of("one"), of("bare")].map(|e| (e.size, e.far)), [(7, false), (film.len() as u64, false)]);
+        // Its own name is enough, or there is none to be had.
+        assert_eq!(["two", "own.txt", "bare", "broken", "loop"].map(|n| named(&d.join(n))), ["a.mp4", "own.txt", "bare", "broken", "loop"].map(|n| d.join(n)));
+        // It leads elsewhere from one moment to the next.
+        fs::remove_file(d.join("one")).unwrap();
+        link("away/b.md", "one");
+        assert_eq!((of("two").mime, of("two").size), (of_name("a.md"), 3));
+    }
     #[test]
     fn numbers_sort_as_numbers() {
         let mut v = vec!["b10", "B2", "a", "b02x", "b2"];

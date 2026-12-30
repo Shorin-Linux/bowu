@@ -16,7 +16,7 @@ use bowu_core::mime::{describe, is_a};
 use bowu_core::office::{End, kind as office_kind};
 use bowu_core::peek::{self, Folder, Pack, Text};
 use bowu_core::archive::{self, UNSIZED};
-use bowu_core::{remote::is_remote, thumbs};
+use bowu_core::thumbs;
 use qingqi::human_size;
 use qingqi::el::{Cut, col, el, picture, row, text};
 use qingqi::font::Style;
@@ -128,8 +128,9 @@ fn thumbnail(e: &Entry, stop: &AtomicBool) -> Option<PathBuf> {
         std::thread::sleep(Duration::from_millis(40));
         if stop.load(Relaxed) { return None; }
     };
-    let name = crate::state::thumb_name(&e.path);
-    thumbs::get(&e.path, e.mime, e.modified, &name, true).or_else(|| thumbs::get(&e.path, e.mime, e.modified, &name, false))
+    let p = crate::state::itself(&e.path);
+    let name = crate::state::thumb_name(&p);
+    thumbs::get(&p, e.mime, e.modified, &name, true).or_else(|| thumbs::get(&p, e.mime, e.modified, &name, false))
 }
 
 /// Looks at a file, on another thread. None when it was told to stop.
@@ -138,7 +139,7 @@ fn load(q: &Ask) -> Option<(Entry, Loaded)> {
     let old = &q.entry;
     // It may have changed since it was listed. In the trash it has another name than on screen.
     let e = match Entry::read(old.path.clone()) { Ok(e) => Entry { name: old.name.clone(), ..e }, Err(x) => return Some((old.clone(), if old.is_dir { Loaded::Shut(x.to_string()) } else { Loaded::Note(why(x)) })) };
-    let far = is_remote(&e.path);
+    let far = e.far;
     let one = |l| Some((e.clone(), l));
     if e.is_dir {
         let (by, down, hidden) = q.order;
@@ -189,7 +190,7 @@ impl App {
         let (now, k) = (Instant::now(), self.scale.get());
         let key = Key { path: e.path.clone(), modified: e.modified, size: e.size, mode: e.mode, order: (e.is_dir || archive::is_packed(e.mime)).then(|| self.order_for(&e)), room: px };
         // Finding out whether that's still right takes no time, so there's nothing to wait for. Far away it can take for ever.
-        let known = !is_remote(&e.path) && self.spot(at).want.as_ref().is_none_or(|w| w.0.path != e.path) && self.previews.find(&e, &self.made_for(&e, at, px, at == Spot::Over)).is_some();
+        let known = !e.far && self.spot(at).want.as_ref().is_none_or(|w| w.0.path != e.path) && self.previews.find(&e, &self.made_for(&e, at, px, at == Spot::Over)).is_some();
         let v = self.spot(at);
         // Only pictures are made for the room there is.
         if let (Some((k, _)), Some(s)) = (&mut v.want, &v.shown) && v.late.is_none() && !matches!(s.content, Content::Wait | Content::Picture(..)) { k.room = px; }
@@ -231,7 +232,7 @@ impl App {
         // The addresses of a place only gvfs can list aren't files.
         if matches!(self.tab().loc, Loc::Net(_)) { return self.spot(at).show(e, Content::Plain); }
         // The folder on screen is watched already.
-        let watch = !is_remote(&e.path) && (e.is_dir || e.path.parent() != self.dir().as_deref() || self.tab().search.is_some());
+        let watch = !e.far && (e.is_dir || e.path.parent() != self.dir().as_deref() || self.tab().search.is_some());
         // Otherwise the old one goes when the new one is there.
         if !watch { let old = self.spot(at).watch.take(); self.unwatch(old); }
         let (watcher, send) = (self.watcher.clone(), self.sender());

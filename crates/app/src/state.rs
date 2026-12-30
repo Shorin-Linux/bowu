@@ -15,6 +15,7 @@ use bowu_core::places::{self, Place, Target};
 use qingqi::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
+use bowu_core::mime::{UNKNOWN, named, of_name};
 use bowu_core::{archive, custom, drives, thumbs};
 use qingqi::watch;
 use qingqi::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
@@ -953,7 +954,14 @@ impl App {
             filter.focused = true;
             self.dialog = Some(Dialog::OpenWith { mime: e.mime, paths: vec![e.path.clone()], filter, default: false });
         }
-        else { self.check("打不开文件", apps::open(std::slice::from_ref(&e.path))); }
+        else { self.hand_over(e.path.clone()); }
+    }
+    /// Has the default program for its type open it. That's found by name too, so a link without one is opened as what it leads to.
+    fn hand_over(&mut self, p: PathBuf) {
+        const FAILED: &str = "打不开文件";
+        if of_name(&p.file_name().unwrap_or_default().to_string_lossy()) != UNKNOWN || !p.is_symlink() { return self.check(FAILED, apps::open(&[p])); }
+        // Where it leads may be slow to answer.
+        self.spawn(move || apps::open(&[named(&p)]).err().map(|e| Msg::Error(FAILED.into(), e)));
     }
 
     /// Whether a double click runs it. What opens AppImages, such as an installer, comes first. The menu still runs one.
@@ -969,7 +977,7 @@ impl App {
         // Each opens in the default app for its own type.
         let (packed, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| !launch && archive::is_archive(f.mime));
         self.extract(packed.into_iter().map(|f| f.path).collect(), false, None);
-        for f in files { self.check("打不开文件", apps::open(&[f.path])); }
+        for f in files { self.hand_over(f.path); }
     }
 
     pub fn open_place(&mut self, t: &Target, to: Goes) {
@@ -1792,7 +1800,7 @@ impl App {
     /// `rough` is whether one of another size does until the right one is there.
     fn thumb_now(&self, e: &Entry, size: f32, ask: Turn, rough: bool) -> Option<Rc<Pixels>> {
         // Every byte of a remote file comes over the wire.
-        let limit = if !remote::is_remote(&e.path) { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
+        let limit = if !e.far { 4 << 30 } else if e.mime.starts_with("image/") { 20 << 20 } else { 0 };
         if e.is_dir || e.size == 0 || e.size > limit || matches!(self.tab().loc, Loc::Net(_)) { return None; }
         if !e.mime.starts_with("image/") && !*self.previewed.borrow_mut().entry(e.mime).or_insert_with(|| thumbs::supported(e.mime)) { return None; }
         match self.thumbs.borrow().get(&e.path) {
@@ -1807,7 +1815,7 @@ impl App {
                     if rough.is_some() { self.finer.borrow_mut().push(key); } else { let id = self.ask_pic(key, 1); self.bare.borrow_mut().insert(id); }
                     return rough;
                 }
-                if ask == Turn::Later && self.rests() && (key.0 != e.path || !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
+                if ask == Turn::Later && self.rests() && (key.0 != e.path && !e.is_link || !self.far(&e.path)) { self.wishes.borrow_mut().1.push((key.0, px)); }
                 return rough;
             }
             _ => {}
@@ -1950,7 +1958,7 @@ impl App {
         if self.tab().stale { self.load(false); }
         // Nothing tells of changes far away.
         self.above.stale |= self.above.dir().is_some_and(remote::is_remote);
-        self.preview.stale |= self.preview.wanted().is_some_and(|e| e.is_dir && remote::is_remote(&e.path));
+        self.preview.stale |= self.preview.wanted().is_some_and(|e| e.is_dir && e.far);
     }
 
     fn end_job(&mut self, id: u64, errors: Vec<String>) {
@@ -1969,7 +1977,10 @@ impl App {
                 let old = if columns { t.order() } else { vec![] };
                 (t.loading, t.partial) = (false, false);
                 t.away.retain_mut(|e| match away.get(&e.path) { Some(None) => false, Some(Some(n)) => { *e = n.clone(); true } None => true });
+                let links: HashMap<PathBuf, (Option<std::time::SystemTime>, u64)> = t.entries.iter().filter(|e| e.is_link).map(|e| (e.path.clone(), (e.modified, e.size))).collect();
                 match r { Ok((e, items)) => (t.entries, t.trash, t.error) = (e, items, None), Err(e) => (t.entries, t.trash, t.error) = (vec![], vec![], Some(e)) }
+                // One that leads to another file as old as the last, like those from one package.
+                for e in t.entries.iter().filter(|e| links.get(&e.path).is_some_and(|l| l.0 == e.modified && l.1 != e.size)) { self.thumbs.borrow_mut().remove(&e.path); }
                 self.arrange_from(i, old);
                 self.apply_reveal(i);
                 // A folder that keeps changing gets read a tenth of the time at most.
@@ -2204,8 +2215,12 @@ fn tabs_file() -> PathBuf { qingqi::config_dir().join("bowu/tabs") }
 /// What a file's preview is called, by the thumbnail standard.
 pub fn thumb_name(p: &Path) -> String { format!("{:x}.png", md5::compute(qingqi::to_uri(p))) }
 
+/// The file itself, where a link leads to one. A preview is of that: it stays right when the link goes on to another.
+pub fn itself(p: &Path) -> PathBuf { if p.is_symlink() { p.canonicalize().unwrap_or_else(|_| p.to_owned()) } else { p.to_owned() } }
+
 /// A preview file, or the picture itself when it's small or nothing can make one.
 fn make_thumb(p: &Path, modified: Option<std::time::SystemTime>, mime: &str) -> Option<PathBuf> {
+    let p = &itself(p);
     let image = mime.starts_with("image/");
     if image && p.metadata().is_ok_and(|m| m.len() < 200 << 10) { return Some(p.to_owned()); }
     let name = thumb_name(p);
@@ -2844,6 +2859,33 @@ pub mod tests {
         s.climb();
         wait(&mut s);
         assert_eq!((s.dir().unwrap(), under(&s)), (only, "".into()));
+    }
+
+    #[test]
+    fn a_link_shows_what_it_leads_to_by_now() {
+        let (mut s, d) = app("latest", "a.png b.png");
+        let d = d.canonicalize().unwrap();
+        // Both from the same moment, as from one package.
+        let when = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::write(d.join("b.png"), "longer than the other one, whatever that says of itself, as it has only its own path in it").unwrap();
+        for f in ["a.png", "b.png"] { std::fs::File::open(d.join(f)).unwrap().set_modified(when).unwrap(); }
+        let turn = |s: &mut App, to: &str| { std::fs::remove_file(d.join("latest")).ok(); std::os::unix::fs::symlink(to, d.join("latest")).unwrap(); reload(s); };
+        let made = |s: &mut App| {
+            let e = s.shown().find(|e| e.name == "latest").unwrap().clone();
+            assert_eq!(e.mime, "image/png");
+            let end = Instant::now() + Duration::from_secs(5);
+            loop {
+                s.thumb(&e, 40.0, Turn::Now);
+                if let Some((_, Thumb::File(f))) = s.thumbs.borrow().get(&e.path) { return f.clone(); }
+                let m = s.rx.recv_timeout(end.saturating_duration_since(Instant::now())).expect("it takes too long");
+                s.handle(m);
+            }
+        };
+        turn(&mut s, "a.png");
+        assert_eq!(made(&mut s), d.join("a.png"));
+        turn(&mut s, "b.png");
+        assert_eq!(made(&mut s), d.join("b.png"));
+        assert_eq!((itself(&d.join("latest")), itself(&d.join("gone"))), (d.join("b.png"), d.join("gone")));
     }
 
     #[test]

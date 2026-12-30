@@ -60,7 +60,7 @@ pub fn list(e: &Entry, (by, down): (SortBy, bool), stop: &Arc<AtomicBool>) -> Op
 }
 
 fn ask(with: &str, e: &Entry, by: SortBy, down: bool, left: Duration, stop: &Arc<AtomicBool>) -> Option<(End, Vec<u8>)> {
-    let r = run(&["--list", with, &ORDERS.iter().position(|o| *o == by)?.to_string(), &(down as u8).to_string(), &left.as_millis().to_string()], &e.path, left, stop);
+    let r = run(&["--list", with, &ORDERS.iter().position(|o| *o == by)?.to_string(), &(down as u8).to_string(), &left.as_millis().to_string()], &bowu_core::mime::named(&e.path), left, stop);
     r.and_then(|r| Some((*ENDS.get(r.0 as usize)?, r.3)))
 }
 /// Has a helper look at `file`, and gives its one answer. It's ended at once when nobody wants that any more.

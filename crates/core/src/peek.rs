@@ -111,7 +111,7 @@ pub fn folder(dir: &Path, by: SortBy, descending: bool, hidden: bool, most: usiz
         let (path, kind) = (e.path(), e.file_type());
         let is_link = kind.as_ref().is_ok_and(|k| k.is_symlink());
         let is_dir = kind.is_ok_and(|k| k.is_dir()) || is_link && path.is_dir();
-        let e = Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, is_link, size: 0, modified: None, mode: 0, mime: "" };
+        let e = Entry { name: e.file_name().to_string_lossy().into_owned(), path, is_dir, is_link, far: false, size: 0, modified: None, mode: 0, mime: "" };
         if hidden || !e.hidden() { v.push(e); }
     }
     let quick = by == SortBy::Name || v.len() > if crate::remote::is_remote(dir) { 500 } else { 20_000 };
