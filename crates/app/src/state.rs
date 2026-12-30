@@ -503,10 +503,10 @@ impl App {
         let theme_watch = [watcher.add(&config.join("gtk-3.0")), watcher.add(&config.join("dconf"))];
         let decoders = [(); 3].map(|()| { let (t, w) = (tx.clone(), waker.clone()); pictures::new(move |g| { t.send(Msg::Pixels(g)).ok(); w.wake(); }) });
         decoders[0].prepare();
-        let special = places::special_dirs();
+        let (special, prefs) = (places::special_dirs(), if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() });
         let mut s = App {
-            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: qingqi::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, prefs: if choose.is_some() { Prefs::load_chooser() } else { Prefs::load() },
-            best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special), special, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
+            tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: qingqi::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, 
+            best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special, &prefs.places), special, prefs, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
             cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             orders: Orders::load(), thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, previews: Default::default(),
@@ -1430,8 +1430,8 @@ impl App {
         // The hidden ones count too, so by number they'd be others.
         let all = places::ids(&self.places);
         let id = |i: usize| { let (k, n) = ids.get(i)?; all.iter().filter(|a| a.0 == *k).nth(*n) };
-        let r = places::move_place(&self.special, what, to.checked_sub(1).and_then(id), id(to));
-        self.places = places::places(&self.special);
+        let r = places::move_place(&self.special, &self.prefs.places, what, to.checked_sub(1).and_then(id), id(to));
+        self.places = places::places(&self.special, &self.prefs.places);
         if let Err(e) = r { self.fail(tr("Couldn't move", "移动失败"), e.to_string()); }
     }
 
@@ -1441,11 +1441,31 @@ impl App {
         self.prefs.save();
     }
 
+    /// Adds a folder to the sidebar. One that's only hidden there needs no bookmark.
+    pub fn bookmark(&mut self, p: &Path) {
+        let uri = qingqi::to_uri(p);
+        if self.prefs.hide.contains(&uri) {
+            self.show_place(&uri);
+            if self.places.iter().any(|p| p.key() == uri) { return; }
+        }
+        let r = places::add_bookmark(p).map_err(|e| e.to_string());
+        // Its folder may be a new one, that nobody watches yet.
+        self.places = places::places(&self.special, &self.prefs.places);
+        self.check(tr("Couldn't save bookmarks", "书签保存失败"), r);
+    }
+    /// Takes a bookmark out of it. One of the user's folders would still be there without one, so it's hidden then.
+    pub fn unbookmark(&mut self, uri: &str) {
+        let r = places::remove_bookmark(uri).map_err(|e| e.to_string());
+        if r.is_ok() && !self.prefs.hide.iter().any(|k| k == uri) && places::has_folder(&self.special, &self.prefs.places, uri) { self.show_place(uri); }
+        self.places = places::places(&self.special, &self.prefs.places);
+        self.check(tr("Couldn't save bookmarks", "书签保存失败"), r);
+    }
+
     /// Reads everything again: the folder, previews that failed, drives and the user's actions.
     pub fn refresh(&mut self) {
         self.recount += 1;
         self.thumbs.borrow_mut().retain(|_, t| !matches!(t.1, Thumb::None));
-        self.places = places::places(&self.special);
+        self.places = places::places(&self.special, &self.prefs.places);
         self.custom = custom::load();
         if self.tab().search.as_ref().is_some_and(|q| !q.text.trim().is_empty()) { self.search(); } else { self.load(false); }
         self.refresh_devices();
@@ -1995,13 +2015,13 @@ impl App {
             }
             Msg::Changed(wd) => {
                 if self.own_watch == Some(wd) {
-                    self.places = places::places(&self.special);
+                    self.places = places::places(&self.special, &self.prefs.places);
                     // Another window may have changed them.
                     if self.orders.reload() { self.arrange_all(); }
                 }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
-                    self.places = places::places(&self.special);
+                    self.places = places::places(&self.special, &self.prefs.places);
                     self.reload_theme();
                     // Every program's settings are in there, and asking for ours takes a process.
                     let c = self.checking.clone();
@@ -2246,13 +2266,13 @@ pub mod tests {
             std::fs::remove_dir_all(&d).ok();
             std::fs::create_dir_all(&d).unwrap();
             // SAFETY: only tests, and nothing keeps what it got from the environment.
-            unsafe { for (k, n) in [("HOME", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache")] { std::env::set_var(k, d.join(n)); } }
+            unsafe { for (k, n) in [("HOME", ""), ("XDG_CONFIG_HOME", "config"), ("XDG_DATA_HOME", "data"), ("XDG_CACHE_HOME", "cache"), ("XDG_CONFIG_DIRS", "system")] { std::env::set_var(k, d.join(n)); } }
             d
         });
         let d = own.join(name);
         for f in files.split_whitespace() { put(&d.join(f)); }
         let mut s = App::new(theme::load(), Waker::idle(), None, vec![d.clone().into()]);
-        s.prefs = Prefs { view: View::Columns, sort: SortBy::Name, desc: false, ..s.prefs };
+        (s.prefs.view, s.prefs.sort, s.prefs.desc) = (View::Columns, SortBy::Name, false);
         s.load(true);
         wait(&mut s);
         (s, d)
@@ -2686,7 +2706,7 @@ pub mod tests {
         let f = places::bookmarks_file();
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, "file:///m1\nfile:///m2\nfile:///m3\n").unwrap();
-        s.places = places::places(&s.special);
+        s.places = places::places(&s.special, &s.prefs.places);
         s.prefs.hide = vec!["computer:///".into(), "recent:///".into(), "file:///m2".into()];
         let says = |v: Vec<Place>| v.iter().map(|p| p.label.clone()).skip_while(|l| l != "计算机").filter(|l| !l.starts_with("bowu")).collect::<Vec<_>>().join(" ");
         assert_eq!(says(s.places.clone()), "计算机 最近访问 回收站 m1 m2 m3");
@@ -2707,6 +2727,29 @@ pub mod tests {
         assert!(matches!(s.dialog, Some(Dialog::Message(..))) && says(s.places.clone()) == "计算机 m3 最近访问 m1 m2 回收站");
         std::fs::remove_file(&f).unwrap();
         std::fs::remove_file(qingqi::config_dir().join("bowu/places")).unwrap();
+    }
+    /// Out with the bookmark means out of the sidebar, and back in means back.
+    #[test]
+    fn a_folder_that_was_a_bookmark_goes_with_it() {
+        let (mut s, d) = app("folders", "docs/x other/y");
+        let f = places::bookmarks_file();
+        std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+        let (docs, other) = (d.join("docs"), d.join("other"));
+        s.special = vec![(docs.clone(), "folder-documents", "folder-documents-symbolic")];
+        let seen = |s: &mut App| { s.places = places::places(&s.special, &s.prefs.places); s.shown_places().iter().filter(|p| matches!(&p.target, Target::Dir(p) if p.starts_with(&d))).map(|p| p.label.clone()).collect::<Vec<_>>().join(" ") };
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(seen(&mut s), "docs");
+        s.bookmark(&other);
+        s.bookmark(&docs);
+        assert_eq!(seen(&mut s), "other docs");
+        for p in [&docs, &other] { s.unbookmark(&qingqi::to_uri(p)); }
+        assert_eq!(seen(&mut s), "");
+        // Only what would be there anyway is hidden.
+        assert!(s.prefs.hide.contains(&qingqi::to_uri(&docs)) && !s.prefs.hide.contains(&qingqi::to_uri(&other)));
+        s.bookmark(&docs);
+        assert_eq!((seen(&mut s).as_str(), std::fs::read_to_string(&f).unwrap().as_str()), ("docs", ""));
+        std::fs::remove_file(&f).unwrap();
+        assert_eq!(seen(&mut s), "docs");
     }
     #[test]
     fn menus_of_places() {

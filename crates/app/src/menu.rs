@@ -315,8 +315,8 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         }
         Cmd::Actions => s.dialog = Some(Dialog::Actions),
         Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(&label); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }
-        Cmd::Bookmark(p) => { let r = places::add_bookmark(&p).map_err(|e| e.to_string()); s.check(tr("Couldn't save bookmarks", "书签保存失败"), r); }
-        Cmd::Unbookmark(p) => { let r = places::remove_bookmark(&p).map_err(|e| e.to_string()); s.check(tr("Couldn't save bookmarks", "书签保存失败"), r); }
+        Cmd::Bookmark(p) => s.bookmark(&p),
+        Cmd::Unbookmark(p) => s.unbookmark(&p),
         Cmd::Place(t, to) => s.open_place(&t, to),
         Cmd::Eject(p, out) => s.eject(&p, out),
         Cmd::PlaceProperties(p) => s.place_properties(p),

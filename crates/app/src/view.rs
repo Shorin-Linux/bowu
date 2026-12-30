@@ -195,11 +195,13 @@ fn lifted(s: &App, l: &Look, d: &Sort) -> El {
         .child(glyph(s, d.place.icon, 16.0, l.text)).child(l.t(d.place.label.clone()).grow(1.0).cut(Cut::End))
 }
 
+/// Not every theme has one for each of the user's folders.
+fn place_icons(icon: &str) -> Vec<&str> { vec![icon, icon.strip_suffix("-symbolic").unwrap_or(icon), "folder-symbolic"] }
 fn place(s: &App, l: &Look, p: Place, key: String) -> El {
     let here = match (&p.target, &s.tab().loc) { (Target::Dir(a), Loc::Dir(b)) => a == b, (Target::Trash, Loc::Trash) | (Target::Recent, Loc::Recent) => true, (Target::Remote(a), Loc::Net(b)) => bowu_core::remote::address(a).uri == *b, _ => false };
     let drop = matches!(&p.target, Target::Dir(d) if s.drop_on.as_ref() == Some(d) && s.dir().as_ref() != Some(d));
     let mut r = row().key(key.clone()).h(34.0).grow(1.0).pl(16.0).pr(4.0).gap(9.0).center_y().radius(10.0).fill(if drop { l.selected } else if here { l.on } else { NONE })
-        .child(glyph(s, p.icon, 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
+        .child(picture(s.icon(&place_icons(p.icon), 16.0), 16.0, l.text)).child(l.t(p.label.clone()).grow(1.0).cut(Cut::End));
     if !here { r = r.hover(l.hover); }
     if p.eject.is_some() && matches!(p.target, Target::Dir(_)) && s.choose.is_none() { r = r.child(row().key(format!("eject-{key}")).label(tr("Unmount", "卸载")).size(26.0, 26.0).center().radius(8.0).hover(l.hover).on_press(Act::Eject(p.clone())).child(glyph(s, "media-eject-symbolic", 14.0, l.text))); }
     row().key(key).label(p.label.clone()).h(PLACE_H).w_full().px(8.0).center_y().child(r).on_press(Act::Place(p))

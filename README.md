@@ -42,6 +42,18 @@ bowu [选项] [位置…]
 
 系统语言为中文时，界面显示中文，其他语言显示英文。单独改变博物的语言，用 `LANGUAGE` 启动，例如 `LANGUAGE=en bowu`。其他程序打开的文件选择窗口跟随 systemd 用户服务的语言，和博物不一致时，在 `~/.config/environment.d/` 里设置 `LANG`，重新登录后生效。
 
+## 配置文件
+
+博物的设置保存在 `~/.config/bowu/config`，文件选择窗口的设置保存在 `~/.config/bowu/chooser`，只记录改过的项。系统或桌面环境可以在 `/etc/xdg/bowu/` 提供同名文件作为默认值，用户的设置优先。
+
+侧栏默认显示文档、下载、音乐、图片和视频文件夹。在配置文件里用 `place=` 指定显示哪些，每行一个，写 `user-dirs.dirs` 里的名称或以 `~/` 开头的路径：
+
+```ini
+place=DOCUMENTS
+place=PROJECTS
+place=~/.config
+```
+
 ## 许可证
 
 [MIT](LICENSE)
