@@ -141,7 +141,8 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let piece = |w: f32, from: f32| row().w(w).h(38.0).center_y().scroll(0.0).child(el().pin(Some(from), Some(0.0), None, None).size(w + cut, 38.0).radius(12.0).fill(l.field));
     let (gap, wide) = if tight { (16.0 * part * (1.0 - part), SIGN + (middle(s, w) - SIGN) * part) } else { (8.0 * part, SIGN + (FIND - 8.0 - SIGN) * part) };
     let path = if search.is_none() { row().h(38.0).grow(1.0).pr(6.0).radius(12.0).fill(l.field) } else { piece((middle(s, w) - wide - gap).max(0.0), 0.0).pr(12.0 * part) };
-    let path = path.pl(12.0).gap(8.0).center_y()
+    // Where we draw the title bar, what's free of the path moves the window as well.
+    let path = if s.ui.frame.is_some() { path.lends() } else { path }.pl(12.0).gap(8.0).center_y()
         .child(if let Loc::Dir(p) = &t.loc {
             // The folder's own icon in colour, as in Thunar.
             let own = s.special.iter().find(|d| d.0 == *p).map(|d| d.1);
@@ -1077,17 +1078,18 @@ mod tests {
     #[test]
     fn the_windows_own_buttons_take_from_the_path() {
         let (mut s, _) = crate::state::tests::app("own-buttons", "a");
+        s.path = TextEdit::new("/a");
         let (l, mut p) = (look(&s), Painter::new("sans-serif"));
         let mut see = |s: &App, w: f32| {
             let mut t = top(s, &l, w);
             t.layout(&mut p, 1.0, [0.0, 0.0, w, 54.0]);
             let at = ["menu", "Path", "find", "preview-side", "bar-minimize", "bar-close"].map(|k| t.find(&|e| e.key == k).map_or([0.0; 4], |e| e.rect));
-            let grip = [(4.0, 5.0), (w - 4.0, 50.0), (at[1][0] + 5.0, 27.0), (at[0][0] + 5.0, 27.0), (at[3][0] + 5.0, 27.0), (at[1][0] - 20.0, 27.0)].map(|(x, y)| t.grip_at(x, y, &crate::input::is_ground));
+            let grip = [(4.0, 5.0), (w - 4.0, 50.0), (at[1][0] + 5.0, 27.0), (at[0][0] + 5.0, 27.0), (at[3][0] + 5.0, 27.0), (at[1][0] - 20.0, 27.0), (at[1][0] + at[1][2] - 3.0, 27.0)].map(|(x, y)| t.grip_at(x, y, &crate::input::is_ground));
             (at, grip)
         };
         use qingqi::el::Grip::*;
         // Without any there's nothing to hold either.
-        assert_eq!(see(&s, 900.0).1, [No; 6]);
+        assert_eq!(see(&s, 900.0).1, [No; 7]);
         let all = |s: &str| qingqi::bar::Bar::like(s);
         for chooses in [false, true] {
             if chooses { s.choose = Some(crate::choose::Choose::new(crate::request::Request::default())); }
@@ -1099,7 +1101,7 @@ mod tests {
                     let ([menu, path, find, side, min, close], grip) = see(&s, w);
                     let right = if layout.starts_with(':') { min[0] } else { w };
                     assert!(menu[0] >= 8.0 && (find[2], side[2], min[2], close[2]) == (28.0, 34.0, 32.0, 32.0) && find[0] + 28.0 < side[0] && side[0] + 34.0 <= right - 8.0, "{layout} {w} {open}: {find:?} {side:?} {min:?}");
-                    if !open { assert!(path[2] > 60.0, "{path:?}"); assert_eq!(grip[..5], [Free, Free, No, No, No]); }
+                    if !open { assert!(path[2] > 60.0, "{path:?}"); assert_eq!(grip[..6], [Free, Free, No, No, No, Lent]); if w == 1000.0 { assert_eq!(grip[6], Lent); } }
                 }
             }
         }
