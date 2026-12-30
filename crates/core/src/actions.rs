@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 use qingqi_core::lang::{Tr, about, tr};
-use crate::apps::terminal;
+use crate::apps::{Focus, terminal};
 use crate::find_program;
 use crate::list::Entry;
 use crate::ops::{self, Progress, Report};
@@ -47,14 +47,14 @@ pub fn offers(files: &[Entry]) -> Vec<(Tool, &'static str, &'static str)> {
 
 // Terminal
 
-pub fn open_terminal(dir: &Path) -> Result<(), String> {
+pub fn open_terminal(dir: &Path, focus: &Focus) -> Result<(), String> {
     let t = terminal().ok_or(tr("No terminal found", "没有找到终端程序"))?;
     let mut c = Command::new(&t);
     c.current_dir(dir);
     // A terminal that's already running may ignore the folder it's started from, so name it.
     let mut arg = std::ffi::OsString::from(match t.file_name().and_then(|n| n.to_str()) { Some("xdg-terminal-exec") => "--dir=", Some("ghostty" | "gnome-terminal" | "xfce4-terminal") => "--working-directory=", _ => "" });
     if !arg.is_empty() { arg.push(dir); c.arg(arg); }
-    crate::apps::spawn(&mut c)
+    focus.spawn(&mut c, "")
 }
 
 // Pictures and video
@@ -437,7 +437,7 @@ pub fn runnable(e: &Entry) -> bool {
 }
 /// A binary, which no other program could open.
 pub fn program(e: &Entry) -> bool { !e.is_dir && e.mode & 0o111 != 0 && ["application/x-executable", "application/x-pie-executable", "application/vnd.appimage", "application/x-iso9660-appimage"].contains(&e.mime) }
-pub fn start(f: &Path) -> Result<(), String> { crate::apps::spawn(Command::new(f).current_dir(f.parent().unwrap_or(Path::new("/")))) }
+pub fn start(f: &Path, focus: &Focus) -> Result<(), String> { focus.spawn(Command::new(f).current_dir(f.parent().unwrap_or(Path::new("/"))), "") }
 
 /// Changes what one group of people may do: nothing, read, or read and write. Opening a folder also
 /// takes the "execute" bit, and a program stays one for those who may read it.

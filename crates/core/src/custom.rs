@@ -1,5 +1,6 @@
 //! The user's own menu entries, in the format of Thunar's custom actions (uca.xml).
 
+use crate::apps::Focus;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -120,8 +121,8 @@ impl Action {
         })
     }
 
-    pub fn run(&self, files: &[PathBuf], dir: &Path) -> Result<(), String> {
-        crate::apps::spawn(Command::new("sh").arg("-c").arg(std::ffi::OsString::from_vec(expand(&self.command, files))).current_dir(dir))
+    pub fn run(&self, files: &[PathBuf], dir: &Path, focus: &Focus) -> Result<(), String> {
+        focus.spawn(Command::new("sh").arg("-c").arg(std::ffi::OsString::from_vec(expand(&self.command, files))).current_dir(dir), "")
     }
 }
 

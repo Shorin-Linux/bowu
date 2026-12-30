@@ -249,7 +249,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
         Cmd::Open => s.open_chosen(true),
         Cmd::OpenTabs => for e in s.chosen() { if e.is_dir { s.open_tab(Loc::Dir(e.path)); } },
         Cmd::OpenWindow => for e in s.chosen() { s.open_window(Loc::Dir(e.path)); },
-        Cmd::OpenWith(a) => { let r = apps::open_with(&a, &s.chosen_paths()); s.report(r); }
+        Cmd::OpenWith(a) => { let v = s.chosen_paths(); s.launch(move |f| f.open_with(&a, &v)); }
         Cmd::OtherApp => {
             let v = s.chosen();
             let Some(e) = v.first() else { return };
@@ -266,7 +266,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
             let v = s.chosen_paths();
             if s.columns() { s.duplicate(v); } else { s.transfer(Kind::Copy, v, d); }
         },
-        Cmd::Launch => for p in s.chosen_paths() { let r = actions::start(&p); s.report(r); },
+        Cmd::Launch => for p in s.chosen_paths() { s.launch(move |f| actions::start(&p, f)); },
         Cmd::ShowIn => if let Some(p) = s.chosen_paths().pop() { s.show_in_folder(p); },
         Cmd::Link => if let Some(d) = s.place_for() { let v = s.chosen_paths(); s.transfer(Kind::Link, v, d); },
         Cmd::Rename => s.rename_dialog(),
@@ -310,8 +310,7 @@ fn act(s: &mut App, c: Cmd, tx: &mut Tx) {
             let v: Vec<PathBuf> = s.chosen().into_iter().map(|e| e.path).collect();
             let v = if v.is_empty() { s.dir().into_iter().collect() } else { v };
             let dir = s.place_for().or_else(|| v.first()?.parent().map(Into::into)).unwrap_or_else(qingqi::home);
-            let r = a.run(&v, &dir);
-            s.report(r);
+            s.launch(move |f| a.run(&v, &dir, f));
         }
         Cmd::Actions => s.dialog = Some(Dialog::Actions),
         Cmd::NameBookmark(u, label) => { let mut e = TextEdit::new(&label); e.focused = true; e.set_selection(0, label.len()); s.dialog = Some(Dialog::NameBookmark(u, e)); }

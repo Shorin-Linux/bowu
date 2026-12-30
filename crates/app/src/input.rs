@@ -236,8 +236,7 @@ impl App {
             Act::Type(i) => if let Some(Dialog::EditAction { action, .. }) = &mut self.dialog { action.types[i] = !action.types[i]; },
             Act::Default => if let Some(Dialog::OpenWith { default, .. }) = &mut self.dialog { *default = !*default; },
             Act::App(i) => if let Some(Dialog::OpenWith { paths, mime, default, .. }) = self.dialog.take() && let Some(a) = self.apps.get(i).cloned() {
-                let r = apps::open_with(&a, &paths).and_then(|()| if default { apps::set_default(&a, mime) } else { Ok(()) });
-                self.report(r);
+                self.launch(move |f| f.open_with(&a, &paths).and_then(|()| if default { apps::set_default(&a, mime) } else { Ok(()) }));
             },
             Act::Mode(shift, i) => { let dir = matches!(&self.dialog, Some(Dialog::Properties { entries, .. }) if entries[0].is_dir); self.set_mode(|m| actions::access(m, shift, i, dir)); }
             // Whoever may read it may then run it.
@@ -679,6 +678,7 @@ impl Program for App {
     fn bars(&self) -> bool { true }
     fn event(&mut self, e: Event, w: &mut Window) {
         if !matches!(e, Event::Motion(..) | Event::Scroll { .. } | Event::DragOver(..)) { self.ui.status = None; }
+        if matches!(e, Event::Down { .. } | Event::Up { .. } | Event::Key(_)) { self.focus = w.focus(); }
         match e {
             // As if its close button was pressed.
             Event::Wake if self.choose.is_none() && crate::cli::asked() => return self.event(Event::Close, w),

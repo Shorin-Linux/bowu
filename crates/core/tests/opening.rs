@@ -4,7 +4,10 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use bowu_core::{mime::of_name, opening::open};
+use qingqi_core::apps::Focus;
+use bowu_core::{mime::of_name, opening::{ToOpen, open}};
+
+fn given(v: &[PathBuf]) -> Vec<ToOpen> { v.iter().map(|p| ToOpen { path: p.clone(), link: p.is_symlink(), mime: of_name(&p.file_name().unwrap().to_string_lossy()) }).collect() }
 
 /// Settings, programs and files in a folder.
 struct Desk(PathBuf);
@@ -41,7 +44,7 @@ impl Desk {
     fn open(&self, files: &[PathBuf]) -> (Vec<String>, Vec<(String, &'static str)>) {
         let (log, mut ask) = (self.0.join("got"), vec![]);
         std::fs::remove_file(&log).ok();
-        open(files.to_vec(), &[], |r| { let (p, m) = r.unwrap(); ask.push((p.file_name().unwrap().to_string_lossy().into_owned(), m)); });
+        open(given(files), &[], &Focus::default(), |r| { let (p, m) = r.unwrap(); ask.push((p.file_name().unwrap().to_string_lossy().into_owned(), m)); });
         let end = Instant::now() + Duration::from_secs(20);
         loop {
             let mut got: Vec<String> = std::fs::read_to_string(&log).unwrap_or_default().lines().map(str::to_owned).collect();
@@ -92,6 +95,6 @@ fn no_file_comes_back() {
     assert_eq!(d.open(&[d.file("b.zip")]), (vec![], vec![("b.zip".into(), of_name("b.zip"))]));
     // One that's gone is told about.
     let mut said = vec![];
-    open(vec![d.0.join("files/gone")], &[], |r| said.push(r));
+    open(given(&[d.0.join("files/gone")]), &[], &Focus::default(), |r| said.push(r));
     assert!(matches!(&said[..], [Err(e)] if !e.is_empty()));
 }

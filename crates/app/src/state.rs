@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use qingqi::lang::{Tr, about, tr};
-use qingqi::apps::{self, App as Program};
+use qingqi::apps::{self, App as Program, Focus};
 use bowu_core::list::{self, Entry, SortBy};
 use bowu_core::orders::{Order, Orders};
 use bowu_core::ops::{self, Conflict, Kind, Progress, Report, TrashItem};
@@ -17,7 +17,7 @@ use qingqi::theme::{self, Theme};
 use bowu_core::remote::{self, Failed, Opened};
 use bowu_core::actions::{self, Tool};
 use bowu_core::mime::of_name;
-use bowu_core::opening;
+use bowu_core::opening::{self, ToOpen};
 use bowu_core::{archive, custom, drives};
 use crate::cover;
 use qingqi::watch;
@@ -356,6 +356,8 @@ pub struct App {
     place: Option<PathBuf>,
     /// Answers about places that wait for the open dialog to close.
     unsaid: std::collections::VecDeque<Msg>,
+    /// For what the last press or key starts.
+    pub focus: Focus,
     pub ui: crate::input::Ui,
     pub reads: Vec<(u64, Read)>,
     icons: qingqi::icons::Icons,
@@ -511,7 +513,7 @@ impl App {
             tabs: vec![], cur: 0, path: TextEdit::new(""), path_focus: false, icons: qingqi::icons::Icons::new(&theme.icon_theme), theme, new_icons: true, 
             best: RefCell::default(), rough: RefCell::default(), finer: RefCell::default(), bare: RefCell::default(), sized: Cell::new(None), turned: false, gone: false, places: places::places(&special, &prefs.places), special, prefs, devices: vec![], phones: vec![], leaving: vec![], shares: vec![], custom: custom::load(), shift: false, said: None, sum: RefCell::default(), apps: Arc::default(), menu: None, choose, dialog: None, picked: None, jobs: vec![], listed: Listed::Not,
             cut: HashSet::new(), undo: vec![], redo: vec![], drop_on: None, band: None, band_base: HashSet::new(),
-            cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
+            cols: Cell::new(1), scale: Cell::new(1.0), arranged: 0, want_row: None, above: Above::default(), kept: vec![], counts: Counts::default(), chord: None, aim: None, beside: false, stepped: 0, place: None, focus: Focus::default(), unsaid: Default::default(), ui: Default::default(), reads: vec![], decoders, pics: RefCell::default(), asked: RefCell::default(), frame: 0, thumbs: RefCell::default(),
             orders: Orders::load(), thumb_queue: Arc::default(), wishes: RefCell::default(), later: RefCell::default(), settle: Cell::default(), held: false, put_off: Cell::default(), far: RefCell::default(), quick: RefCell::default(), preview: Preview::default(), large: None, over: Preview::default(), previewed: RefCell::default(), recount: 0, checking: Arc::default(), typed: (String::new(), None), next: 0, tx, rx, waker, watcher, theme_watch, own_watch, previews: Default::default(),
         };
         if let Some(c) = &s.choose {
@@ -957,17 +959,19 @@ impl App {
         else if e.is_dir { self.go(Loc::Dir(e.path.clone())); }
         else if self.choose.is_some() { if self.usable(e) { self.click(&e.path, false, false); self.accept(); } }
         else if !launch && archive::is_archive(e.mime) { self.extract(vec![e.path.clone()], false, None); }
-        else if self.runs(e) { let r = actions::start(&e.path); self.report(r); }
-        else { self.hand_over([(e.path.clone(), e.is_link, e.mime)]); }
+        else if self.runs(e) { let p = e.path.clone(); self.launch(move |f| actions::start(&p, f)); }
+        else { self.hand_over(vec![ToOpen { path: e.path.clone(), link: e.is_link, mime: e.mime }]); }
     }
     /// Has the default program for its type open each file.
-    fn hand_over(&mut self, files: impl IntoIterator<Item = (PathBuf, bool, &'static str)>) {
-        let failed = tr("Couldn't open file", "打不开文件");
-        let (plain, rest): (Vec<_>, Vec<_>) = files.into_iter().partition(|(p, link, mime)| opening::plain(p, *link, mime));
-        for (p, ..) in plain { self.check(failed, apps::open(&[p])); }
-        if rest.is_empty() { return; }
-        let (apps, send) = (self.apps.clone(), self.sender());
-        std::thread::spawn(move || opening::open(rest.into_iter().map(|f| f.0).collect(), &apps, |r| send(match r { Ok((p, mime)) => Msg::Choose(mime, vec![p]), Err(e) => Msg::Error(failed.into(), e) })));
+    fn hand_over(&mut self, files: Vec<ToOpen>) {
+        if files.is_empty() { return; }
+        let (apps, focus, send) = (self.apps.clone(), self.focus.clone(), self.sender());
+        std::thread::spawn(move || opening::open(files, &apps, &focus, |r| send(match r { Ok((p, mime)) => Msg::Choose(mime, vec![p]), Err(e) => Msg::Error(tr("Couldn't open file", "打不开文件").into(), e) })));
+    }
+    /// Starts something, whose window may come to the front as `Focus` allows. Asking for that takes a moment.
+    pub fn launch(&self, f: impl FnOnce(&Focus) -> Result<(), String> + Send + 'static) {
+        let focus = self.focus.clone();
+        self.spawn(move || f(&focus).err().map(|e| Msg::Error(tr("Couldn't start", "启动失败").into(), e)));
     }
     /// Asks which program opens files of a type. Several of a kind are asked about once, and other kinds after that.
     fn choose_app(&mut self, mime: &'static str, files: Vec<PathBuf>) {
@@ -995,7 +999,7 @@ impl App {
         // Each opens in the default app for its own type.
         let (packed, files): (Vec<_>, Vec<_>) = files.into_iter().partition(|f| !launch && archive::is_archive(f.mime));
         self.extract(packed.into_iter().map(|f| f.path).collect(), false, None);
-        self.hand_over(files.into_iter().map(|f| (f.path, f.is_link, f.mime)));
+        self.hand_over(files.into_iter().map(|f| ToOpen { path: f.path, link: f.is_link, mime: f.mime }).collect());
     }
 
     pub fn open_place(&mut self, t: &Target, to: Goes) {
@@ -1020,7 +1024,7 @@ impl App {
         // After an update the file this runs from is gone, and the installed one is newer.
         let exe = std::env::current_exe().ok().filter(|p| p.exists()).unwrap_or_else(|| "bowu".into());
         let at = match l { Loc::Dir(p) => p.into_os_string(), l => l.text().into() };
-        self.program(&exe.to_string_lossy(), &[&at]);
+        self.launch(move |f| f.spawn(std::process::Command::new(exe).arg(at), "bowu"));
     }
 
     /// A password in the address only goes to where gio asks for it.
@@ -1095,7 +1099,7 @@ impl App {
             let p = if p.is_absolute() { p } else { self.dir().unwrap_or_default().join(p) };
             self.go(Loc::Dir(p));
         } else if p.is_file() && self.choose.is_some() { self.point_at(&[p]); }
-        else if p.is_file() { let mime = of_name(&p.file_name().unwrap_or_default().to_string_lossy()); let link = p.is_symlink(); self.hand_over([(p, link, mime)]); self.show_path(); }
+        else if p.is_file() { let mime = of_name(&p.file_name().unwrap_or_default().to_string_lossy()); let link = p.is_symlink(); self.hand_over(vec![ToOpen { path: p, link, mime }]); self.show_path(); }
         else { self.fail(tr("Location not found", "位置不存在"), s); }
     }
 
@@ -1406,11 +1410,10 @@ impl App {
     pub fn tool(&mut self, t: Tool) {
         let v = self.chosen_paths();
         match t {
-            Tool::Terminal => if let Some(d) = v.first().cloned().or_else(|| self.dir()) { let r = actions::open_terminal(&d); self.report(r); },
+            Tool::Terminal => if let Some(d) = v.first().cloned().or_else(|| self.dir()) { self.launch(move |f| actions::open_terminal(&d, f)); },
             Tool::Code | Tool::Winc => {
                 let v = if v.is_empty() { self.dir().into_iter().collect() } else { v };
-                let r = apps::spawn(if t == Tool::Code { let mut c = std::process::Command::new("code"); c.arg("--"); c } else { std::process::Command::new("winc") }.args(v));
-                self.report(r);
+                self.launch(move |f| f.spawn(if t == Tool::Code { let mut c = std::process::Command::new("code"); c.arg("--"); c } else { std::process::Command::new("winc") }.args(v), ""));
             }
             Tool::Png => self.convert(tr("Converting images", "正在转换图片"), actions::to_png),
             Tool::Info => if let Some(p) = v.into_iter().next() { self.spawn(move || Some(match actions::probe(&p) { Ok(i) => Msg::Info(p, i.lines), Err(e) => Msg::Error(tr("Couldn't read media information", "读取多媒体信息失败").into(), e) })); },
@@ -1663,7 +1666,7 @@ impl App {
             Act::Ok => self.confirm(), Act::Cancel => self.cancel(),
             Act::Pick(how) => { self.picked = None; if let Some(Dialog::Conflict { kind, sources, dir, .. }) = self.dialog.take() { self.start(kind, sources, dir, how); } }
             Act::Action(i) => self.edit_action(i),
-            Act::OpenUrl(url) => { let r = apps::spawn(std::process::Command::new("xdg-open").arg(url)); self.report(r); }
+            Act::OpenUrl(url) => self.launch(move |f| f.spawn(std::process::Command::new("xdg-open").arg(url), "")),
             _ => {}
         }
     }
@@ -1703,12 +1706,6 @@ impl App {
         fields[0].focused = true;
         self.dialog = Some(Dialog::EditAction { at, action: a, fields, error: "" });
     }
-
-    pub fn program(&mut self, name: &str, args: &[&std::ffi::OsStr]) {
-        let r = apps::spawn(std::process::Command::new(name).args(args));
-        self.check(tr("Couldn't start", "启动失败"), r);
-    }
-    pub fn report(&mut self, r: Result<(), String>) { self.check(tr("Couldn't start", "启动失败"), r); }
 
     // View settings
 
