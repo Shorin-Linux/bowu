@@ -369,7 +369,7 @@ fn jobs(s: &App, l: &Look, p: &mut Painter, w: f32, h: f32) -> El {
     let (w, up) = ((w - 24.0).clamp(0.0, 400.0), foot(s, w) + 6.0);
     let (k, inner) = (s.scale.get(), (w - 64.0).max(0.0));
     let mut wide = |t: &str| (p.line(t, Style { size: (l.small * k * 64.0) as i32, bold: false, mono: false }).width / k).ceil() + 1.0;
-    col().key("job-list").pin(None, None, Some(12.0), Some(up)).w(w).max_h((h - up - 54.0 - 6.0).clamp(0.0, 360.0)).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
+    col().key("job-list").floats().pin(None, None, Some(12.0), Some(up)).w(w).max_h((h - up - 54.0 - 6.0).clamp(0.0, 360.0)).padding(6.0).scroll(s.ui.scrolls.get("job-list").copied().unwrap_or(0.0)).radius(12.0).fill(l.menu).border(l.border).shadow(24.0).on_press(Act::Nothing)
         .children(s.jobs.iter().map(|j| {
             // First the name gets shorter, then the speed goes, and then the time. In steps, so nothing shifts with every digit.
             let (name, mut end, mut n) = (named(j), String::new(), 0.0);
