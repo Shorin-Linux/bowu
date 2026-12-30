@@ -1980,8 +1980,7 @@ impl App {
                 if self.own_watch == Some(wd) {
                     self.places = places::places(&self.special);
                     // Another window may have changed them.
-                    let v = Orders::load();
-                    if v != self.orders { self.orders = v; self.arrange_all(); }
+                    if self.orders.reload() { self.arrange_all(); }
                 }
                 if self.theme_watch.contains(&Some(wd)) {
                     self.special = places::special_dirs();
