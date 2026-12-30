@@ -18,11 +18,7 @@ mod request;
 mod state;
 mod view;
 
-use qingqi::design::{self, Design};
 use qingqi::fade;
-
-/// Menus close a little faster than elsewhere, and only what's written on them fades.
-const MENUS: Design = Design { close: 0.07, close_to: 0.96, close_all: false, ..Design::AGREED };
 
 fn main() {
     qingqi::set_name("bowu");
@@ -44,7 +40,6 @@ fn main() {
     let places = if request.is_some() { vec![] } else { match cli::run() { Ok(v) => v, Err(code) => std::process::exit(code) } };
     let theme = qingqi::theme::load();
     qingqi::design::set_motion(qingqi::theme::motion());
-    design::set(MENUS);
     let family = theme.font.clone();
     let choose = request.map(choose::Choose::new);
     // X11 windows can't be told apart from here.
@@ -59,13 +54,12 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::MENUS;
-    use qingqi::design::{KEYS, read};
+    use qingqi::design::{Design, KEYS, read};
     #[test]
     fn the_example_says_the_defaults() {
         let s = include_str!("../../../data/design.conf");
         let on: Vec<_> = s.lines().filter_map(|l| l.strip_prefix('#')).filter(|l| !l.starts_with(' ')).collect();
         assert_eq!(on.iter().map(|l| l.split(" = ").next().unwrap()).collect::<Vec<_>>(), KEYS.map(|k| k.0));
-        for s in [s, &on.join("\n")] { let mut d = MENUS; assert_eq!((read(s, &mut d), d), (vec![], MENUS)); }
+        for s in [s, &on.join("\n")] { let mut d = Design::default(); assert_eq!((read(s, &mut d), d), (vec![], Design::default())); }
     }
 }
