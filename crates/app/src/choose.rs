@@ -12,7 +12,7 @@ use crate::menu::{Cmd, Item, Menu};
 use crate::request::{Answer, Kind, Request};
 use crate::state::{App, Dialog, Goes, Loc};
 
-pub struct Choose { pub request: Request, /** What a file is saved as. */ pub name: TextEdit, /** Set once it's settled, and sent at the end of the event. */ pub answer: Option<Answer> }
+pub struct Choose { pub request: Request, /** What a file is saved as. */ pub name: TextEdit, /** That was being typed when the search came. */ pub named: bool, /** Set once it's settled, and sent at the end of the event. */ pub answer: Option<Answer> }
 
 impl Choose {
     pub fn new(request: Request) -> Self {
@@ -22,7 +22,7 @@ impl Choose {
             // The ending stays unselected, so typing keeps it.
             name.set_selection(0, request.name.rfind('.').filter(|&i| i > 0).unwrap_or(request.name.len()));
         }
-        Choose { request, name, answer: None }
+        Choose { request, name, named: false, answer: None }
     }
     /// Whether a folder is wanted, not files.
     pub fn folders(&self) -> bool { self.request.kind == Kind::SaveFiles || self.request.kind == Kind::Open && self.request.directory }

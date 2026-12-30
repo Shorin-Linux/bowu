@@ -3216,6 +3216,17 @@ pub mod tests {
         for l in [Loc::Trash, Loc::Recent] { s.go(l); wait(&mut s); assert!(s.ordered_dir().is_none()); }
         s.choose = Some(Choose::new(crate::request::Request::default()));
         assert!(s.allows(&crate::menu::Cmd::OwnOrder(new)));
+        // The search takes the keyboard from the name, and gives it back.
+        s.choose = Some(Choose::new(crate::request::Request { kind: crate::request::Kind::Save, name: "a.txt".into(), ..Default::default() }));
+        let typed = |s: &App| s.choose.as_ref().unwrap().name.focused;
+        for on in [true, false] {
+            s.choose.as_mut().unwrap().name.focused = on;
+            crate::keys::start_search(&mut s);
+            crate::keys::start_search(&mut s);
+            assert!(!typed(&s));
+            crate::keys::stop_search(&mut s);
+            assert_eq!(typed(&s), on);
+        }
     }
     #[test]
     fn batch_rename_keeps_endings_and_counts() {

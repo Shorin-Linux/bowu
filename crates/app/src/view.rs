@@ -111,6 +111,11 @@ fn is_tight(s: &App, w: f32) -> bool { w < if s.choose.is_some() { 690.0 } else 
 /// Whether there's a search to be seen in a window as wide as that.
 pub fn shows_search(s: &App, w: f32) -> bool { s.tab().search.is_some() && !(is_tight(s, w) && s.path.focused) }
 
+/// What the sign for the search takes at the end of the path.
+const SIGN: f32 = 42.0;
+/// How wide the path and the search are together: what the buttons leave.
+fn middle(s: &App, w: f32) -> f32 { let n = if s.choose.is_some() { 8.0 } else { 6.0 }; w - 16.0 - 34.0 * n - 8.0 - 2.0 * (n + 2.0) }
+
 fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let t = s.tab();
     let up = matches!(&t.loc, Loc::Dir(p) if p.parent().is_some());
@@ -120,7 +125,12 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
     let search = if there { t.search.as_ref() } else { Some(&s.ui.said).filter(|_| part > 0.0) };
     // At the end of the path, or of the search while that's there.
     let find = || el().key("find").label("搜索").size(28.0, 28.0).center().radius(8.0).hover(l.hover).on_press(Act::Find).child(glyph(s, "edit-find-symbolic", 16.0, if s.ui.hot == "find" { l.text } else { l.dim }));
-    let path = row().h(38.0).grow(1.0).pl(12.0).pr(if search.is_none() { 6.0 } else if tight { 42.0 } else { (42.0 - FIND * part).max(12.0) }).gap(8.0).center_y().radius(12.0).fill(l.field)
+    // While the search comes, the ground is cut in two beside the sign, and only then do the new ends get round.
+    let cut = 12.0 * (1.0 - part * 2.0).max(0.0);
+    let piece = |w: f32, from: f32| row().w(w).h(38.0).center_y().scroll(0.0).child(el().pin(Some(from), Some(0.0), None, None).size(w + cut, 38.0).radius(12.0).fill(l.field));
+    let (gap, wide) = if tight { (16.0 * part * (1.0 - part), SIGN + (middle(s, w) - SIGN) * part) } else { (8.0 * part, SIGN + (FIND - 8.0 - SIGN) * part) };
+    let path = if search.is_none() { row().h(38.0).grow(1.0).pr(6.0).radius(12.0).fill(l.field) } else { piece((middle(s, w) - wide - gap).max(0.0), 0.0).pr(12.0 * part) };
+    let path = path.pl(12.0).gap(8.0).center_y()
         .child(if let Loc::Dir(p) = &t.loc {
             // The folder's own icon in colour, as in Thunar.
             let own = s.special.iter().find(|d| d.0 == *p).map(|d| d.1);
@@ -136,12 +146,10 @@ fn toolbar(s: &App, l: &Look, w: f32) -> El {
         .child(el().w(4.0));
     bar = if let Some(q) = search {
         // It comes out of the end of the path, and the sign stays where it is.
-        let (gap, e) = if tight { (16.0 * part * (1.0 - part), row().grow(part)) } else { (8.0 * part, row().w((FIND - 8.0) * part)) };
         let mut f = input(l, q, Field::Search, "搜索");
         if !there { f.action = None; }
-        let e = e.h(38.0).pl(12.0 * part).pr(42.0).center_y().radius(12.0).fill(l.field).child(f).child(find().pin(None, Some(5.0), Some(6.0), None));
-        let path = if tight { (part < 1.0).then(|| path.grow(1.0 - part).scroll(0.0)) } else { Some(path) };
-        bar.child(row().grow(1.0).center_y().children(path).child(el().w(gap)).child(e))
+        let e = piece(wide, -cut).pl(12.0 * part).pr(SIGN).child(f).child(find().pin(None, Some(5.0), Some(6.0), None));
+        bar.child(row().grow(1.0).center_y().children((!tight || part < 1.0).then_some(path)).child(el().w(gap)).child(e))
     } else { bar.child(path) };
     bar = bar.child(el().w(4.0));
     if s.choose.is_some() { bar = bar.child(button(s, l, "view", menu::view_icon(s.prefs.view), "视图", true, Act::View)).child(button(s, l, "new-dir", "folder-new-symbolic", "新建文件夹", s.dir().is_some(), Act::NewDir)); }
@@ -1042,7 +1050,9 @@ mod tests {
                 assert!(come[2].unwrap().iter().zip(shut[2].unwrap()).all(|(a, b)| (a - b).abs() < 0.01), "{w} {part}");
                 let (path, find) = (come[0], come[1].unwrap());
                 if part < 0.01 { assert!(find[2] < 1.0 && (path.unwrap()[2] - shut[0].unwrap()[2]).abs() < 1.0, "{come:?} {shut:?}"); }
-                assert!(w < 500.0 || path.is_none_or(|r| r[0] + r[2] <= find[0] + 1.0), "{come:?}");
+                assert!(path.is_none_or(|r| r[2] < 1.0 || r[0] + r[2] <= find[0] + 1.0), "{come:?}");
+                // The seam between them never passes under the sign.
+                assert!(find[0] + find[2] <= come[2].unwrap()[0] && path.is_none_or(|r| r[2] < 1.0 || r[0] + r[2] <= come[2].unwrap()[0]), "{come:?}");
                 assert_eq!(path.is_none(), w < 500.0 && part == 1.0);
             }
         }

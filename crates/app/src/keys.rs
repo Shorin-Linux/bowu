@@ -9,7 +9,8 @@ pub fn start_search(s: &mut App) {
     if s.columns() { s.tab_mut().visual = None; let t = s.tab_mut(); t.stay(); if t.search.is_none() && let (Some(p), Some(r)) = (t.cursor.clone(), t.cursor_row()) { t.memory.insert(t.loc.clone(), (p, r)); } }
     let mut e = TextEdit::new("");
     e.focused = true;
-    if let Some(c) = &mut s.choose { c.name.focused = false; }
+    let new = s.tab().search.is_none();
+    if let Some(c) = &mut s.choose { if new { c.named = c.name.focused; } c.name.focused = false; }
     s.tab_mut().search = Some(e);
 }
 pub fn stop_search(s: &mut App) {
@@ -20,8 +21,10 @@ pub fn stop_search(s: &mut App) {
     s.stepped += 1;
     let t = s.tab_mut();
     t.stay();
-    t.search = None;
+    let typing = t.search.take().is_some_and(|e| e.focused);
     if columns && let Some((p, _)) = t.memory.get(&t.loc) { t.cursor = Some(p.clone()); }
+    // Whoever was typing the name goes on with that.
+    if let Some(c) = &mut s.choose && std::mem::take(&mut c.named) && typing { c.name.focused = true; }
     s.load(false);
 }
 
