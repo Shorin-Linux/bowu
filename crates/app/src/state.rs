@@ -21,7 +21,7 @@ use bowu_core::opening::{self, ToOpen};
 use bowu_core::{archive, custom, drives};
 use crate::cover;
 use qingqi::watch;
-use qingqi::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Waker, Window as Tx}};
+use qingqi::{edit::TextEdit, keys::{Key, Mods}, paint::Pixels, window::{Landing, Take, Waker, Window as Tx}};
 
 use crate::pictures::{self, fit, Got, Pictures, Want};
 
@@ -121,7 +121,7 @@ pub enum Listed { #[default] Not, Own, Open, Shut }
 /// Those that are done sooner never show it.
 const LISTED: Duration = Duration::from_millis(500);
 
-pub struct Job { began: Instant, pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool, /** For those that count bytes. */ pub pace: Option<Pace> }
+pub struct Job { began: Instant, pub id: u64, pub label: &'static str, /** The file it's about, or how many. */ pub what: String, pub progress: Arc<Progress>, /** What `App::stepped` was when it began. */ since: u64, /** Where its files are and go. */ on: Vec<PathBuf>, /** It can be stopped, though there's no telling how far it is. */ pub stops: bool, /** For those that count bytes. */ pub pace: Option<Pace>, /** What's told once all of it is done, and how many files that is. */ land: Option<(Landing, usize)> }
 
 /// How fast a job is and how long it still takes, calm enough to read.
 pub struct Pace { began: Instant, seen: VecDeque<(Instant, u64)>, /** Bytes a second, and when that was last said anew. */ pub speed: Option<(u64, Instant)>, /** Seconds left. */ pub left: Option<u64>, /** What it would be now, and since when. */ want: (u64, Instant) }
@@ -218,7 +218,7 @@ pub enum Dialog {
     Batch { paths: Vec<PathBuf>, find: TextEdit, with: TextEdit },
     NewDir(TextEdit),
     NewFile(TextEdit, Option<PathBuf>),
-    Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String> },
+    Conflict { kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String>, /** Where they were dragged from, if they were. */ land: Option<Landing> },
     Delete(Vec<PathBuf>),
     /// Asks before these go to the trash.
     Trash(Vec<PathBuf>),
@@ -1187,21 +1187,36 @@ impl App {
         self.transfer(kind, v, dir);
     }
 
-    pub fn dropped(&mut self, files: &[PathBuf], dir: PathBuf, tx: &mut Tx) {
-        if self.choose.is_some() { return self.point_at(files); }
+    /// `whole`: these are all there were, and not only those that are files.
+    pub fn dropped(&mut self, mut files: Vec<PathBuf>, whole: bool, dir: PathBuf, land: Landing, tx: &mut Tx) {
+        if self.choose.is_some() { land.done(Take::Copy); return self.point_at(&files); }
         let (own, m) = (std::mem::take(&mut self.ui.over_own), tx.mods());
-        self.drop_on = None;
-        // Let go where the drag began.
-        if own && !m.ctrl && files.iter().all(|f| f.parent() == Some(&dir) || *f == dir) { return; }
-        let kind = if m.alt { Kind::Link } else if own && !m.ctrl && same_disk(files, &dir) { Kind::Move } else { Kind::Copy };
-        self.transfer(kind, files.to_vec(), dir);
+        if own {
+            // It's this window that waits.
+            let moves = land.moves();
+            land.done(if moves { Take::Move } else { Take::Copy });
+            // Let go where the drag began.
+            if !m.ctrl && files.iter().all(|f| f.parent() == Some(&dir) || *f == dir) { return; }
+            let kind = if m.alt { Kind::Link } else if !m.ctrl && same_disk(&files, &dir) { Kind::Move } else { Kind::Copy };
+            return self.transfer(kind, files, dir);
+        }
+        let g = Guests::new(files.clone(), whole);
+        // Without `land` the source hears that nothing came of it.
+        if !m.ctrl && g.home == Some(spot(&dir)) { return; }
+        let kind = if m.alt { Kind::Link } else if !m.ctrl && land.moves() && g.may_go(&dir) { Kind::Move } else { Kind::Copy };
+        let all = files.len();
+        // Those that are here already need no copy beside them.
+        if kind == Kind::Copy && !m.ctrl { let here = spot(&dir); files.retain(|f| f.parent().is_none_or(|p| spot(p) != here)); }
+        let land = Some(land).filter(|_| whole && files.len() == all);
+        self.transfer_for(kind, files, dir, land);
     }
 
     /// Asks first when names are taken.
-    pub fn transfer(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf) {
+    pub fn transfer(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf) { self.transfer_for(kind, sources, dir, None); }
+    fn transfer_for(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, land: Option<Landing>) {
         if sources.is_empty() { return; }
         let names = if kind == Kind::Link { vec![] } else { ops::conflicts(&sources, &dir) };
-        if names.is_empty() { self.start(kind, sources, dir, Conflict::KeepBoth); } else { self.dialog = Some(Dialog::Conflict { kind, sources, dir, names }); }
+        if names.is_empty() { self.start_for(kind, sources, dir, Conflict::KeepBoth, land); } else { self.dialog = Some(Dialog::Conflict { kind, sources, dir, names, land }); }
     }
 
     fn job_for(&mut self, label: &'static str, v: &[PathBuf]) -> (u64, Arc<Progress>) {
@@ -1219,13 +1234,16 @@ impl App {
         let mut left = LEFT.lock().unwrap();
         left.retain(|p| p.strong_count() > 0);
         left.push(Arc::downgrade(&progress));
-        self.jobs.push(Job { began: Instant::now(), id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: (label == COPYING.get() || label == MOVING.get()).then(|| Pace::new(Instant::now())) });
+        self.jobs.push(Job { began: Instant::now(), id: self.next, label, what: String::new(), progress: progress.clone(), since: self.stepped, on: vec![], stops: false, pace: (label == COPYING.get() || label == MOVING.get()).then(|| Pace::new(Instant::now())), land: None });
         (self.next, progress)
     }
 
-    pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) {
+    #[cfg(test)]
+    pub fn start(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict) { self.start_for(kind, sources, dir, how, None); }
+    fn start_for(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, how: Conflict, land: Option<Landing>) {
         let (id, p) = self.job_for(match kind { Kind::Copy => COPYING.get(), Kind::Move => MOVING.get(), Kind::Link => tr("Creating links", "正在创建链接") }, &sources);
         self.jobs.last_mut().unwrap().on.extend(sources.iter().filter_map(|p| p.file_name()).map(|n| dir.join(n)));
+        self.jobs.last_mut().unwrap().land = land.map(|l| (l, sources.len()));
         self.spawn(move || Some(Msg::Done(id, kind, ops::transfer(kind, &sources, &dir, how, &p))));
     }
 
@@ -1613,7 +1631,7 @@ impl App {
             }
             Dialog::Login { uri, user, password, to, .. } => { self.connect(uri, Some((user.text.trim().to_owned(), password.text.clone())), to); return; }
             Dialog::EmptyTrash => { self.empty_trash(); return; }
-            Dialog::Conflict { kind, sources, dir, .. } => { self.start(kind, sources, dir, Conflict::KeepBoth); return; }
+            Dialog::Conflict { kind, sources, dir, land, .. } => { self.start_for(kind, sources, dir, Conflict::KeepBoth, land); return; }
             Dialog::Properties { stop, .. } => { stop.store(true, Relaxed); return; }
             _ => return,
         };
@@ -1664,7 +1682,7 @@ impl App {
     pub fn answer(&mut self, a: Act) {
         match a {
             Act::Ok => self.confirm(), Act::Cancel => self.cancel(),
-            Act::Pick(how) => { self.picked = None; if let Some(Dialog::Conflict { kind, sources, dir, .. }) = self.dialog.take() { self.start(kind, sources, dir, how); } }
+            Act::Pick(how) => { self.picked = None; if let Some(Dialog::Conflict { kind, sources, dir, land, .. }) = self.dialog.take() { self.start_for(kind, sources, dir, how, land); } }
             Act::Action(i) => self.edit_action(i),
             Act::OpenUrl(url) => self.launch(move |f| f.spawn(std::process::Command::new("xdg-open").arg(url), "")),
             _ => {}
@@ -1993,7 +2011,7 @@ impl App {
         any
     }
 
-    fn reload_all(&mut self) {
+    pub fn reload_all(&mut self) {
         self.recount += 1;
         for t in &mut self.tabs { if t.search.is_none() && t.serial != 0 { t.stale = true; } }
         if self.tab().stale { self.load(false); }
@@ -2124,6 +2142,8 @@ impl App {
             Msg::Error(t, b) => self.fail(&t, b),
             Msg::Choose(mime, v) => self.choose_app(mime, v),
             Msg::Done(id, kind, r) => {
+                // A part isn't enough: after a move the source may remove all of them.
+                if let Some((l, n)) = self.jobs.iter_mut().find(|j| j.id == id).and_then(|j| j.land.take()) && is_whole(&r, n) { l.done(if kind == Kind::Move { Take::Move } else { Take::Copy }); }
                 let to: Vec<PathBuf> = r.made.iter().map(|m| m.1.clone()).collect();
                 if kind == Kind::Move { self.move_along(&r.made); }
                 let new = if kind == Kind::Move { Undo::Move(r.made) } else { Undo::Made(to.clone()) };
@@ -2237,6 +2257,49 @@ pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let dev = |p: &Path| p.symlink_metadata().ok().map(|m| m.dev());
     dev(dir).is_some() && files.iter().all(|f| dev(f) == dev(dir))
+}
+
+/// Whether each of `n` files is where it should be.
+fn is_whole(r: &Report, n: usize) -> bool { r.errors.is_empty() && !r.cancelled && r.made.len() == n }
+
+/// Tells whether two paths lead to the same folder.
+fn spot(p: &Path) -> Option<(u64, u64)> { use std::os::unix::fs::MetadataExt; p.metadata().ok().map(|m| (m.dev(), m.ino())) }
+
+/// Files other programs lend to one that's shut in. What they are for the rest isn't known there.
+fn is_lent(p: &Path) -> bool { p.strip_prefix("/run/user").is_ok_and(|p| p.components().nth(1).is_some_and(|c| c.as_os_str() == "doc")) }
+
+/// Files dragged here from another window, and what has to be known of them. It's found out once and not with every movement.
+pub struct Guests { pub files: Vec<PathBuf>, /** They could be taken away from where they are. */ loose: bool, /** The one disk they're all on. */ disk: Option<u64>, /** The one folder they're all in. */ home: Option<Option<(u64, u64)>> }
+impl Guests {
+    pub fn new(files: Vec<PathBuf>, whole: bool) -> Self {
+        use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+        let writes = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::faccessat(libc::AT_FDCWD, p.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } == 0);
+        let me = unsafe { libc::geteuid() };
+        // Most of them share a folder.
+        let mut dirs: HashMap<&Path, (Option<(u64, u64)>, bool, Option<u32>)> = HashMap::new();
+        let (mut loose, mut disks, mut homes) = (whole && !files.is_empty(), HashSet::new(), HashSet::new());
+        for f in &files {
+            let (Some(d), Ok(m)) = (f.parent(), f.symlink_metadata()) else { loose = false; homes.insert(None); continue };
+            let (at, open, owner) = *dirs.entry(d).or_insert_with(|| (spot(d), writes(d), d.metadata().ok().filter(|m| m.mode() & libc::S_ISVTX != 0).map(|m| m.uid())));
+            // In a folder like /tmp only one's own files can go. And a folder that goes elsewhere is itself written to.
+            loose &= open && !is_lent(f) && (me == 0 || owner.is_none_or(|o| o == me || m.uid() == me)) && (!m.is_dir() || writes(f));
+            disks.insert(m.dev());
+            homes.insert(at);
+        }
+        let disk = disks.iter().next().copied().filter(|_| loose && disks.len() == 1);
+        let home = homes.iter().next().copied().filter(|h| h.is_some() && homes.len() == 1);
+        Guests { files, loose, disk, home }
+    }
+    fn may_go(&self, dir: &Path) -> bool { self.loose && !is_lent(dir) }
+    /// What becomes of them in this folder, and whether the other way would do as well.
+    pub fn take(&self, dir: &Path, ctrl: bool) -> Option<(Take, bool)> {
+        if ctrl { return Some((Take::Copy, false)); }
+        if self.home == Some(spot(dir)) || self.files.iter().any(|f| dir.starts_with(f)) { return None; }
+        if !self.may_go(dir) { return Some((Take::Copy, false)); }
+        use std::os::unix::fs::MetadataExt;
+        let here = self.disk.is_some() && self.disk == dir.metadata().ok().map(|m| m.dev());
+        Some((if here { Take::Move } else { Take::Copy }, true))
+    }
 }
 
 /// New names for a batch rename. `{n}` counts, padded so the names sort.
@@ -2459,7 +2522,7 @@ pub mod tests {
     fn enter_presses_the_button_the_keys_are_on() {
         let (mut s, d) = app("buttons", "a to/a");
         let far = d.join("to");
-        let conflict = |n: usize| Dialog::Conflict { kind: Kind::Copy, sources: vec![d.join("a"); n], dir: far.clone(), names: vec!["a".into()] };
+        let conflict = |n: usize| Dialog::Conflict { kind: Kind::Copy, sources: vec![d.join("a"); n], dir: far.clone(), names: vec!["a".into()], land: None };
         let show = |a: &Act| match a { Act::Ok => "ok", Act::Cancel => "cancel", Act::Pick(Conflict::Skip) => "skip", Act::Pick(Conflict::KeepBoth) => "both", Act::Pick(Conflict::Replace) => "replace", Act::Action(None) => "add", Act::OpenUrl(_) => "url", _ => "?" };
         let all: [(Dialog, &str, &str); 9] = [
             (Dialog::Delete(vec![]), "cancel ok", "ok"), (Dialog::Trash(vec![]), "cancel ok", "ok"), (Dialog::EmptyTrash, "cancel ok", "ok"), (Dialog::Overwrite(d.join("a")), "cancel ok", "cancel"), (Dialog::Quit, "cancel ok", "cancel"),
@@ -3568,5 +3631,42 @@ pub mod tests {
         // Another folder is no place for it.
         s.load(true);
         assert!(s.large.is_none());
+    }
+
+    #[test]
+    fn files_from_elsewhere() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let (_s, d) = app("guests", "from/a from/b from/dir/in other/c to/x");
+        let (from, to) = (d.join("from"), d.join("to"));
+        let of = |v: &[&str]| Guests::new(v.iter().map(|f| d.join(f)).collect(), true);
+        let (mv, cp, only) = (Some((Take::Move, true)), Some((Take::Copy, true)), Some((Take::Copy, false)));
+        let v = of(&["from/a", "from/dir"]);
+        assert_eq!((v.take(&to, false), v.take(&to, true)), (mv, only));
+        // Where they are already there's nothing to do, also by another way there, and a folder doesn't go into itself.
+        symlink(&from, d.join("link")).unwrap();
+        assert_eq!((v.take(&from, false), v.take(&d.join("link"), false), v.take(&from, true), v.take(&from.join("dir"), false)), (None, None, only, None));
+        assert_eq!(of(&["from/a", "other/c"]).take(&from, false), mv);
+        // Another disk, and files of two.
+        if let Ok(m) = Path::new("/proc/self").metadata() && !same_disk(&[from.clone()], Path::new("/proc")) { assert!(m.is_dir()); assert_eq!(v.take(Path::new("/proc"), false), cp); }
+        // Not all of them are files, one isn't there, or it's lent.
+        assert_eq!(Guests::new(vec![d.join("from/a")], false).take(&to, false), only);
+        assert_eq!((of(&["from/a", "from/none"]).take(&to, false), Guests::new(vec![], true).take(&to, false)), (only, only));
+        assert!(is_lent(Path::new("/run/user/1000/doc/ab/f")) && !is_lent(Path::new("/run/user/1000/gvfs/doc/f")) && !is_lent(&from));
+        // What can't be taken away is copied.
+        if unsafe { libc::geteuid() } != 0 {
+            let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+            mode(&from.join("dir"), 0o555);
+            assert_eq!((of(&["from/dir"]).take(&to, false), of(&["from/a"]).take(&to, false)), (only, mv));
+            mode(&from.join("dir"), 0o755);
+            mode(&from, 0o555);
+            assert_eq!(of(&["from/a"]).take(&to, false), only);
+            mode(&from, 0o755);
+        }
+    }
+    #[test]
+    fn a_part_is_not_done() {
+        let p = |n: usize| Report { made: vec![("a".into(), "b".into()); n], ..Report::default() };
+        assert!(is_whole(&p(2), 2) && !is_whole(&p(1), 2));
+        assert!(!is_whole(&Report { errors: vec!["x".into()], ..p(2) }, 2) && !is_whole(&Report { cancelled: true, ..p(2) }, 2));
     }
 }
