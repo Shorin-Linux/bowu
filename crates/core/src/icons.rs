@@ -36,6 +36,8 @@ fn entry_in(dir: &Path, p: &Path, by: By, icon: &Path) -> Option<(String, bool)>
 
 fn text(p: &Path, by: By, icon: &Path) -> Option<String> {
     let (path, icon) = (p.to_str()?, icon.to_str()?);
+    // GLib takes such a program for one that isn't there, and with it the entry.
+    if matches!(by, By::Itself) && path.contains('%') { return None; }
     let name: String = p.file_name()?.to_str()?.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
     // First for the command, then for the file.
     let quoted: String = path.chars().flat_map(|c| [matches!(c, '"' | '`' | '$' | '\\').then_some('\\'), (c == '%').then_some('%'), Some(c)]).flatten().collect();
@@ -100,6 +102,10 @@ mod tests {
         let there = |n: &String| dir.join(format!("{n}.desktop")).exists();
         assert_eq!(ids.iter().map(there).collect::<Vec<_>>(), [true, false, false, true, true]);
         assert!(theirs.iter().all(|t| dir.join(t.0).exists()) && fs::read_dir(&dir).unwrap().count() == 7);
+        // GLib would refuse this one.
+        let p = t.path().join("50%.AppImage");
+        fs::write(&p, "x").unwrap();
+        assert!(entry_in(&dir, &p, By::Itself, &icon).is_none());
         // Something else by that name stays as it is, and there's none for what's gone.
         fs::write(dir.join(format!("{}.desktop", ids[3])), "[Desktop Entry]\nName=mine\n").unwrap();
         assert_eq!([&files[3], &files[1]].map(|p| entry_in(&dir, p, By::System, &icon)), [None, None]);
