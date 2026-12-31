@@ -2258,7 +2258,7 @@ fn kept(r: std::io::Result<()>) { if let Err(e) = r { eprintln!("bowu: orders: {
 fn tabs_file() -> PathBuf { qingqi::config_dir().join("bowu/tabs") }
 
 /// What a file's preview is called, by the thumbnail standard.
-pub fn thumb_name(p: &Path) -> String { format!("{:x}.png", md5::compute(qingqi::to_uri(p))) }
+pub fn thumb_name(p: &Path) -> String { bowu_core::thumbs::name(p) }
 
 /// The file itself, where a link leads to one. A preview is of that: it stays right when the link goes on to another.
 pub fn itself(p: &Path) -> PathBuf { if p.is_symlink() { p.canonicalize().unwrap_or_else(|_| p.to_owned()) } else { p.to_owned() } }

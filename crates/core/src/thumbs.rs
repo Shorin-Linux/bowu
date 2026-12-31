@@ -27,14 +27,25 @@ pub fn supported(mime: &str) -> bool { MAKERS.iter().any(|m| m.mimes.iter().any(
 /// What comes of asking someone else first.
 pub enum First { /** A PNG. */ Made(Vec<u8>), /** There can't be one, so a thumbnailer needn't try. */ Never, /** It's up to the thumbnailers. */ Pass }
 
+/// What the preview of a file is called, in the shared cache too.
+pub fn name(p: &Path) -> String { format!("{:x}.png", md5::compute(crate::to_uri(p))) }
+/// The preview there already is, best a small one.
+pub fn ready(p: &Path) -> Option<PathBuf> {
+    let (cache, name, time) = (crate::cache_dir(), name(p), p.metadata().and_then(|m| m.modified()).ok());
+    found(&cache, &name, time, false).or_else(|| found(&cache, &name, time, true))
+}
+fn found(cache: &Path, name: &str, modified: Option<SystemTime>, large: bool) -> Option<PathBuf> {
+    let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
+    ["large", "x-large", "xx-large"][large as usize..].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([own(cache, name, large)]).find(|f| current(f))
+}
+fn own(cache: &Path, name: &str, large: bool) -> PathBuf { cache.join("bowu/thumbnails").join(if large { format!("512-{name}") } else { name.into() }) }
+
 /// A preview no older than the file, from the shared cache or our own, or made now. Can take seconds.
 /// `large` ones are up to 512 pixels wide and high, the others 256. `first` is asked for one of that size before any thumbnailer.
 pub fn get(p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large: bool, first: impl Fn(u32) -> First) -> Option<PathBuf> { get_in(&crate::cache_dir(), p, mime, modified, name, large, first) }
 fn get_in(cache: &Path, p: &Path, mime: &str, modified: Option<SystemTime>, name: &str, large: bool, first: impl Fn(u32) -> First) -> Option<PathBuf> {
-    let current = |f: &Path| f.metadata().and_then(|m| m.modified()).ok().zip(modified).is_some_and(|(t, m)| t >= m);
-    let dir = cache.join("bowu/thumbnails");
-    let f = dir.join(if large { format!("512-{name}") } else { name.into() });
-    if let Some(f) = ["large", "x-large", "xx-large"][large as usize..].iter().map(|s| cache.join("thumbnails").join(s).join(name)).chain([f.clone()]).find(|f| current(f)) { return Some(f); }
+    if let Some(f) = found(cache, name, modified, large) { return Some(f); }
+    let (dir, f) = (cache.join("bowu/thumbnails"), own(cache, name, large));
     std::fs::create_dir_all(&dir).ok()?;
     // Written aside first, so a half-made preview is never picked up. Two links to one file may have it made at the same time.
     static NEXT: AtomicU32 = AtomicU32::new(0);

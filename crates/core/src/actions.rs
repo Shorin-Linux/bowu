@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use qingqi_core::lang::{Tr, about, tr};
 use crate::apps::{Focus, Started, terminal};
-use crate::find_program;
+use crate::{find_program, icons};
 use crate::list::Entry;
 use crate::ops::{self, Progress, Report};
 use crate::process::{self, TempDir};
@@ -437,7 +437,14 @@ pub fn runnable(e: &Entry) -> bool {
 }
 /// A binary, which no other program could open.
 pub fn program(e: &Entry) -> bool { !e.is_dir && e.mode & 0o111 != 0 && ["application/x-executable", "application/x-pie-executable", "application/vnd.appimage", "application/x-iso9660-appimage"].contains(&e.mime) }
-pub fn start(f: &Path, focus: &Focus) -> Result<Started, String> { focus.spawn(Command::new(f).current_dir(f.parent().unwrap_or(Path::new("/"))), "") }
+pub fn start(f: &Path, focus: &Focus) -> Result<Started, String> {
+    let mut new = false;
+    // Of all programs, only AppImages may have a preview.
+    focus.ask(|| icons::entry(f, icons::By::Itself).map(|(id, n)| { new = n; id }).unwrap_or_default());
+    let r = focus.spawn(Command::new(f).current_dir(f.parent().unwrap_or(Path::new("/"))), "");
+    if new { icons::tidy(); }
+    r
+}
 
 /// Changes what one group of people may do: nothing, read, or read and write. Opening a folder also
 /// takes the "execute" bit, and a program stays one for those who may read it.

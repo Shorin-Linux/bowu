@@ -28,7 +28,7 @@ impl Desk {
     }
     fn program(&self, name: &str, types: &str) { self.program_with(name, types, ""); }
     fn program_with(&self, name: &str, types: &str, more: &str) {
-        let (sh, out) = (self.0.join(name), self.0.join("got"));
+        let (sh, out) = (self.0.join(name.replace('/', "_")), self.0.join("got"));
         // One write for each start, so nothing mixes.
         std::fs::write(&sh, format!("#!/bin/sh\nprintf '%s\\n' \"{name} ${{1##*/}}\" >> '{}'\n", out.display())).unwrap();
         std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -97,12 +97,69 @@ fn the_system_decides(dir: &Path) {
     assert!(by.len() > 4 && by.contains("org.x.Text") && by.contains("film"), "{by:?}");
 }
 
+/// What the compositor is told, so that the right icon shows while it starts.
+fn starts_show_an_icon(dir: &Path) {
+    let d = Desk::new(dir, "icons");
+    d.program("runner", "application/x-msdownload;application/vnd.microsoft.portable-executable;");
+    std::fs::create_dir(d.0.join("data/applications/kde")).unwrap();
+    d.program("kde/write", "text/plain;");
+    d.program("office", &format!("{};", of_name("a.docx")));
+    let apps = installed();
+    let menus = d.0.join("data/applications");
+    let own = || { let mut v: Vec<_> = std::fs::read_dir(&menus).unwrap().filter_map(|e| e.unwrap().file_name().into_string().unwrap().strip_suffix(".desktop").filter(|n| n.starts_with("bowu-")).map(str::to_owned)).collect(); v.sort(); v };
+    let told = |files: &[&Path]| {
+        let said = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let (s, m) = (said.clone(), menus.clone());
+        // There by the time it's told.
+        let f = Focus::new(move |id| { assert!(!id.starts_with("bowu-") || m.join(format!("{id}.desktop")).exists()); s.lock().unwrap().push(id.to_owned()); None });
+        let got = d.got(|| open(given(&files.iter().map(|p| p.to_path_buf()).collect::<Vec<_>>()), &apps, &f, Busy::new(), |r| panic!("{:?}", r.map(|r| r.1))));
+        (said.lock().unwrap().clone(), got)
+    };
+    let write = |n: &str, b: &[u8]| { let p = d.0.join("files").join(n); std::fs::write(&p, b).unwrap(); p };
+    let (txt, py, exe) = (write("a.txt", b"x"), write("a.py", b"x"), write("a 100% \"b\" $c.exe", b"MZ\x90\0"));
+    assert_eq!(told(&[&txt]), (vec!["kde-write".into()], vec!["kde/write a.txt".into()]));
+    assert_eq!(told(&[&py]).0, ["kde-write"]);
+    assert_eq!(told(&[&d.file("a.docx")]).0, ["office"]);
+    // Nobody waits for a preview, and there's no entry without one.
+    let got = vec!["runner a 100% \"b\" $c.exe".to_owned()];
+    assert_eq!((told(&[&exe]), own().len()), ((vec!["runner".into()], got.clone()), 0));
+    let preview = |p: &Path| { let t = d.0.join(".cache/bowu/thumbnails"); std::fs::create_dir_all(&t).unwrap(); let f = t.join(bowu_core::thumbs::name(p)); std::fs::write(&f, "png").unwrap(); f };
+    preview(&exe);
+    let (ids, ran) = told(&[&exe]);
+    assert_eq!((&ids, &ran), (&own(), &got));
+    // It's in no list of programs, and what opens such files is still the same, for the system too.
+    assert!(std::process::Command::new("update-desktop-database").arg(&menus).status().unwrap().success());
+    assert_eq!(installed(), apps);
+    assert_eq!(d.got(|| { std::process::Command::new("gio").arg("open").arg(&exe).status().unwrap(); }), got);
+    // By itself it opens that very file.
+    let entry = menus.join(format!("{}.desktop", ids[0]));
+    assert_eq!(d.got(|| { std::process::Command::new("gio").arg("launch").arg(&entry).status().unwrap(); }), got);
+    assert!(std::process::Command::new("desktop-file-validate").arg(&entry).status().is_ok_and(|s| s.success()));
+    // The first is gone when the next one is written.
+    let other = write("other.exe", b"MZ\x90\0");
+    preview(&other);
+    std::fs::remove_file(&exe).unwrap();
+    let ids = told(&[&other]).0;
+    for _ in 0..100 { if own() == ids { break; } std::thread::sleep(Duration::from_millis(10)); }
+    assert_eq!(own(), ids);
+    // An AppImage that's started by itself.
+    let image = d.0.join("files/tool.AppImage");
+    std::fs::copy(d.0.join("office"), &image).unwrap();
+    preview(&image);
+    let id = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let i = id.clone();
+    let got = d.got(|| { bowu_core::actions::start(&image, &Focus::new(move |s| { *i.lock().unwrap() = s.into(); None })).unwrap(); });
+    assert_eq!(got, ["office "]);
+    assert!(own().contains(&id.lock().unwrap()) && own().len() == 2);
+}
+
 #[test]
 fn no_file_comes_back() {
     let dir = tempfile::tempdir().unwrap();
     // SAFETY: there's no other thread. No bus, so that what's started over it runs its command.
     unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"); }
     the_system_decides(dir.path());
+    starts_show_an_icon(dir.path());
     let files = |d: &Desk| NAMES.map(|n| d.file(n)).to_vec();
 
     // The user has File Roller for archives, and so for what's made like them.

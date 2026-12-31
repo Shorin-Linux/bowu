@@ -9,6 +9,7 @@ pub mod custom;
 mod disk;
 pub mod drives;
 pub mod front;
+pub mod icons;
 pub mod list;
 pub mod mime;
 mod numbers;

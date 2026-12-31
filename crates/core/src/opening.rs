@@ -3,11 +3,11 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicUsize, Ordering::Relaxed}};
+use std::sync::{Arc, Mutex, OnceLock, atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed}};
 
 use crate::apps::{self, App, Busy, Focus, Started};
 use crate::mime::{Names, UNKNOWN, is_a, named, of_name};
-use crate::{archive, remote::{self, out}};
+use crate::{archive, icons, remote::{self, out}};
 
 /// bowu's own desktop file.
 pub const OWN: &str = "bowu.desktop";
@@ -43,7 +43,7 @@ fn inside(p: &Path) -> Result<String, String> {
 pub fn open(mut files: Vec<ToOpen>, apps: &[App], focus: &Focus, busy: Busy, say: impl Fn(Result<(PathBuf, &'static str), String>) + Sync) {
     const AT_ONCE: usize = 16;
     sort(&mut files);
-    let o = Opener { apps, focus, known: Mutex::default(), names: OnceLock::new(), handled: !apps::for_mime(apps, "x-scheme-handler/file").is_empty() };
+    let o = Opener { apps, focus, known: Mutex::default(), names: OnceLock::new(), new: AtomicBool::new(false), handled: apps::for_mime(apps, "x-scheme-handler/file").first().copied() };
     let (next, say) = (AtomicUsize::new(0), &say);
     std::thread::scope(|s| {
         let work = || while let Some(f) = files.get(next.fetch_add(1, Relaxed)) {
@@ -56,6 +56,7 @@ pub fn open(mut files: Vec<ToOpen>, apps: &[App], focus: &Focus, busy: Busy, say
         let all: Vec<_> = (0..files.len().min(AT_ONCE)).map(|_| s.spawn(work)).collect();
         for t in all { t.join().ok(); }
         drop(busy);
+        if o.new.load(Relaxed) { icons::tidy(); }
     });
 }
 /// What has to be looked into may be slow to answer.
@@ -63,7 +64,7 @@ fn sort(files: &mut [ToOpen]) { files.sort_by_key(|f| by_name(&f.path) == UNKNOW
 
 enum Given { Away(Started), Back(PathBuf, &'static str) }
 type Known = Mutex<HashMap<String, Arc<OnceLock<Result<With, String>>>>>;
-struct Opener<'a> { apps: &'a [App], focus: &'a Focus, known: Known, names: OnceLock<Names>, /** Something takes files of every type, before anything that's for theirs. */ handled: bool }
+struct Opener<'a> { apps: &'a [App], focus: &'a Focus, known: Known, names: OnceLock<Names>, /** An entry with an icon was written. */ new: AtomicBool, /** What takes files of every type, before anything that's for theirs. */ handled: Option<&'a App> }
 
 impl Opener<'_> {
     fn with(&self, mime: &str) -> Result<With, String> {
@@ -94,15 +95,25 @@ impl Opener<'_> {
         self.names.get_or_init(Names::read).only(p.file_name()?.to_str()?).map(str::to_owned)
     }
 
+    /// Has the user see what starts: the file itself if it's a program with an icon, or else what opens it, which is `app` if that's known for sure and a good guess otherwise.
+    fn show(&self, f: &Path, mime: &str, app: Option<&App>) {
+        self.focus.ask(|| {
+            if icons::runs(mime) && let Some((id, new)) = icons::entry(f, icons::By::System) { self.new.fetch_or(new, Relaxed); return id; }
+            let not_own = |a: &&App| a.id != OWN;
+            let kin = || self.apps.iter().filter(not_own).find(|a| a.mimes.iter().any(|m| m != UNKNOWN && is_a(mime, m)));
+            app.or(self.handled).or_else(|| apps::for_mime(self.apps, mime).into_iter().find(not_own)).or_else(kin).map(|a| a.short_id().to_owned()).unwrap_or_default()
+        });
+    }
+
     fn open(&self, f: &ToOpen) -> Result<Given, String> {
-        if self.handled || plain(&f.path, f.link, f.mime) && !self.over_bus(f.mime) { return self.focus.open(std::slice::from_ref(&f.path)).map(Given::Away); }
+        if self.handled.is_some() || plain(&f.path, f.link, f.mime) && !self.over_bus(f.mime) { self.show(&f.path, f.mime, None); return self.focus.open(std::slice::from_ref(&f.path)).map(Given::Away); }
         let p = named(&f.path);
         // By the system's judgement: many endings stand for several types. Only where one doesn't, it needn't be asked.
         let mime = match self.only(&p) { Some(m) => m, None => inside(&p)? };
         match if doubtful(&mime) || self.over_bus(&mime) { self.with(&mime)? } else { With::System } {
-            With::System => self.focus.open(&[p]).map(Given::Away),
-            With::Default(a) => self.focus.open_by_default(&a, &p).map(Given::Away),
-            With::Program(a) => self.focus.open_with(&a, &[p]).map(Given::Away),
+            With::System => { self.show(&f.path, &mime, None); self.focus.open(&[p]) }.map(Given::Away),
+            With::Default(a) => { self.show(&f.path, &mime, Some(&a)); self.focus.open_by_default(&a, &p) }.map(Given::Away),
+            With::Program(a) => { self.show(&f.path, &mime, Some(&a)); self.focus.open_with(&a, &[p]) }.map(Given::Away),
             // Types are kept for the whole run, like those from the system's lists.
             With::Unknown => { let name = by_name(&p); Ok(Given::Back(p, if name == mime { name } else { archive::types().find(|t| *t == mime).unwrap_or_else(|| mime.leak()) })) }
         }

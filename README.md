@@ -56,6 +56,8 @@ place=~/.config
 
 只写一行空的 `place=` 表示都不显示。
 
+从博物启动 exe 和 AppImage 时，博物会在 `~/.local/share/applications/` 写入 `bowu-*.desktop`，供桌面显示程序自己的图标，菜单里不会出现。程序删除后，对应的文件会自动清理。网络位置和移动设备上的程序不写入。
+
 ## 许可证
 
 [MIT](LICENSE)
