@@ -304,7 +304,7 @@ impl Preview {
     fn lay(&mut self, p: &mut Painter, w: f32, k: f32, l: Look) {
         let Some(s) = &mut self.shown else { return };
         let of = [(w * k).to_bits(), (l.size * k).to_bits()];
-        let st = |size: f32, mono| Style { size: (size * k * 64.0) as i32, bold: !mono, mono };
+        let st = |size: f32, mono: bool| Style { size: (size * k * 64.0) as i32, bold: !mono, mono };
         if s.of != of {
             s.of = of;
             let lines = qingqi::el::fit(p, &s.entry.name, st(l.size, false), (w - EDGE * 2.0) * k, Cut::Wrap(3)).len();
