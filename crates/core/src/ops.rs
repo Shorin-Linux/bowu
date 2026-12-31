@@ -88,9 +88,14 @@ pub(crate) fn free_name(dir: &Path, name: &str) -> io::Result<()> {
 
 fn exists(p: &Path) -> bool { p.symlink_metadata().is_ok() }
 
+/// Tells which file or folder a path leads to.
+pub fn identity(p: &Path) -> Option<(u64, u64)> { p.metadata().ok().map(|m| (m.dev(), m.ino())) }
+/// Whether the file is in this folder, even if its path gets there another way.
+fn is_in(f: &Path, dir: &Path) -> bool { f.parent().is_some_and(|p| p == dir || identity(p).is_some_and(|p| identity(dir) == Some(p))) }
+
 /// Names in `sources` that `dir` already has, not counting the files themselves.
 pub fn conflicts(sources: &[PathBuf], dir: &Path) -> Vec<String> {
-    sources.iter().filter(|s| s.parent() != Some(dir)).filter_map(|s| s.file_name()).filter(|n| exists(&dir.join(n))).map(|n| n.to_string_lossy().into_owned()).collect()
+    sources.iter().filter_map(|s| s.file_name().map(|n| (s, n))).filter(|(s, n)| s.parent() != Some(dir) && exists(&dir.join(n)) && !is_in(s, dir)).map(|(_, n)| n.to_string_lossy().into_owned()).collect()
 }
 
 /// Renames without ever replacing the target.
@@ -367,7 +372,7 @@ fn one(kind: Kind, from: &Path, dir: &Path, how: Conflict, d: &mut Disk, ours: i
     let name = name.to_str().ok_or_else(|| io::Error::other(tr("The file name isn't valid UTF-8", "文件名不是有效的 UTF-8")))?;
     let m = from.symlink_metadata()?;
     let same_dir = from.parent() == Some(dir);
-    if kind == Kind::Move && same_dir { return Ok(None); }
+    if kind == Kind::Move && is_in(from, dir) { return Ok(None); }
     if m.is_dir() && kind != Kind::Link {
         let (src, dst) = (from.canonicalize()?, dir.canonicalize()?);
         let id = |m: &fs::Metadata| (m.dev(), m.ino());
@@ -627,6 +632,25 @@ mod tests {
     fn r(p: PathBuf) -> String { fs::read_to_string(p).unwrap() }
     fn go(k: Kind, s: &[PathBuf], d: &Path, c: Conflict) -> Report { transfer(k, s, d, c, &Progress::default()) }
 
+    #[test]
+    fn the_same_folder_by_another_way() {
+        let t = tempfile::tempdir().unwrap();
+        let d = t.path();
+        for n in ["real", "far"] { fs::create_dir(d.join(n)).unwrap(); }
+        std::os::unix::fs::symlink(d.join("real"), d.join("link")).unwrap();
+        let v = [w(&d.join("real/f1"), "one"), w(&d.join("far/f2"), "two")];
+        let link = d.join("link");
+        assert!(conflicts(&v, &link).is_empty());
+        for how in [Conflict::KeepBoth, Conflict::Replace, Conflict::Skip] {
+            let x = go(Kind::Move, &v[..1], &link, how);
+            assert!(x.made.is_empty() && x.errors.is_empty() && x.replaced.is_empty());
+        }
+        let x = go(Kind::Move, &v, &link, Conflict::KeepBoth);
+        assert_eq!((x.made.len(), r(d.join("real/f1")), r(d.join("real/f2")), fs::read_dir(d.join("real")).unwrap().count()), (1, "one".into(), "two".into(), 2));
+        // Another file of that name still counts.
+        w(&d.join("far/f1"), "other");
+        assert_eq!(conflicts(&[d.join("far/f1")], &link), ["f1"]);
+    }
     #[test]
     fn errors_name_their_file_once_in_english() {
         if !qingqi_core::lang::in_english("ops::tests::errors_name_their_file_once_in_english") { return; }

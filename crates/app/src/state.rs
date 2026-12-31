@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering::{Relaxed, SeqCst}};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use qingqi::lang::{Tr, about, tr};
@@ -245,6 +245,10 @@ pub enum Dialog {
 }
 
 pub enum Msg {
+    /// More is known of files that are held over the window.
+    Known,
+    /// Files from another window were let go, and it's known what to do with them. `all` is how many there were, if they were nothing but files.
+    Landed { id: u64, plan: Option<(Kind, Vec<PathBuf>, Vec<String>)>, dir: PathBuf, land: Landing, all: Option<usize> },
     /// A folder other than the one on screen is watched now.
     Watched { path: PathBuf, wd: Option<i32>, by: Watcher },
     /// The last part says how the files marked elsewhere are now, if they still are.
@@ -1133,6 +1137,8 @@ impl App {
         let what = self.reads.swap_remove(self.reads.iter().position(|r| r.0 == id)?).1;
         let text = |d: Option<Vec<u8>>| String::from_utf8_lossy(&d.unwrap_or_default()).into_owned();
         match what {
+            // A part of a list isn't one: after a cut the rest would be lost, or the end of a name.
+            Read::Files(_) | Read::Link(_) if data.is_none() => self.fail(tr("Couldn't paste", "粘贴失败"), tr("Couldn't read the files on the clipboard", "无法读取剪贴板里的文件")),
             Read::Files(dir) => self.paste_uris(&text(data), dir),
             Read::Link(dir) => self.link_uris(&text(data), dir),
             Read::Text => return Some(text(data)),
@@ -1188,7 +1194,7 @@ impl App {
     }
 
     /// `whole`: these are all there were, and not only those that are files.
-    pub fn dropped(&mut self, mut files: Vec<PathBuf>, whole: bool, dir: PathBuf, land: Landing, tx: &mut Tx) {
+    pub fn dropped(&mut self, files: Vec<PathBuf>, whole: bool, dir: PathBuf, land: Landing, tx: &mut Tx) {
         if self.choose.is_some() { land.done(Take::Copy); return self.point_at(&files); }
         let (own, m) = (std::mem::take(&mut self.ui.over_own), tx.mods());
         if own {
@@ -1200,22 +1206,27 @@ impl App {
             let kind = if m.alt { Kind::Link } else if !m.ctrl && same_disk(&files, &dir) { Kind::Move } else { Kind::Copy };
             return self.transfer(kind, files, dir);
         }
-        let g = Guests::new(files.clone(), whole);
-        // Without `land` the source hears that nothing came of it.
-        if !m.ctrl && g.home == Some(spot(&dir)) { return; }
-        let kind = if m.alt { Kind::Link } else if !m.ctrl && land.moves() && g.may_go(&dir) { Kind::Move } else { Kind::Copy };
-        let all = files.len();
-        // Those that are here already need no copy beside them.
-        if kind == Kind::Copy && !m.ctrl { let here = spot(&dir); files.retain(|f| f.parent().is_none_or(|p| spot(p) != here)); }
-        let land = Some(land).filter(|_| whole && files.len() == all);
-        self.transfer_for(kind, files, dir, land);
+        // What was found out while they were held needn't be looked at again.
+        let (guests, spots) = self.ui.guests_go();
+        let g = guests.filter(|g| g.whole == whole && g.files == files).unwrap_or_else(|| Arc::new(Guests::new(files, whole)));
+        let spot = spots.get(&dir).cloned().unwrap_or_default();
+        let moves = land.moves();
+        // A drive can take its time, or never answer.
+        let id = self.job_for(if moves { MOVING.get() } else { COPYING.get() }, &g.files).0;
+        self.spawn(move || {
+            let here = *spot.get_or_init(|| ops::identity(&dir));
+            let plan = g.land(&dir, here, moves, m).map(|(kind, files)| { let names = if kind == Kind::Link { vec![] } else { ops::conflicts(&files, &dir) }; (kind, files, names) });
+            Some(Msg::Landed { id, plan, dir, land, all: whole.then_some(g.files.len()) })
+        });
     }
 
     /// Asks first when names are taken.
-    pub fn transfer(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf) { self.transfer_for(kind, sources, dir, None); }
-    fn transfer_for(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, land: Option<Landing>) {
-        if sources.is_empty() { return; }
+    pub fn transfer(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf) {
         let names = if kind == Kind::Link { vec![] } else { ops::conflicts(&sources, &dir) };
+        self.transfer_for(kind, sources, dir, names, None);
+    }
+    fn transfer_for(&mut self, kind: Kind, sources: Vec<PathBuf>, dir: PathBuf, names: Vec<String>, land: Option<Landing>) {
+        if sources.is_empty() { return; }
         if names.is_empty() { self.start_for(kind, sources, dir, Conflict::KeepBoth, land); } else { self.dialog = Some(Dialog::Conflict { kind, sources, dir, names, land }); }
     }
 
@@ -2141,6 +2152,14 @@ impl App {
             m @ Msg::Error(..) if matches!(self.dialog, Some(Dialog::OpenWith { .. })) => self.unsaid.push_back(m),
             Msg::Error(t, b) => self.fail(&t, b),
             Msg::Choose(mime, v) => self.choose_app(mime, v),
+            Msg::Known => self.ui.over_anew(),
+            m @ Msg::Landed { .. } if self.dialog.is_some() => self.unsaid.push_back(m),
+            Msg::Landed { id, plan, dir, land, all } => {
+                let stopped = self.jobs.iter().find(|j| j.id == id).is_none_or(|j| j.progress.cancel.load(Relaxed));
+                self.end_job(id, vec![]);
+                // Without `land` the source hears that nothing came of it. A link needs its original more than ever.
+                if let Some((kind, files, names)) = plan.filter(|_| !stopped) { let land = Some(land).filter(|_| kind != Kind::Link && all == Some(files.len())); self.transfer_for(kind, files, dir, names, land); }
+            }
             Msg::Done(id, kind, r) => {
                 // A part isn't enough: after a move the source may remove all of them.
                 if let Some((l, n)) = self.jobs.iter_mut().find(|j| j.id == id).and_then(|j| j.land.take()) && is_whole(&r, n) { l.done(if kind == Kind::Move { Take::Move } else { Take::Copy }); }
@@ -2262,43 +2281,80 @@ pub fn same_disk(files: &[PathBuf], dir: &Path) -> bool {
 /// Whether each of `n` files is where it should be.
 fn is_whole(r: &Report, n: usize) -> bool { r.errors.is_empty() && !r.cancelled && r.made.len() == n }
 
-/// Tells whether two paths lead to the same folder.
-fn spot(p: &Path) -> Option<(u64, u64)> { use std::os::unix::fs::MetadataExt; p.metadata().ok().map(|m| (m.dev(), m.ino())) }
-
 /// Files other programs lend to one that's shut in. What they are for the rest isn't known there.
 fn is_lent(p: &Path) -> bool { p.strip_prefix("/run/user").is_ok_and(|p| p.components().nth(1).is_some_and(|c| c.as_os_str() == "doc")) }
 
-/// Files dragged here from another window, and what has to be known of them. It's found out once and not with every movement.
-pub struct Guests { pub files: Vec<PathBuf>, /** They could be taken away from where they are. */ loose: bool, /** The one disk they're all on. */ disk: Option<u64>, /** The one folder they're all in. */ home: Option<Option<(u64, u64)>> }
-impl Guests {
-    pub fn new(files: Vec<PathBuf>, whole: bool) -> Self {
+/// Files dragged here from another window. What else has to be known of them is looked up once and beside the window: their drive may be slow, or not answer.
+pub struct Guests { pub files: Vec<PathBuf>, whole: bool, facts: OnceLock<Facts> }
+/// `loose`: they could be taken away from where they are. `disk`: the one they're all on. `homes`: the folder of each.
+struct Facts { loose: bool, disk: Option<u64>, homes: Vec<Option<(u64, u64)>> }
+impl Facts {
+    fn new(files: &[PathBuf], whole: bool) -> Self {
         use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
         let writes = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).is_ok_and(|p| unsafe { libc::faccessat(libc::AT_FDCWD, p.as_ptr(), libc::W_OK | libc::X_OK, libc::AT_EACCESS) } == 0);
         let me = unsafe { libc::geteuid() };
         // Most of them share a folder.
         let mut dirs: HashMap<&Path, (Option<(u64, u64)>, bool, Option<u32>)> = HashMap::new();
-        let (mut loose, mut disks, mut homes) = (whole && !files.is_empty(), HashSet::new(), HashSet::new());
-        for f in &files {
-            let (Some(d), Ok(m)) = (f.parent(), f.symlink_metadata()) else { loose = false; homes.insert(None); continue };
-            let (at, open, owner) = *dirs.entry(d).or_insert_with(|| (spot(d), writes(d), d.metadata().ok().filter(|m| m.mode() & libc::S_ISVTX != 0).map(|m| m.uid())));
+        let (mut loose, mut disks, mut homes) = (whole && !files.is_empty(), HashSet::new(), vec![]);
+        for f in files {
+            let (Some(d), Ok(m)) = (f.parent(), f.symlink_metadata()) else { loose = false; homes.push(None); continue };
+            let (at, open, owner) = *dirs.entry(d).or_insert_with(|| (ops::identity(d), writes(d), d.metadata().ok().filter(|m| m.mode() & libc::S_ISVTX != 0).map(|m| m.uid())));
             // In a folder like /tmp only one's own files can go. And a folder that goes elsewhere is itself written to.
             loose &= open && !is_lent(f) && (me == 0 || owner.is_none_or(|o| o == me || m.uid() == me)) && (!m.is_dir() || writes(f));
             disks.insert(m.dev());
-            homes.insert(at);
+            homes.push(at);
         }
-        let disk = disks.iter().next().copied().filter(|_| loose && disks.len() == 1);
-        let home = homes.iter().next().copied().filter(|h| h.is_some() && homes.len() == 1);
-        Guests { files, loose, disk, home }
+        Facts { loose, disk: disks.iter().next().copied().filter(|_| loose && disks.len() == 1), homes }
     }
-    fn may_go(&self, dir: &Path) -> bool { self.loose && !is_lent(dir) }
-    /// What becomes of them in this folder, and whether the other way would do as well.
-    pub fn take(&self, dir: &Path, ctrl: bool) -> Option<(Take, bool)> {
-        if ctrl { return Some((Take::Copy, false)); }
-        if self.home == Some(spot(dir)) || self.files.iter().any(|f| dir.starts_with(f)) { return None; }
-        if !self.may_go(dir) { return Some((Take::Copy, false)); }
-        use std::os::unix::fs::MetadataExt;
-        let here = self.disk.is_some() && self.disk == dir.metadata().ok().map(|m| m.dev());
-        Some((if here { Take::Move } else { Take::Copy }, true))
+    /// All of them are in this folder already.
+    fn at_home(&self, here: Option<(u64, u64)>) -> bool { here.is_some() && !self.homes.is_empty() && self.homes.iter().all(|h| *h == here) }
+}
+impl Guests {
+    pub fn new(files: Vec<PathBuf>, whole: bool) -> Self { Guests { files, whole, facts: OnceLock::new() } }
+    /// Waits for the drive.
+    fn facts(&self) -> &Facts { self.facts.get_or_init(|| Facts::new(&self.files, self.whole)) }
+    /// What becomes of them in this folder, as far as is known by now, and whether the other way would do as well. `here` is what `ops::identity` says of it.
+    fn take(&self, dir: &Path, here: Option<(u64, u64)>, ctrl: bool) -> Option<(Take, bool)> {
+        let copy = Some((Take::Copy, false));
+        if ctrl { return copy; }
+        if self.files.iter().any(|f| dir.starts_with(f)) { return None; }
+        let (Some(f), Some(at)) = (self.facts.get(), here) else { return copy };
+        if f.at_home(here) { return None; }
+        if !f.loose || is_lent(dir) { return copy; }
+        Some((if f.disk == Some(at.0) { Take::Move } else { Take::Copy }, true))
+    }
+    /// What to do with which of them, now that they were let go. `moves`: that was agreed on. Waits for the drive.
+    fn land(&self, dir: &Path, here: Option<(u64, u64)>, moves: bool, m: Mods) -> Option<(Kind, Vec<PathBuf>)> {
+        let f = self.facts();
+        if !m.ctrl && f.at_home(here) { return None; }
+        if m.alt { return Some((Kind::Link, self.files.clone())); }
+        if !m.ctrl && moves && f.loose && !is_lent(dir) { return Some((Kind::Move, self.files.clone())); }
+        // Those that are here already need no copy beside them.
+        Some((Kind::Copy, self.files.iter().zip(&f.homes).filter(|(_, h)| m.ctrl || h.is_none() || **h != here).map(|(p, _)| p.clone()).collect()))
+    }
+}
+
+/// What's known of the folders that files from elsewhere were held over.
+pub type Spots = HashMap<PathBuf, Arc<OnceLock<Option<(u64, u64)>>>>;
+impl App {
+    /// The files are named. The rest is looked up.
+    pub fn guests_come(&mut self, files: Vec<PathBuf>, whole: bool) {
+        let g = Arc::new(Guests::new(files, whole));
+        self.ui.guests_are(g.clone());
+        self.spawn(move || { g.facts(); Some(Msg::Known) });
+    }
+    /// What becomes of them in this folder. A copy until enough is known.
+    pub fn take(&mut self, g: &Guests, dir: &Path, ctrl: bool) -> Option<(Take, bool)> {
+        let here = match self.ui.spots().get(dir) {
+            Some(s) => s.get().copied().flatten(),
+            None => {
+                let (s, d) = (Arc::<OnceLock<_>>::default(), dir.to_owned());
+                self.ui.spots().insert(d.clone(), s.clone());
+                self.spawn(move || { s.get_or_init(|| ops::identity(&d)); Some(Msg::Known) });
+                None
+            }
+        };
+        g.take(dir, here, ctrl)
     }
 }
 
@@ -3633,35 +3689,55 @@ pub mod tests {
         assert!(s.large.is_none());
     }
 
+    impl Guests { fn at(&self, d: &Path, ctrl: bool) -> Option<(Take, bool)> { self.take(d, ops::identity(d), ctrl) } }
     #[test]
     fn files_from_elsewhere() {
         use std::os::unix::fs::{PermissionsExt, symlink};
         let (_s, d) = app("guests", "from/a from/b from/dir/in other/c to/x");
         let (from, to) = (d.join("from"), d.join("to"));
-        let of = |v: &[&str]| Guests::new(v.iter().map(|f| d.join(f)).collect(), true);
+        let known = |v: Vec<PathBuf>, whole| { let g = Guests::new(v, whole); g.facts(); g };
+        let of = |v: &[&str]| known(v.iter().map(|f| d.join(f)).collect(), true);
         let (mv, cp, only) = (Some((Take::Move, true)), Some((Take::Copy, true)), Some((Take::Copy, false)));
         let v = of(&["from/a", "from/dir"]);
-        assert_eq!((v.take(&to, false), v.take(&to, true)), (mv, only));
+        assert_eq!((v.at(&to, false), v.at(&to, true)), (mv, only));
         // Where they are already there's nothing to do, also by another way there, and a folder doesn't go into itself.
         symlink(&from, d.join("link")).unwrap();
-        assert_eq!((v.take(&from, false), v.take(&d.join("link"), false), v.take(&from, true), v.take(&from.join("dir"), false)), (None, None, only, None));
-        assert_eq!(of(&["from/a", "other/c"]).take(&from, false), mv);
+        assert_eq!((v.at(&from, false), v.at(&d.join("link"), false), v.at(&from, true), v.at(&from.join("dir"), false)), (None, None, only, None));
+        assert_eq!(of(&["from/a", "other/c"]).at(&from, false), mv);
         // Another disk, and files of two.
-        if let Ok(m) = Path::new("/proc/self").metadata() && !same_disk(&[from.clone()], Path::new("/proc")) { assert!(m.is_dir()); assert_eq!(v.take(Path::new("/proc"), false), cp); }
+        if let Ok(m) = Path::new("/proc/self").metadata() && !same_disk(&[from.clone()], Path::new("/proc")) { assert!(m.is_dir()); assert_eq!(v.at(Path::new("/proc"), false), cp); }
+        // Nothing is known yet, of them or of the folder: no move.
+        assert_eq!((Guests::new(vec![d.join("from/a")], true).at(&to, false), v.take(&to, None, false)), (only, only));
+        // Let go: a move only if it was agreed on, whatever is known.
+        let go = |v: &[&str], dir: &Path, moves, ctrl, alt| Guests::new(v.iter().map(|f| d.join(f)).collect(), true).land(dir, ops::identity(dir), moves, Mods { ctrl, alt, ..Mods::default() }).map(|(k, v)| (k, v.len()));
+        assert_eq!((go(&["from/a", "from/b"], &to, true, false, false), go(&["from/a", "from/b"], &to, false, false, false), go(&["from/a"], &to, true, true, false), go(&["from/a"], &to, true, false, true)), (Some((Kind::Move, 2)), Some((Kind::Copy, 2)), Some((Kind::Copy, 1)), Some((Kind::Link, 1))));
+        assert_eq!((go(&["from/a"], &d.join("link"), true, false, false), go(&["from/a", "other/c"], &d.join("link"), false, false, false), go(&["from/a"], &from, false, true, false)), (None, Some((Kind::Copy, 1)), Some((Kind::Copy, 1))));
         // Not all of them are files, one isn't there, or it's lent.
-        assert_eq!(Guests::new(vec![d.join("from/a")], false).take(&to, false), only);
-        assert_eq!((of(&["from/a", "from/none"]).take(&to, false), Guests::new(vec![], true).take(&to, false)), (only, only));
+        assert_eq!(known(vec![d.join("from/a")], false).at(&to, false), only);
+        assert_eq!((of(&["from/a", "from/none"]).at(&to, false), known(vec![], true).at(&to, false)), (only, only));
         assert!(is_lent(Path::new("/run/user/1000/doc/ab/f")) && !is_lent(Path::new("/run/user/1000/gvfs/doc/f")) && !is_lent(&from));
         // What can't be taken away is copied.
         if unsafe { libc::geteuid() } != 0 {
             let mode = |p: &Path, m| std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
             mode(&from.join("dir"), 0o555);
-            assert_eq!((of(&["from/dir"]).take(&to, false), of(&["from/a"]).take(&to, false)), (only, mv));
+            assert_eq!((of(&["from/dir"]).at(&to, false), of(&["from/a"]).at(&to, false)), (only, mv));
             mode(&from.join("dir"), 0o755);
             mode(&from, 0o555);
-            assert_eq!(of(&["from/a"]).take(&to, false), only);
+            assert_eq!(of(&["from/a"]).at(&to, false), only);
             mode(&from, 0o755);
         }
+    }
+    #[test]
+    fn a_clipboard_that_stops_moves_nothing() {
+        let (mut s, d) = app("paste-part", "from/a to/x");
+        let to = d.join("to");
+        s.reads.push((1, Read::Files(to.clone())));
+        s.cut.insert(d.join("from/a"));
+        assert!(s.pasted(1, None).is_none() && s.jobs.is_empty() && !s.cut.is_empty() && matches!(s.dialog.take(), Some(Dialog::Message(..))));
+        s.reads.push((2, Read::Files(to.clone())));
+        s.pasted(2, Some(format!("cut\n{}", qingqi::to_uri(&d.join("from/a"))).into_bytes()));
+        wait(&mut s);
+        assert!(to.join("a").exists() && !d.join("from/a").exists() && s.cut.is_empty());
     }
     #[test]
     fn a_part_is_not_done() {

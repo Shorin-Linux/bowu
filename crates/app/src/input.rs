@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bowu_core::actions;
@@ -23,7 +24,7 @@ use crate::fade::{Bar, Fade};
 use crate::keys;
 use crate::menu::{self, Item};
 use crate::prefs::View;
-use crate::state::{App, Dialog, Goes, Guests, Loc};
+use crate::state::{App, Dialog, Goes, Guests, Loc, Spots};
 use crate::view::{self, Grid};
 
 /// What pressing something does.
@@ -98,7 +99,7 @@ pub struct Ui {
     /// Whether what's held over the window comes from it.
     pub over_own: bool, pub dragged: Vec<PathBuf>,
     /// Where files are held over the window, those that come from elsewhere, and what was last found out for: the folder, and whether Ctrl is held.
-    over_at: Option<(f32, f32)>, guests: Option<Guests>, over_for: Option<(Option<PathBuf>, bool)>,
+    over_at: Option<(f32, f32)>, guests: Option<Arc<Guests>>, spots: Spots, over_for: Option<(Option<PathBuf>, bool)>,
     ids: Cell<u32>, family: String,
     /// Whether the volume's slider was there in the last frame, and the part of a step fingers have gone.
     pub loud: bool, turned: f32,
@@ -107,7 +108,7 @@ pub struct Ui {
 }
 /// How long the search takes to come and to go.
 const FIND: f32 = 0.18;
-impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), frame: None, tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, asked: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], over_at: None, guests: None, over_for: None, ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
+impl Default for Ui { fn default() -> Self { Ui { fades: Fades::default(), frame: None, tree: el(), menus: vec![], keyed: None, pointer: (-1.0, -1.0), hot: String::new(), held: Held::None, presses: Presses::default(), spent: false, beside: [None, None], at: None, pressed: (0.0, 0.0), slides: HashMap::new(), slid: None, scroll: 0.0, target: None, speed: 0.0, moved: None, tick: None, bar: Bar::default(), side: Default::default(), left: Some([0.0; 4]), found: String::new(), scrolls: HashMap::new(), grid: Grid::default(), grid_of: Default::default(), keys_in: None, asked: None, drawn: 0, area: [0.0; 4], pane: None, roomy: true, many: String::new(), status: None, over_own: false, dragged: vec![], over_at: None, guests: None, spots: Spots::new(), over_for: None, ids: Cell::new(0), family: String::new(), loud: false, turned: 0.0, find: Way::new(0.0, FIND), find_of: 0, said: TextEdit::default() } } }
 impl Ui {
     pub fn next_id(&self) -> u32 { self.ids.set(self.ids.get().wrapping_add(1)); self.ids.get() }
     pub fn stop(&mut self) { (self.target, self.speed, self.tick) = (None, 0.0, None); }
@@ -665,9 +666,10 @@ impl App {
         if self.ui.over_for.as_ref() == Some(&now) { return; }
         let (on, ctrl) = now.clone();
         self.ui.over_for = Some(now);
-        let take = on.as_ref().and_then(|d| match &self.ui.guests {
+        let guests = self.ui.guests.clone();
+        let take = on.as_ref().and_then(|d| match &guests {
             _ if own => Some((if !ctrl && crate::state::same_disk(&self.ui.dragged, d) { Take::Move } else { Take::Copy }, false)),
-            Some(g) if self.choose.is_none() => g.take(d, ctrl),
+            Some(g) if self.choose.is_none() => self.take(g, d, ctrl),
             _ => Some((Take::Copy, false)),
         });
         w.take_drop(take.map(|t| t.0), take.is_some_and(|t| t.1));
@@ -678,7 +680,7 @@ impl App {
     }
     /// Something else than the place has changed.
     fn over_again(&mut self, w: &mut Window) { if let Some((x, y)) = self.ui.over_at { self.over(x, y, w); } }
-    fn over_ends(&mut self) { (self.ui.over_at, self.ui.guests, self.ui.over_for) = (None, None, None); }
+    fn over_ends(&mut self) { self.ui.guests_go(); (self.ui.over_at, self.ui.over_for) = (None, None); }
 }
 
 /// The files in a list of URIs, and whether it has nothing else.
@@ -688,6 +690,15 @@ fn listed(uris: &str) -> (Vec<PathBuf>, bool) {
         match qingqi::from_uri(l) { Some(p) => if seen.insert(p.clone()) { v.push(p); }, None => whole = false }
     }
     (v, whole)
+}
+
+impl Ui {
+    /// What was said of where files are held may be different by now.
+    pub fn over_anew(&mut self) { self.over_for = None; }
+    pub fn guests_are(&mut self, g: Arc<Guests>) { self.guests = Some(g); self.over_anew(); }
+    /// They're gone, and what was known of them.
+    pub fn guests_go(&mut self) -> (Option<Arc<Guests>>, Spots) { (self.guests.take(), std::mem::take(&mut self.spots)) }
+    pub fn spots(&mut self) -> &mut Spots { &mut self.spots }
 }
 
 /// Remembers how far things are scrolled.
@@ -710,7 +721,7 @@ impl Program for App {
         match e {
             // As if its close button was pressed.
             Event::Wake if self.choose.is_none() && crate::cli::asked() => return self.event(Event::Close, w),
-            Event::Wake | Event::Timer => { if self.ui.over_for.is_none() { self.over_again(w); } self.gone |= crate::cli::ended(); if self.poll(w) { w.redraw(); } return; }
+            Event::Wake | Event::Timer => { self.gone |= crate::cli::ended(); if self.poll(w) { w.redraw(); } if self.ui.over_for.is_none() { self.over_again(w); } return; }
             Event::Motion(x, y) => return self.motion(x, y, w),
             Event::Scroll { dy, wheel, end, .. } => return self.wheel(dy, wheel, end, w),
             Event::DragOver(x, y) => return self.over(x, y, w),
@@ -737,15 +748,14 @@ impl Program for App {
                 // It may have left meanwhile.
                 let Some((v, whole)) = w.drag_files().map(|u| listed(&u)) else { return };
                 if self.ui.over_at.is_none() || !w.drag_moves() || v.is_empty() { return; }
-                self.ui.guests = Some(Guests::new(v, whole));
-                self.ui.over_for = None;
+                self.guests_come(v, whole);
                 return self.over_again(w);
             }
             Event::Dropped { uris, land, .. } => {
-                self.over_ends();
                 let (v, whole) = listed(&uris);
                 // It goes to what was lit last.
                 if let Some(d) = self.drop_on.take() && !v.is_empty() && !v.contains(&d) { self.dropped(v, whole, d, land, w); }
+                self.over_ends();
             }
             Event::DragEnd => {}
             // Whoever took them may have moved them, and not every folder tells.

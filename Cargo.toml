@@ -8,8 +8,8 @@ edition = "2024"
 
 # The toolkit. Both lines name the same place and commit.
 [workspace.dependencies]
-qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "1d75c606fa9811cfbcccfc562158d7196888ea90" }
-qingqi-core = { git = "https://github.com/Shorin-Linux/qingqi", rev = "1d75c606fa9811cfbcccfc562158d7196888ea90" }
+qingqi = { git = "https://github.com/Shorin-Linux/qingqi", rev = "9ab07d297bfc3440bbf093813c2c5c089dc284a5" }
+qingqi-core = { git = "https://github.com/Shorin-Linux/qingqi", rev = "9ab07d297bfc3440bbf093813c2c5c089dc284a5" }
 
 [profile.release]
 opt-level = "z"
